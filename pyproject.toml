@@ -6,17 +6,18 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "click>=8.1",
+    "httpx2>=2.0",
     "json5>=0.9",
-    "mcp>=1.20",
+    "mcp>=2.3,<3.0",
+    "pydantic>=2.10",
     "uvicorn>=0.31",
 ]
 
 [project.scripts]
-dg = "device_gateway.__main__:main"
+dg = "device_gateway.cli.main:main"
 
 [dependency-groups]
 dev = [
-    "httpx2>=2.0",
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "ruff>=0.8",
@@ -31,6 +32,7 @@ packages = ["src/device_gateway"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
