@@ -65,11 +65,22 @@
 | S5-8 | 断线语义 | 停 cloudflared 后再调用 | Gemini 报连接失败（非误导结果） |
 | S5-9 | Web 一致性 | 同 URL 在 gemini.google.com 添加并跑 S5-3 | 行为一致 |
 
+## S6 截图链接路由（shots，Gemini 丢图绕开）
+
+| ID | 用例 | 步骤 | 预期 |
+|---|---|---|---|
+| S6-1 | 免认证取图 | 落盘 shots/x.png 后 `GET /<secret>/shots/x.png` | 200 + image/png + no-store |
+| S6-2 | 暗路径保护 | 去掉 secret 前缀 / 错误 secret | 404 |
+| S6-3 | 名称校验 | 非图片后缀、隐藏文件、`..%2F` 穿越 | 400/404，不泄露文件内容 |
+| S6-4 | 保留清扫 | mtime 超 7 天的文件 | 请求时顺带删除，新文件不受影响 |
+| S6-5 | Gemini 端到端 | 让 Gemini 截图到 shots 并给出公网 URL | URL 拼接正确（含 secret 段），浏览器可点开 |
+
 ## 执行记录
 
 | 日期 | 用例 | 结果 | 备注 |
 |---|---|---|---|
 | （待填） | | | |
+| 2026-12-01 | S6-1..S6-5 | PASS (L1+L2) | 截图链接路由：`GET /<pathSecret>/shots/<name>` 免 OAuth 只读 `~/.device-gateway/shots/` 扁平图片（png/jpg，能力=暗路径+不可猜文件名，7 天保留请求时顺带清扫，Cache-Control: no-store）。L1：tests/test_shots.py 8 用例（200+content-type+no-store、未知 404、无/错 secret 404、非图片后缀/隐藏文件/URL 编码穿越拒绝且不泄露内容、超期清扫只删旧文件）；全量 `uv run pytest -q` 196 passed, 2 skipped + ruff 干净。L2 公网实证：launchd kickstart 加载新代码后经隧道 `curl` 200 image/png 402KB（错误 secret 404）。Gemini 端到端：指示其 `gui.get_desktop_state {screenshot_out_file=~/.device-gateway/shots/from-gemini-1.png}` 后 Gemini 正确拼出含 secret 段的完整公网 URL（audit 06:15:49 落盘实证 + curl 200）；其自述「客户端框架未把 MCP InitializeResult.instructions 注入模型上下文」——URL 是从 MCP 端点域名推导的，约定仍生效。附件粘贴旁证：同一截图作为聊天附件时 Gemini 视觉完全正常（正确读出 ZEBRA token/标题/时间），堵点仅在 MCP 工具结果丢图 |
 | 2026-12-01 | S2-1..S2-7 | PASS (L1) | M1 自动化：tests/test_shell.py（S2-1/2/3/4，含 ~/.Trash 断言）、tests/test_fs.py + tests/test_m1_integration.py（S2-5/6）、集成测试审计断言（S2-7）；`uv run pytest -q` 147 passed |
 | 2026-12-01 | S3-1..S3-7 | PASS (L1) | M2 自动化：tests/test_jobs.py（S3-1/3/4/5 状态机、queued 超限、cancel 杀进程组、重启恢复：exit 文件恢复 done/failed、pid 存活探测、queued 重新排队）、tests/test_m2_integration.py（S3-1/2/3/5 走真实 server + MCP client，网关 kill 重启后 running job 仍 running→done；S3-6 tmp skills 目录 frontmatter+首行回退；S3-7 skill.run 注入 SKILL.md 验证）；S3-6 真实目录 + S3-1 真跑 opencode 见 `-m live`（tests/test_live.py 本机 PASS，6.7s）；`uv run pytest -q` 163 passed, 1 skipped |
 | 2026-12-01 | S4-1..S4-4 | PASS (L1) | M3 自动化：tests/test_mounts.py（S4-1 白名单只暴露 fake.alpha、beta/boom 不可见 + description/annotations/inputSchema 透传；S4-2 转发 fake.alpha 原样返回；S4-3 SIGKILL 子进程 pid 后自动退避重启、toolCount 复原，另有 boom 调用中途崩溃用例；S4-4 重启窗口内调用返回 {ok:false,error:"mount fake is restarting",hint} 结构化错误，device.info mounts 反映 connected/restarting/failed/disabled + toolCount）；tests/test_config.py mounts schema 校验；S4-1/2 真挂 cua-driver 见 `-m live`（tests/test_live.py::test_cua_driver_mount_live 本机 PASS 1.4s，gui.list_windows 返回真实窗口列表）；手动演练：kill cua-driver 子进程 1.46s 恢复可调用；`uv run pytest -q` 179 passed, 2 skipped |

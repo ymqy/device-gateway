@@ -43,6 +43,11 @@ def jobs_dir() -> Path:
     return dg_home() / "jobs"
 
 
+def shots_dir() -> Path:
+    """Public screenshot drop zone served at /<pathSecret>/shots/<name> (HTTP, no OAuth)."""
+    return dg_home() / "shots"
+
+
 def jobs_db() -> Path:
     """SQLite job store (M2)."""
     return dg_home() / "jobs.db"

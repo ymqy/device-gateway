@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hmac
 import os
+import time
+from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 from pydantic import AnyHttpUrl
@@ -77,7 +79,11 @@ def build_server(cfg: Config) -> MCPServer:
             "skill.list/skill.run expose the locally installed SKILL.md skills. Tools "
             "named <prefix>.<tool> (e.g. gui.*) are mounted local MCP servers: their "
             "source annotations apply, and while a mount is restarting its tools return "
-            "{ok:false, error, hint} - retry shortly."
+            "{ok:false, error, hint} - retry shortly. To share a screenshot as a link "
+            "(some clients drop image content): call a gui.* screenshot tool with "
+            "screenshot_out_file=~/.device-gateway/shots/<unique-name>.png, then the "
+            "image is served unauthenticated at <same-origin-as-this-endpoint>"
+            "/shots/<unique-name>.png for at least 7 days."
         ),
         auth=auth_settings,
         auth_server_provider=provider,
@@ -98,10 +104,62 @@ def build_server(cfg: Config) -> MCPServer:
             {"ok": True, "deviceName": cfg.resolved_device_name(), "version": __version__}
         )
 
+    _register_shots_route(server, cfg)
+
     if provider is not None:
         register_approval_page(server, provider, cfg.pathSecret)
 
     return server
+
+
+_SHOT_MEDIA = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
+_SHOT_NAME_MAX = 128
+SHOT_RETENTION_SECONDS = 7 * 24 * 3600  # opportunistic sweep on each served request
+
+
+def _register_shots_route(server: MCPServer, cfg: Config) -> None:
+    """Serve ~/.device-gateway/shots/ images over plain HTTP (no OAuth).
+
+    Lets agents turn a screenshot into a viewable link even when their MCP bridge
+    drops image content (e.g. Gemini's): write the file via gui.* screenshot_out_file
+    and reference <mcp-origin>/shots/<name> on the same origin as the MCP endpoint.
+    The dark pathSecret plus an unguessable file name are the capability; only flat
+    image files are served, no traversal.
+    """
+
+    @server.custom_route(f"/{cfg.pathSecret}/shots/{{name}}", methods=["GET"])
+    async def shot(request: Request) -> Response:
+        name = request.path_params["name"]
+        suffix = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+        if (
+            not name
+            or len(name) > _SHOT_NAME_MAX
+            or suffix not in _SHOT_MEDIA
+            or "/" in name
+            or name.startswith(".")
+        ):
+            return Response("invalid shot name", status_code=400)
+        root = paths.shots_dir()
+        candidate = (root / name).resolve()
+        if not candidate.is_relative_to(root.resolve()) or not candidate.is_file():
+            return Response("not found", status_code=404)
+        _sweep_shots(root)
+        return Response(
+            candidate.read_bytes(),
+            media_type=_SHOT_MEDIA[suffix],
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+def _sweep_shots(root: Path) -> None:
+    """Delete shot files older than SHOT_RETENTION_SECONDS; never raises."""
+    try:
+        cutoff = time.time() - SHOT_RETENTION_SECONDS
+        for f in root.iterdir():
+            if f.is_file() and f.stat().st_mtime < cutoff:
+                f.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def build_asgi_app(cfg: Config) -> ASGIApp:

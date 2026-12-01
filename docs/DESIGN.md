@@ -106,6 +106,15 @@ job.status → {state, exit_code?, new_output(增量), next_check_seconds}
 `pathSecret`（配置项）作为 URL 前缀：`/<secret>/mcp`。OAuth 之外再加一层
 "URL 不是秘密的补充"。Edge 层换隧道不影响该设计。
 
+### 5.4.1 截图链接路由（shots）
+
+`GET /<secret>/shots/<name>`：免 OAuth 只读 `~/.device-gateway/shots/` 下的
+扁平图片文件（png/jpg，仅文件名、无子目录、无穿越），用于把截图变成可点开的
+HTTP 链接——部分 MCP 桥接（Gemini）会丢弃工具结果里的 image 块，链接是唯一
+能让"人点开看图"的通道。能力即 URL：暗路径 + 不可猜测的文件名；7 天保留，
+请求时顺带清扫。agent 侧约定写在 MCP instructions 里：`gui.*` 的
+`screenshot_out_file` 指向该目录，再引用 `<端点同源>/shots/<name>`。
+
 ## 6. 安全分层（防乱删文件）
 
 | 层 | 机制 |
