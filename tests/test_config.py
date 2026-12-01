@@ -1,0 +1,103 @@
+"""M0-2: config.jsonc parsing, defaults, DG_CONFIG override, invalid values."""
+
+from __future__ import annotations
+
+import pytest
+
+from device_gateway.config import ConfigError, load_config, parse_config
+
+FULL = """
+{
+  // comments are fine (JSONC)
+  "host": "0.0.0.0",
+  "port": 8123,
+  "publicBaseUrl": "https://mac.example.test",
+  "pathSecret": "s3cr3t_x-1",
+  "deviceName": "studio-mac",
+  "roots": ["~/dev"],
+  "agents": {"opencode": "opencode run {prompt}"},
+  "skillsDirs": ["~/.agents/skills"],
+  "mounts": {"gui": {"command": "cua-driver"}},
+  "policy": {"deny": ["^shutdown"], "rewriteRmToTrash": false},
+  "logging": {"shellCommands": true},
+}
+"""
+
+
+def test_defaults_when_file_missing(dg_home):
+    cfg = load_config()
+    assert cfg.port == 7788
+    assert cfg.host == "127.0.0.1"
+    assert cfg.pathSecret == "dev"
+    assert cfg.resolved_public_base_url() == "http://127.0.0.1:7788"
+    assert cfg.resolved_device_name()  # falls back to hostname
+    assert cfg.roots == [] and cfg.agents == {} and cfg.skillsDirs == [] and cfg.mounts == {}
+    assert cfg.policy.deny == [] and cfg.policy.rewriteRmToTrash is True
+    assert cfg.logging.shellCommands is False
+
+
+def test_full_file(dg_home):
+    f = dg_home / "config.jsonc"
+    f.write_text(FULL, encoding="utf-8")
+    cfg = load_config()
+    assert cfg.host == "0.0.0.0"
+    assert cfg.port == 8123
+    assert cfg.publicBaseUrl == "https://mac.example.test"
+    assert cfg.pathSecret == "s3cr3t_x-1"
+    assert cfg.deviceName == "studio-mac"
+    assert cfg.roots == ["~/dev"]
+    assert cfg.agents["opencode"] == "opencode run {prompt}"
+    assert cfg.skillsDirs == ["~/.agents/skills"]
+    assert cfg.mounts["gui"]["command"] == "cua-driver"
+    assert cfg.policy.deny == ["^shutdown"]
+    assert cfg.policy.rewriteRmToTrash is False
+    assert cfg.logging.shellCommands is True
+
+
+def test_dg_config_env_override(tmp_path, monkeypatch):
+    custom = tmp_path / "elsewhere" / "cfg.jsonc"
+    custom.parent.mkdir()
+    custom.write_text('{"port": 9999}', encoding="utf-8")
+    monkeypatch.setenv("DG_CONFIG", str(custom))
+    assert load_config().port == 9999
+
+
+def test_explicit_public_base_url_wins_over_port():
+    cfg = parse_config({"port": 1234, "publicBaseUrl": "https://edge.example/keep"})
+    assert cfg.resolved_public_base_url() == "https://edge.example/keep"
+
+
+@pytest.mark.parametrize(
+    ("data", "needle"),
+    [
+        ([], "must be a JSON object"),
+        ({"port": "7788"}, "'port' must be an integer"),
+        ({"port": 0}, "out of range"),
+        ({"port": 70000}, "out of range"),
+        ({"pathSecret": "a b"}, "pathSecret"),
+        ({"pathSecret": "ab"}, "pathSecret"),
+        ({"pathSecret": 42}, "must be a string"),
+        ({"publicBaseUrl": "ftp://x"}, "must be an absolute"),
+        ({"publicBaseUrl": "https://x/"}, "trailing slash"),
+        ({"publicBaseUrl": "https://x?a=1"}, "query"),
+        ({"deviceName": "  "}, "must not be empty"),
+        ({"roots": "~"}, "must be an array"),
+        ({"agents": {"a": 1}}, "must be a string"),
+        ({"mounts": []}, "'mounts' must be an object"),
+        ({"policy": {"nope": 1}}, "unknown policy keys"),
+        ({"logging": {"shellCommands": "yes"}}, "must be a boolean"),
+        ({"no_such_key": 1}, "unknown config keys"),
+    ],
+)
+def test_invalid_values_raise(data, needle):
+    with pytest.raises(ConfigError, match=needle):
+        parse_config(data)
+
+
+def test_broken_json_raises_with_path(dg_home):
+    f = dg_home / "config.jsonc"
+    f.write_text("{oops", encoding="utf-8")
+    with pytest.raises(ConfigError) as ei:
+        load_config()
+    assert f.name in str(ei.value)
+    assert "invalid JSONC" in str(ei.value)
