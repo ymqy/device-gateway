@@ -88,7 +88,29 @@ launchctl kickstart -k gui/1000/io.local.dg-tunnel        # 重启隧道
 合盖 → 隧道断 → Gemini 报离线（预期）。`dg status` 的 mount 状态复用
 `oauth.json` 活 token（TTL 1h），无活 token 时只输出 healthz。
 
-## 5. 网络前提（路由器）
+## 5. 本机运行时文件清单
+
+| 路径 | 内容 | 生命周期 |
+|---|---|---|
+| `~/.device-gateway/config.jsonc` | 唯一配置（port/pathSecret/publicBaseUrl/roots/mounts…） | 手工维护 |
+| `~/.device-gateway/auth.json` | Owner 密码哈希 | `dg init` 生成 |
+| `~/.device-gateway/oauth.json` | OAuth 客户端 + token（Google 的 DCR 注册结果） | 网关自管 |
+| `~/.device-gateway/jobs.db` + `jobs/logs/` | 作业状态机（SQLite）+ 作业输出日志 | 网关自管 |
+| `~/.device-gateway/audit/YYYY-MM-DD.jsonl` | 工具调用审计，按天一个文件 | 网关自管 |
+| `~/.device-gateway/shots/` | shots 路由服务的截图 | 请求时清扫 >7 天 |
+| `~/.device-gateway/logs/dg-server.{out,err}.log` | 网关 launchd 日志 | launchd 重定向 |
+| `~/.device-gateway/logs/dg-tunnel.{out,err}.log` | 隧道 launchd 日志 | launchd 重定向 |
+| `~/.cloudflared/config.yml` | 隧道 ingress（hostname → 127.0.0.1:7788） | 手工维护 |
+| `~/.cloudflared/my-mac.token` | 隧道连接 token（0600，已写入 plist） | Cloudflare 创建隧道时下载 |
+| `~/Library/LaunchAgents/io.local.devicegateway.plist` | 网关服务定义 | `dg install-launchd` 生成 |
+| `~/Library/LaunchAgents/io.local.dg-tunnel.plist` | 隧道服务定义（含 TUNNEL_TOKEN） | 手工维护 |
+| `~/device-gateway` | 代码仓库（launchd WorkingDirectory） | git |
+
+除上表外本机无其他 DeviceGateway 运行时文件（ECS 中继时代的
+`edge-tunnel.pid`、`edge-tunnel.log`、`~/bin/dg-ocr`、`/etc/hosts` 临时条目均已
+删除）。卸载 = 两个 `uninstall-launchd`/`bootout` + 删 plist，数据目录按需保留。
+
+## 6. 网络前提（路由器）
 
 家庭路由器透明代理必须对 **`argotunnel.com`（含 `*.v2.argotunnel.com`）与目的
 端口 7844（TCP+UDP）放行直连**，否则 cloudflared 注册不上 Cloudflare edge。
@@ -97,13 +119,13 @@ launchctl kickstart -k gui/1000/io.local.dg-tunnel        # 重启隧道
 fake-IP（198.18.0.0/15）。2026-12-01 已在路由器加绕过规则；当年排查证据见
 git 历史与 SMOKE 执行记录。
 
-## 6. 已知限制
+## 7. 已知限制
 
 1. Cloudflare free 无 SLA（尽力而为）。
 2. 合盖即离线（预期语义）。
 3. `dg status` mount 状态依赖活 token（TTL 1h，见 §4）。
 
-## 7. 与 DESIGN.md §7 的偏离
+## 8. 与 DESIGN.md §7 的偏离
 
 - plist 命名 `io.local.*`（原设计 `com.device-gateway.*`）。
 - 隧道 plist 不由 `dg` 生成（cloudflared 配置在 `~/.cloudflared/`，与网关
