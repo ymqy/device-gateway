@@ -51,7 +51,7 @@
 | 资产 | 位置/值 |
 |---|---|
 | 命名隧道 | `my-mac`（id `<tunnel-id>`） |
-| 连接 token | `~/.cloudflared/my-mac.token`（0600，写入 dg-tunnel plist 环境变量） |
+| 连接 token | `~/.cloudflared/my-mac.token`（0600）。**留底副本**：隧道经 Cloudflare API 直建（免 `tunnel login` 浏览器授权），token 取自 API 响应手工落盘；运行时 cloudflared **不读此文件**，token 由 dg-tunnel plist 的 `TUNNEL_TOKEN` 环境变量注入（重装 plist 时从这里取） |
 | ingress | `~/.cloudflared/config.yml`：`my-mac.example.com → http://127.0.0.1:7788`，兜底 `http_status:404` |
 | DNS | `my-mac` CNAME → `<id>.cfargotunnel.com`（proxied，zone `example.com`） |
 | 管理 | Cloudflare API Token（`CLOUDFLARE_API_TOKEN`/`CLOUDFLARE_ACCOUNT_ID`）；隧道可全 API 管理，无需 `tunnel login` |
