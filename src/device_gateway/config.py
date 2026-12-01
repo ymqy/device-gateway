@@ -19,6 +19,7 @@ import json5
 from . import paths
 
 _SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_MOUNT_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 
 class ConfigError(Exception):
@@ -40,6 +41,22 @@ class JobsConfig:
 
 
 @dataclass
+class MountConfig:
+    """`mounts.<prefix>` entry: a stdio MCP server mounted by the gateway (M3).
+
+    The gateway spawns `command args` as a long-lived child (one shared session
+    for all devices) and exposes its tools as `<prefix>.<tool>`. `tools` is a
+    whitelist; empty means every tool the server advertises.
+    """
+
+    command: str = ""
+    args: list[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)  # merged over the safe default env
+    tools: list[str] = field(default_factory=list)  # whitelist; empty = all
+    enabled: bool = True
+
+
+@dataclass
 class PolicyConfig:
     """`policy` section. Consumed by M1 (policy engine); M0 only loads it."""
 
@@ -58,7 +75,7 @@ class Config:
     roots: list[str] = field(default_factory=list)
     agents: dict[str, str] = field(default_factory=dict)
     skillsDirs: list[str] = field(default_factory=list)
-    mounts: dict[str, Any] = field(default_factory=dict)
+    mounts: dict[str, MountConfig] = field(default_factory=dict)
     jobs: JobsConfig = field(default_factory=JobsConfig)
     policy: PolicyConfig = field(default_factory=PolicyConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
@@ -140,6 +157,41 @@ def _parse_logging(value: Any) -> LoggingConfig:
     return logging_cfg
 
 
+def _parse_mounts(value: Any) -> dict[str, MountConfig]:
+    _expect(isinstance(value, dict), f"'mounts' must be an object, got {type(value).__name__}")
+    mounts: dict[str, MountConfig] = {}
+    for prefix, raw in value.items():
+        key = f"mounts.{prefix}"
+        _expect(
+            isinstance(prefix, str) and bool(_MOUNT_PREFIX_RE.match(prefix)),
+            f"mount prefix {prefix!r} must match [A-Za-z0-9_-]{{1,32}} (used in tool names)",
+        )
+        _expect(isinstance(raw, dict), f"'{key}' must be an object, got {type(raw).__name__}")
+        unknown = set(raw) - {"command", "args", "env", "tools", "enabled"}
+        _expect(not unknown, f"unknown {key} keys: {sorted(unknown)}")
+        _expect("command" in raw, f"'{key}.command' is required")
+        command = _as_str(raw["command"], f"{key}.command")
+        _expect(bool(command.strip()), f"'{key}.command' must not be empty")
+        mount = MountConfig(command=command)
+        if "args" in raw:
+            mount.args = _as_str_list(raw["args"], f"{key}.args")
+        if "env" in raw:
+            mount.env = _as_str_dict(raw["env"], f"{key}.env")
+        if "tools" in raw:
+            tools = _as_str_list(raw["tools"], f"{key}.tools")
+            _expect(
+                all(t.strip() for t in tools),
+                f"'{key}.tools' entries must not be empty",
+            )
+            _expect(len(tools) == len(set(tools)), f"'{key}.tools' contains duplicates")
+            mount.tools = tools
+        if "enabled" in raw:
+            _expect(isinstance(raw["enabled"], bool), f"'{key}.enabled' must be a boolean")
+            mount.enabled = raw["enabled"]
+        mounts[prefix] = mount
+    return mounts
+
+
 def parse_config(data: Any) -> Config:
     """Build a Config from an already-parsed mapping (missing keys take defaults)."""
     _expect(isinstance(data, dict), f"config must be a JSON object, got {type(data).__name__}")
@@ -201,11 +253,7 @@ def parse_config(data: Any) -> Config:
     if "skillsDirs" in data:
         cfg.skillsDirs = _as_str_list(data["skillsDirs"], "skillsDirs")
     if "mounts" in data:
-        _expect(
-            isinstance(data["mounts"], dict),
-            f"'mounts' must be an object, got {type(data['mounts']).__name__}",
-        )
-        cfg.mounts = dict(data["mounts"])
+        cfg.mounts = _parse_mounts(data["mounts"])
     if "jobs" in data:
         cfg.jobs = _parse_jobs(data["jobs"])
     if "policy" in data:

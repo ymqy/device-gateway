@@ -21,6 +21,7 @@ from .auth.provider import JsonOAuthProvider
 from .auth.store import JsonStore
 from .config import Config
 from .providers import device, fs, jobs, shell, skills
+from .providers import mounts as mounts_provider
 
 
 def auth_enabled() -> bool:
@@ -61,6 +62,8 @@ def build_server(cfg: Config) -> MCPServer:
             validate_token_resource=False,
         )
 
+    mounts = mounts_provider.MountManager(cfg)
+
     server = MCPServer(
         name=cfg.resolved_device_name(),
         version=__version__,
@@ -71,15 +74,19 @@ def build_server(cfg: Config) -> MCPServer:
             "roots. Long-running agent work is async: job.start launches opencode/codex/"
             "claude as a detached background job and returns immediately - poll "
             "job.status and follow its next_check_seconds instead of blocking; "
-            "skill.list/skill.run expose the locally installed SKILL.md skills. GUI "
-            "tools arrive in the next milestone."
+            "skill.list/skill.run expose the locally installed SKILL.md skills. Tools "
+            "named <prefix>.<tool> (e.g. gui.*) are mounted local MCP servers: their "
+            "source annotations apply, and while a mount is restarting its tools return "
+            "{ok:false, error, hint} - retry shortly."
         ),
         auth=auth_settings,
         auth_server_provider=provider,
         middleware=[audit_mw],
+        lifespan=mounts.lifespan,  # spawns mounted stdio servers on startup, kills them on shutdown
     )
+    mounts.attach(server)
 
-    device.register(server, cfg)
+    device.register(server, cfg, mounts)
     shell.register(server, cfg)
     fs.register(server, cfg)
     job_manager = jobs.register(server, cfg)

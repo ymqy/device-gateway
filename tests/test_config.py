@@ -17,7 +17,11 @@ FULL = """
   "roots": ["~/dev"],
   "agents": {"opencode": "opencode run {prompt}"},
   "skillsDirs": ["~/.agents/skills"],
-  "mounts": {"gui": {"command": "cua-driver"}},
+  "mounts": {
+    "gui": {"command": "cua-driver"},
+    "extra": {"command": "some-mcp", "args": ["serve", "--x"], "env": {"K": "V"},
+              "tools": ["t1", "t2"], "enabled": false},
+  },
   "policy": {"deny": ["^shutdown"], "rewriteRmToTrash": false},
   "logging": {"shellCommands": true},
 }
@@ -48,7 +52,12 @@ def test_full_file(dg_home):
     assert cfg.roots == ["~/dev"]
     assert cfg.agents["opencode"] == "opencode run {prompt}"
     assert cfg.skillsDirs == ["~/.agents/skills"]
-    assert cfg.mounts["gui"]["command"] == "cua-driver"
+    assert cfg.mounts["gui"].command == "cua-driver"
+    assert cfg.mounts["gui"].args == [] and cfg.mounts["gui"].tools == []
+    assert cfg.mounts["gui"].enabled is True and cfg.mounts["gui"].env == {}
+    extra = cfg.mounts["extra"]
+    assert extra.command == "some-mcp" and extra.args == ["serve", "--x"]
+    assert extra.env == {"K": "V"} and extra.tools == ["t1", "t2"] and extra.enabled is False
     assert cfg.policy.deny == ["^shutdown"]
     assert cfg.policy.rewriteRmToTrash is False
     assert cfg.logging.shellCommands is True
@@ -84,6 +93,18 @@ def test_explicit_public_base_url_wins_over_port():
         ({"roots": "~"}, "must be an array"),
         ({"agents": {"a": 1}}, "must be a string"),
         ({"mounts": []}, "'mounts' must be an object"),
+        ({"mounts": {"gui": []}}, "'mounts.gui' must be an object"),
+        ({"mounts": {"gui": {}}}, "command' is required"),
+        ({"mounts": {"gui": {"command": "  "}}}, "must not be empty"),
+        ({"mounts": {"gui": {"command": 1}}}, "must be a string"),
+        ({"mounts": {"gui": {"command": "x", "nope": 1}}}, "unknown mounts.gui keys"),
+        ({"mounts": {"gui": {"command": "x", "args": "y"}}}, "must be an array"),
+        ({"mounts": {"gui": {"command": "x", "env": {"K": 1}}}}, "must be a string"),
+        ({"mounts": {"gui": {"command": "x", "tools": "t"}}}, "must be an array"),
+        ({"mounts": {"gui": {"command": "x", "tools": ["t", ""]}}}, "must not be empty"),
+        ({"mounts": {"gui": {"command": "x", "tools": ["t", "t"]}}}, "duplicates"),
+        ({"mounts": {"gui": {"command": "x", "enabled": "yes"}}}, "must be a boolean"),
+        ({"mounts": {"bad prefix": {"command": "x"}}}, "mount prefix"),
         ({"policy": {"nope": 1}}, "unknown policy keys"),
         ({"logging": {"shellCommands": "yes"}}, "must be a boolean"),
         ({"no_such_key": 1}, "unknown config keys"),

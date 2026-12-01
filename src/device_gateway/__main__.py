@@ -34,8 +34,20 @@ _CONFIG_TEMPLATE = """{{
   "skillsDirs": ["~/.agents/skills"],
   // Async jobs (M2): max concurrently running agents, the rest queue FIFO
   "jobs": {{ "maxConcurrent": 2 }},
-  // Mounted stdio MCP servers (M3), e.g. {{"gui": {{"command": "cua-driver"}}}}
-  "mounts": {{}},
+  // Mounted stdio MCP servers (M3): the gateway spawns each command as a long-lived
+  // MCP client and exposes its tools as <prefix>.<tool>. "tools" is a whitelist
+  // (empty/omitted = all tools); "enabled": false parks a mount. A crashed child
+  // restarts automatically (backoff, cap 60s); while down its tools return
+  // {{"ok": false, "error": "mount <prefix> is restarting", "hint": ...}}.
+  "mounts": {{
+    "gui": {{
+      "command": "cua-driver",
+      "args": ["mcp"],
+      "tools": ["list_apps", "list_windows", "launch_app", "get_window_state",
+                "get_desktop_state", "click", "type_text", "press_key", "scroll",
+                "set_value", "run_steps", "kill_app"]
+    }}
+  }},
   // Shell policy (M1): extra deny regexes; rm is rewritten to trash unless disabled.
   "policy": {{ "deny": [], "rewriteRmToTrash": true }},
   // Audit: record full shell command text (default: word count only)

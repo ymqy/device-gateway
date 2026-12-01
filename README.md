@@ -18,7 +18,9 @@ page + refresh + revoke), audit JSONL, `device.info`. **M1 done**: `shell.exec`
 with the policy engine (deny table + `rm` → `trash` rewrite) and `fs.*` tools
 restricted to allowed roots. **M2 done**: async `job.*` agent jobs (detached
 processes + SQLite store + queueing) and `skill.*` over local SKILL.md dirs.
-M3 (GUI mounts) next.
+**M3 done**: mounted stdio MCP servers (`mounts.*` config, long-lived shared
+session, whitelist, auto-restart with backoff) with `gui.*` = cua-driver as the
+default mount. M4 (deployment + end-to-end) next.
 
 ## Quickstart (dev)
 
@@ -47,7 +49,7 @@ M0 endpoints (all URLs derive from `publicBaseUrl` in the config):
 
 | Tool | Purpose | Annotations |
 |---|---|---|
-| `device.info` | Device name, macOS version, uptime, disk, mounted servers | read-only |
+| `device.info` | Device name, macOS version, uptime, disk, mount statuses (`{name, status, toolCount}`) | read-only |
 | `shell.exec` | Run one bash command (pipes/`&&`/redirects), default 60 s timeout, stdout/stderr each capped at 64 KB; timeout kills the whole process group | destructiveHint |
 | `fs.read` | Read a UTF-8 file inside `roots` (default cap 256 KB, `truncated` flag) | read-only |
 | `fs.write` | Write/append a file inside `roots`, parent dirs auto-created | destructiveHint |
@@ -60,6 +62,38 @@ M0 endpoints (all URLs derive from `publicBaseUrl` in the config):
 | `job.list` | Recent jobs, newest first (`limit`, default 20) | read-only |
 | `skill.list` | Scan `skillsDirs` (default `~/.agents/skills`), parse SKILL.md frontmatter | read-only |
 | `skill.run` | Run a skill as a job: prompt = SKILL.md + `## User request` + args | destructiveHint |
+| `gui.*` | Mounted cua-driver subset (12 tools: `list_apps` `list_windows` `launch_app` `get_window_state` `get_desktop_state` `click` `type_text` `press_key` `scroll` `set_value` `run_steps` `kill_app`); annotations/schemas per source server | per source tool |
+
+## Mounted MCP servers (M3)
+
+Any local stdio MCP server can be mounted declaratively; the default config
+mounts `gui` = `cua-driver mcp`:
+
+```jsonc
+"mounts": {
+  "gui": {
+    "command": "cua-driver",
+    "args": ["mcp"],
+    "env": {},                       // merged over the safe default env
+    "tools": ["list_windows", ...],  // whitelist; empty/omitted = all tools
+    "enabled": true                  // false parks the mount (status: disabled)
+  }
+}
+```
+
+- The gateway spawns each command at startup as a **long-lived stdio MCP
+  client with one shared session** (never per-request spawns — GUI session
+  state would be lost) and merges its whitelisted tools into the tool surface
+  as `<prefix>.<tool>` (e.g. `gui.list_windows`). Source description (with a
+  `[mounted from <prefix>]` header line), title, annotations and input/output
+  schemas pass through; calls forward verbatim, serialized on the single
+  session (GUI ordering).
+- Crash recovery: a dead child is respawned with exponential backoff
+  (1s → 2s → 4s → … capped at 60s). The tool table stays registered across
+  the gap; calls then return `{ok:false, error:"mount <prefix> is
+  restarting", hint}` (a structured tool error, never a 500). `device.info`
+  reports per-mount `status: connected|restarting|failed|disabled` plus
+  `toolCount`. Gateway shutdown terminates the children.
 
 `job.*` implements the async protocol (DESIGN.md §5.2): the agent CLI template
 (built-in `opencode run {prompt}` / `codex exec {prompt}` / `claude -p

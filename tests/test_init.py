@@ -22,6 +22,15 @@ def test_init_creates_everything(dg_home):
     assert re.fullmatch(r"[A-Za-z0-9_-]{4,64}", cfg.pathSecret)
     assert cfg.port == 7788
 
+    # M3 default mount: gui = cua-driver mcp with the 12-tool core whitelist
+    gui = cfg.mounts["gui"]
+    assert gui.command == "cua-driver" and gui.args == ["mcp"] and gui.enabled is True
+    assert gui.tools == [
+        "list_apps", "list_windows", "launch_app", "get_window_state",
+        "get_desktop_state", "click", "type_text", "press_key", "scroll",
+        "set_value", "run_steps", "kill_app",
+    ]
+
     auth = dg_home / "auth.json"
     assert auth.stat().st_mode & 0o777 == 0o600
     password = json.loads(auth.read_text())["owner_password"]
