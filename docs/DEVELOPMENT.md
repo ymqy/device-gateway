@@ -68,11 +68,14 @@ dev 模式可 `DG_AUTH=disable` 跳过 OAuth 便于纯功能调试——生产�
 
 ## 部署（M4）
 
-- launchd：`dg install-launchd` 写 `~/Library/LaunchAgents/com.device-gateway.{server,tunnel}.plist`，
-  `KeepAlive`，日志 `~/.device-gateway/logs/`。
-- 隧道：起步 `cloudflared tunnel --url http://127.0.0.1:7788`（quick tunnel，
-  验证用）；正式用命名 tunnel 绑 `<设备>.example.com`，`publicBaseUrl` 同步更新。
+- launchd：`dg install-launchd` 写 `~/Library/LaunchAgents/io.local.devicegateway.plist`
+  （单 plist；隧道不在本机 launchd，见下），`KeepAlive` + `RunAtLoad` +
+  `ThrottleInterval=10`，日志 `<DG_HOME>/logs/`；install/uninstall 幂等。
+- 隧道：本机 quick tunnel 在当前网络（fake-IP TUN 代理）不可用；实际采用
+  ECS 中继 `scripts/edge-tunnel.sh`（Mac ssh -R → ECS cloudflared →
+  trycloudflare.com），`--set-base-url` 同步 `publicBaseUrl`。
 - Gemini 重连：换隧道/域名后需在 Gemini 删除连接器重新添加（OAuth 按 origin）。
+- 全部部署细节与已知限制：docs/DEPLOYMENT.md。
 
 ## 子 agent 协作流程
 

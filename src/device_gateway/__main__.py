@@ -1,17 +1,21 @@
-"""`dg` CLI: init / serve (M0). tunnel / install-launchd / client create come in M4."""
+"""`dg` CLI: init / serve / status / install-launchd / uninstall-launchd (M4)."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import secrets
 import socket
+import sys
+import time
 from pathlib import Path
 
 import click
+import httpx2 as httpx
 import uvicorn
 
-from . import __version__, paths
+from . import __version__, launchd, paths
 from .app import auth_enabled, build_asgi_app
 from .config import load_config
 
@@ -117,6 +121,130 @@ def serve(host: str | None, port: int | None) -> None:
     if not auth_enabled():
         click.echo("WARNING: DG_AUTH=disable - OAuth is OFF (debug only, never in production).")
     uvicorn.run(build_asgi_app(cfg), host=cfg.host, port=cfg.port, log_level="info")
+
+
+@main.command("install-launchd")
+@click.option(
+    "--port",
+    default=None,
+    type=int,
+    help="Append `--port N` to `dg serve` in the plist (default: config port).",
+)
+def install_launchd(port: int | None) -> None:
+    """Install the launchd agent that keeps `dg serve` running (KeepAlive).
+
+    Writes ~/Library/LaunchAgents/io.local.devicegateway.plist and loads it
+    with launchctl bootstrap. Idempotent: a previously loaded copy is booted out
+    first. The public edge is not a launchd job here; see scripts/edge-tunnel.sh.
+    """
+    try:
+        plist = launchd.install(port=port)
+    except launchd.LaunchdError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"plist:   {plist}")
+    click.echo(f"loaded:  launchctl bootstrap gui/{os.getuid()} {launchd.LABEL}")
+    click.echo(f"logs:    {launchd.logs_dir()}/dg-server.{{out,err}}.log")
+    click.echo("edge:    not a launchd job here - run scripts/edge-tunnel.sh (docs/DEPLOYMENT.md)")
+
+
+@main.command("uninstall-launchd")
+def uninstall_launchd() -> None:
+    """Boot out the launchd agent and delete its plist. Idempotent."""
+    removed = launchd.uninstall()
+    click.echo("unloaded: launchctl bootout issued" if removed else "nothing loaded to remove")
+    click.echo(f"plist:   {launchd.plist_path()} {'deleted' if removed else 'not present'}")
+
+
+def _live_access_token() -> str | None:
+    """Longest-lived unexpired access token in oauth.json, or None.
+
+    `dg status` has no OAuth client of its own; reusing a still-valid token
+    (Gemini refreshes roughly hourly) is the cheapest way to reach device.info.
+    When none is live we degrade to healthz-only and say so.
+    """
+    try:
+        data = json.loads(paths.oauth_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    now = time.time()
+    best: dict[str, object] | None = None
+    for entry in data.get("access", {}).values():
+        if (
+            isinstance(entry, dict)
+            and entry.get("expires_at", 0) > now
+            and (best is None or entry["expires_at"] > best["expires_at"])
+        ):
+            best = entry
+    return str(best["token"]) if best else None
+
+
+async def _fetch_device_info(base: str, path_secret: str, token: str | None) -> dict:
+    """One-shot MCP tools/call device.info over Streamable HTTP (local endpoint)."""
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    async with (
+        httpx.AsyncClient(headers=headers, timeout=15) as client,
+        streamable_http_client(f"{base}/{path_secret}/mcp", http_client=client) as streams,
+    ):
+        read, write = streams
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            result = await session.call_tool("device.info", {})
+            return json.loads(result.content[0].text)
+
+
+@main.command()
+@click.option("--timeout", default=3.0, type=float, help="HTTP timeout for /healthz (seconds).")
+def status(timeout: float) -> None:
+    """Print local gateway status (/healthz) plus mount statuses when reachable.
+
+    Mount statuses come from device.info over an authenticated MCP call, which
+    needs a Bearer token: we reuse the longest-lived unexpired access token in
+    oauth.json (issued to Gemini). With no live token we print healthz-only and
+    note it; with DG_AUTH=disable no token is needed.
+    """
+    cfg = load_config()
+    base = f"http://{cfg.host}:{cfg.port}"
+    try:
+        resp = httpx.get(f"{base}/healthz", timeout=timeout)
+        resp.raise_for_status()
+        health = resp.json()
+    except Exception as exc:
+        click.echo(f"gateway: NOT RUNNING at {base} ({type(exc).__name__})")
+        click.echo("hint:    start it with `dg serve`, or `dg install-launchd` to keep it alive")
+        sys.exit(1)
+
+    click.echo(f"gateway: RUNNING     {base}")
+    click.echo(f"device:  {health.get('deviceName')} (device-gateway {health.get('version')})")
+    click.echo(f"endpoint: {cfg.resolved_public_base_url()}/{cfg.pathSecret}/mcp")
+
+    token: str | None = None
+    if auth_enabled():
+        token = _live_access_token()
+        if token is None:
+            click.echo("mounts:  n/a - device.info needs a Bearer token and oauth.json has no")
+            click.echo("         unexpired access token right now (ask a connected client, or")
+            click.echo("         run an OAuth flow within the last hour and retry)")
+            return
+    try:
+        info = asyncio.run(_fetch_device_info(base, cfg.pathSecret, token))
+    except Exception as exc:
+        click.echo(f"mounts:  n/a - MCP device.info call failed: {type(exc).__name__}: {exc}")
+        return
+    if not info.get("ok"):
+        click.echo(f"mounts:  n/a - device.info returned: {info}")
+        return
+
+    click.echo(f"uptime:  {info['uptimeSeconds']}s, root disk used {info['disk']['usedPercent']}%")
+    mounts = info.get("mounts") or []
+    if not mounts:
+        click.echo("mounts:  none configured")
+        return
+    click.echo("mounts:")
+    for m in mounts:
+        click.echo(f"  {m['name']:<12} {m['status']} ({m['toolCount']} tools)")
 
 
 if __name__ == "__main__":

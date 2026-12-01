@@ -131,6 +131,10 @@ com.device-gateway.tunnel  → cloudflared ingress → 7788
   → launchd 拉起，detached job 不受影响。
 - Edge 可替换：网关只依赖 `publicBaseUrl` 配置 + 本地端口，cloudflared /
   Tailscale Funnel / frp 均可，切换只需改 publicBaseUrl 并在 Gemini 重连一次。
+- **M4 实现注记（2026-12-01）**：本机 quick tunnel 被网络阻断（fake-IP TUN 代理
+  断 QUIC/HTTP2），隧道本体移到境外 ECS 上的 systemd unit，本机 launchd 只有
+  单 plist `io.local.devicegateway`（server），隧道由 `scripts/edge-tunnel.sh`
+  驱动。详见 docs/DEPLOYMENT.md。
 
 ## 8. 技术选型
 

@@ -20,7 +20,10 @@ restricted to allowed roots. **M2 done**: async `job.*` agent jobs (detached
 processes + SQLite store + queueing) and `skill.*` over local SKILL.md dirs.
 **M3 done**: mounted stdio MCP servers (`mounts.*` config, long-lived shared
 session, whitelist, auto-restart with backoff) with `gui.*` = cua-driver as the
-default mount. M4 (deployment + end-to-end) next.
+default mount. **M4 deployment part done**: `dg install-launchd` /
+`uninstall-launchd` / `status`, `scripts/edge-tunnel.sh` (ECS relay) and
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md); public tunnel + Gemini E2E in
+progress.
 
 ## Quickstart (dev)
 
@@ -122,11 +125,29 @@ commands: word count only unless `logging.shellCommands=true`).
 State lives in `DG_HOME` (default `~/.device-gateway`; `DG_CONFIG` overrides the
 config path). `DG_AUTH=disable` skips OAuth for debugging only.
 
-## Connect Gemini (once M4 ready)
+## Deploy (M4)
 
 ```bash
-cloudflared tunnel --url http://127.0.0.1:7788   # quick tunnel for testing
-# set publicBaseUrl to the tunnel URL, restart dg serve
+uv run dg install-launchd [--port N]   # KeepAlive LaunchAgent io.local.devicegateway
+uv run dg status                       # healthz + mount statuses (reuses a live token)
+uv run dg uninstall-launchd            # bootout + delete plist (idempotent)
+
+scripts/edge-tunnel.sh start [--set-base-url]  # ECS relay -> trycloudflare URL
+scripts/edge-tunnel.sh url | status | stop
+```
+
+The local cloudflared quick tunnel is unusable on this network (fake-IP TUN
+proxy breaks QUIC/HTTP/2 to the Cloudflare edge), so the edge runs on an Aliyun
+ECS: `Mac --ssh -R--> ECS --cloudflared--> https://<random>.trycloudflare.com`.
+Topology, launchd details, ECS components and known limits:
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+## Connect Gemini
+
+```bash
+scripts/edge-tunnel.sh start --set-base-url   # prints the current tunnel URL
 # Gemini Desktop → Customize → Connectors → + Custom → Cloud MCP
 # URL: https://<tunnel-host>/<pathSecret>/mcp
+# quick-tunnel URLs drift on restart: re-run the command above, then re-add the
+# connector in Gemini (OAuth is per origin)
 ```
