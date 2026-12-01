@@ -113,7 +113,7 @@ def serve(host: str | None, port: int | None) -> None:
     if port:
         cfg.port = port
     base = cfg.resolved_public_base_url()
-    click.echo(f"DeviceGateway '{cfg.resolved_device_name}' -> {base}/{cfg.pathSecret}/mcp")
+    click.echo(f"DeviceGateway '{cfg.resolved_device_name()}' -> {base}/{cfg.pathSecret}/mcp")
     if not auth_enabled():
         click.echo("WARNING: DG_AUTH=disable - OAuth is OFF (debug only, never in production).")
     uvicorn.run(build_asgi_app(cfg), host=cfg.host, port=cfg.port, log_level="info")
