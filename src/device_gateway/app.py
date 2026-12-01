@@ -1,0 +1,153 @@
+"""FastMCP (MCPServer) assembly: providers, auth, audit middleware, custom routes."""
+
+from __future__ import annotations
+
+import hmac
+import os
+
+from mcp.server.mcpserver import MCPServer
+from pydantic import AnyHttpUrl
+from starlette.applications import Starlette
+from starlette.middleware.cors import CORSMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route, request_response
+from starlette.types import ASGIApp
+
+from . import __version__, paths
+from .audit import AuditMiddleware, AuditWriter
+from .auth.approve import register_approval_page
+from .auth.provider import JsonOAuthProvider
+from .auth.store import JsonStore
+from .config import Config
+from .providers import device
+
+
+def auth_enabled() -> bool:
+    """DG_AUTH=disable skips OAuth for local debugging only (never in production)."""
+    return os.environ.get("DG_AUTH", "").strip().lower() != "disable"
+
+
+def build_server(cfg: Config) -> MCPServer:
+    """Compose the gateway server per config. All state lives under DG_HOME."""
+    paths.ensure_dirs()
+    base = cfg.resolved_public_base_url()
+    mcp_path = f"/{cfg.pathSecret}/mcp"
+
+    audit_mw = AuditMiddleware(AuditWriter(paths.audit_dir()), shell_full=cfg.logging.shellCommands)
+
+    provider: JsonOAuthProvider | None = None
+    auth_settings = None
+    if auth_enabled():
+        provider = JsonOAuthProvider(
+            JsonStore(paths.oauth_file()),
+            public_base_url=base,
+            path_secret=cfg.pathSecret,
+        )
+        from mcp.server.auth.settings import (
+            AuthSettings,
+            ClientRegistrationOptions,
+            RevocationOptions,
+        )
+
+        # issuer sits at the origin root; AS endpoints are /register /authorize /token /revoke.
+        # validate_token_resource=False: tokens are opaque random strings issued only for this
+        # device, so we don't enforce the RFC 8707 resource binding (some clients omit it).
+        auth_settings = AuthSettings(
+            issuer_url=AnyHttpUrl(base),
+            resource_server_url=AnyHttpUrl(f"{base}{mcp_path}"),
+            client_registration_options=ClientRegistrationOptions(enabled=True),
+            revocation_options=RevocationOptions(enabled=True),
+            validate_token_resource=False,
+        )
+
+    server = MCPServer(
+        name=cfg.resolved_device_name(),
+        version=__version__,
+        instructions=(
+            "DeviceGateway exposes this Mac as one device. device.info reports status; "
+            "more tools (shell, files, jobs, GUI) arrive in later milestones."
+        ),
+        auth=auth_settings,
+        auth_server_provider=provider,
+        middleware=[audit_mw],
+    )
+
+    device.register(server, cfg)
+
+    @server.custom_route("/healthz", methods=["GET"])
+    async def healthz(request: Request) -> JSONResponse:
+        return JSONResponse(
+            {"ok": True, "deviceName": cfg.resolved_device_name(), "version": __version__}
+        )
+
+    if provider is not None:
+        register_approval_page(server, provider, cfg.pathSecret)
+
+    return server
+
+
+def build_asgi_app(cfg: Config) -> ASGIApp:
+    """Streamable HTTP ASGI app: MCP at /<pathSecret>/mcp plus auth/healthz routes.
+
+    DNS-rebinding protection is off: the gateway is reached through a replaceable
+    HTTPS edge (cloudflared/Tailscale/frp) whose Host header is not the local one;
+    the dark path + OAuth are the real defenses (DESIGN.md section 5.4).
+    """
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    server = build_server(cfg)
+    app = server.streamable_http_app(
+        streamable_http_path=f"/{cfg.pathSecret}/mcp",
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+    provider = server._auth_server_provider  # noqa: SLF001 - no public accessor in the SDK
+    if provider is not None:
+        _replace_revoke_route(app, provider)
+    return app
+
+
+def _replace_revoke_route(app: Starlette, provider: JsonOAuthProvider) -> None:
+    """Swap the SDK /revoke route for a public-client-friendly one (RFC 7009).
+
+    The SDK's RevocationRequest requires a `client_secret` field to be present,
+    but public clients (DCR with token_endpoint_auth_method=none, which is what
+    Gemini registers as) have none - Google's Linked-apps unbind would get a 400.
+    """
+
+    async def revoke(request: Request) -> Response:
+        form = await request.form()
+        client_id = form.get("client_id")
+        token_str = form.get("token")
+        if not isinstance(client_id, str) or not isinstance(token_str, str) or not token_str:
+            return JSONResponse(
+                {"error": "invalid_request", "error_description": "token and client_id required"},
+                status_code=400,
+            )
+        client = await provider.get_client(client_id)
+        if client is None:
+            return JSONResponse({"error": "unauthorized_client"}, status_code=401)
+        if client.client_secret:  # confidential client must prove the secret
+            secret = form.get("client_secret")
+            if not isinstance(secret, str) or not hmac.compare_digest(secret, client.client_secret):
+                return JSONResponse({"error": "unauthorized_client"}, status_code=401)
+        token = await provider.load_access_token(token_str)
+        if token is None:
+            token = await provider.load_refresh_token(client, token_str)
+        # RFC 7009: unknown/foreign tokens still answer 200; only revoke our own.
+        if token is not None and token.client_id == client_id:
+            await provider.revoke_token(token)
+        return Response(
+            status_code=200,
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+    cors = CORSMiddleware(
+        request_response(revoke),
+        allow_origins="*",
+        allow_methods=["POST", "OPTIONS"],
+    )
+    for i, route in enumerate(app.routes):  # starlette matches routes in list order
+        if isinstance(route, Route) and route.path == "/revoke":
+            app.routes[i] = Route("/revoke", endpoint=cors, methods=["POST", "OPTIONS"])
+            break

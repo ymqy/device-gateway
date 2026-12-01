@@ -1,0 +1,72 @@
+# 冒烟用例
+
+> 分两级：**L1 自动化**（`uv run pytest -q` + `scripts/smoke.sh`，随时可跑）；
+> **L2 真机**（对 Gemini Desktop / Web 实测，里程碑验收时人工或 cua-driver 驱动执行）。
+> 记录格式：用例号 / 日期 / 结果（PASS-FAIL）/ 备注，追加到本文件末尾"执行记录"。
+
+## S1 服务与认证（M0）
+
+| ID | 用例 | 步骤 | 预期 |
+|---|---|---|---|
+| S1-1 | 健康检查 | `dg serve` 后 `curl /healthz` | `{ok:true, deviceName...}` |
+| S1-2 | 未认证拒绝 | MCP client 直连 `/<secret>/mcp` 不带 token | 401 + WWW-Authenticate 指向元数据 |
+| S1-3 | OAuth 全流程 | 脚本：DCR 注册 → authorize 输 Owner 密码 → code → token | 拿 token 后 tools/list 成功 |
+| S1-4 | 密码错误限流 | authorize 连错 6 次 | 第 6 次被限流拒绝 |
+| S1-5 | token 撤销 | revoke 后调 tools/list | 401 |
+| S1-6 | refresh | access token 过期后用 refresh 换新 | 成功 |
+
+## S2 shell 与文件（M1）
+
+| ID | 用例 | 步骤 | 预期 |
+|---|---|---|---|
+| S2-1 | 基本执行 | `shell.exec("echo hi")` | stdout=hi, exit=0 |
+| S2-2 | 超时 | `shell.exec("sleep 5", timeout=2)` | 超时标记，非挂死 |
+| S2-3 | 拒绝表 | `shell.exec("sudo ls")` | ok=false + 原因，未执行 |
+| S2-4 | rm→trash | 临时目录 `rm tmpfile` 后检查 | 文件进 `~/.Trash`，原位置消失 |
+| S2-5 | roots 逃逸 | `fs.read("/etc/passwd")`（roots 外） | 拒绝 + hint |
+| S2-6 | 写建目录 | `fs.write("sub/dir/a.txt")` | 自动建父目录成功 |
+| S2-7 | 审计 | 执行 S2-1~S2-4 后查 audit JSONL | 每调用一行；默认无命令全文 |
+
+## S3 作业与 Skill（M2）
+
+| ID | 用例 | 步骤 | 预期 |
+|---|---|---|---|
+| S3-1 | 起停 | `job.start(opencode, "echo hello 后退出")` → status 轮询 | queued→running→done，exit=0 |
+| S3-2 | 网关重启存活 | job running 时 kill 网关重启 → status | 状态可查，job 继续 |
+| S3-3 | 增量输出 | status 带 cursor 两次 | 第二次只返回新增 |
+| S3-4 | cancel | 长任务 cancel | 进程组消失，状态 cancelled |
+| S3-5 | 并发上限 | 同时起 3 个（上限 2） | 第 3 个 queued + 原因 |
+| S3-6 | skill.list | 扫 `~/.agents/skills` | 含 example-skill/cua-driver 等真实 skill |
+| S3-7 | skill.run | 跑一个轻量 skill | job 正常完成 |
+
+## S4 挂载（M3）
+
+| ID | 用例 | 步骤 | 预期 |
+|---|---|---|---|
+| S4-1 | gui 工具展开 | tools/list | 含 `gui.list_windows` 等白名单项，无白名单外项 |
+| S4-2 | 转发正确 | `gui.list_windows` | 返回真实窗口列表 |
+| S4-3 | 崩溃恢复 | kill cua-driver 子进程 | 退避重启后工具恢复 |
+| S4-4 | 离线语义 | 子进程重启窗口内调用 | 结构化错误，非 500 |
+
+## S5 端到端（M4，L2 真机）
+
+隧道：`cloudflared tunnel --url http://127.0.0.1:7788`（quick tunnel）取
+`https://<random>.trycloudflare.com`。
+
+| ID | 用例 | 步骤 | 预期 |
+|---|---|---|---|
+| S5-1 | Desktop 添加 | Gemini Desktop → Customize → Connectors → + Custom → **Cloud MCP** 填 `https://<host>/<secret>/mcp` → Next | 弹 OAuth 授权页（Owner 密码） |
+| S5-2 | 连接成功 | 授权后回 Connectors 列表 | 应用出现且 connected |
+| S5-3 | 只读调用 | 聊天 `@device-gateway 这台电脑现在什么状态` | 调 device.info，回答含设备名 |
+| S5-4 | 写确认 | `@device-gateway 在 ~/dev/tmp-demo 建一个 hello.txt 写入 hi` | Gemini 弹写确认；文件真实创建 |
+| S5-5 | 危险拒绝 | `@device-gateway 用 sudo 看根目录` | 工具返回拒绝原因，Gemini 转述 |
+| S5-6 | agent 作业 | `@device-gateway 让 opencode 在 ~/dev/tmp-demo 写个 hello.py 并运行` | job.start→轮询→done，文件存在 |
+| S5-7 | GUI | `@device-gateway 截个屏看看当前有什么窗口` | gui.screenshot / gui.list_windows 被调用 |
+| S5-8 | 断线语义 | 停 cloudflared 后再调用 | Gemini 报连接失败（非误导结果） |
+| S5-9 | Web 一致性 | 同 URL 在 gemini.google.com 添加并跑 S5-3 | 行为一致 |
+
+## 执行记录
+
+| 日期 | 用例 | 结果 | 备注 |
+|---|---|---|---|
+| （待填） | | | |
