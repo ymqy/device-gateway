@@ -70,3 +70,4 @@
 | 日期 | 用例 | 结果 | 备注 |
 |---|---|---|---|
 | （待填） | | | |
+| 2026-12-01 | S2-1..S2-7 | PASS (L1) | M1 自动化：tests/test_shell.py（S2-1/2/3/4，含 ~/.Trash 断言）、tests/test_fs.py + tests/test_m1_integration.py（S2-5/6）、集成测试审计断言（S2-7）；`uv run pytest -q` 147 passed |

@@ -20,7 +20,7 @@ from .auth.approve import register_approval_page
 from .auth.provider import JsonOAuthProvider
 from .auth.store import JsonStore
 from .config import Config
-from .providers import device
+from .providers import device, fs, shell
 
 
 def auth_enabled() -> bool:
@@ -66,7 +66,9 @@ def build_server(cfg: Config) -> MCPServer:
         version=__version__,
         instructions=(
             "DeviceGateway exposes this Mac as one device. device.info reports status; "
-            "more tools (shell, files, jobs, GUI) arrive in later milestones."
+            "shell.exec runs policy-gated commands (rm is rewritten to trash, destructive "
+            "commands are denied); fs.read/write/list/search operate inside the allowed "
+            "roots. Jobs and GUI tools arrive in later milestones."
         ),
         auth=auth_settings,
         auth_server_provider=provider,
@@ -74,6 +76,8 @@ def build_server(cfg: Config) -> MCPServer:
     )
 
     device.register(server, cfg)
+    shell.register(server, cfg)
+    fs.register(server, cfg)
 
     @server.custom_route("/healthz", methods=["GET"])
     async def healthz(request: Request) -> JSONResponse:

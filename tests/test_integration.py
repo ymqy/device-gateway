@@ -37,21 +37,18 @@ def _free_port() -> int:
 
 
 @contextlib.contextmanager
-def running_gateway(home, *, env_extra=None, password=PASSWORD):
+def running_gateway(home, *, env_extra=None, password=PASSWORD, config_extra=None):
     home.mkdir(parents=True, exist_ok=True)
     port = _free_port()
     base = f"http://127.0.0.1:{port}"
-    (home / "config.jsonc").write_text(
-        json.dumps(
-            {
-                "port": port,
-                "publicBaseUrl": base,
-                "pathSecret": SECRET,
-                "deviceName": DEVICE,
-            }
-        ),
-        encoding="utf-8",
-    )
+    config = {
+        "port": port,
+        "publicBaseUrl": base,
+        "pathSecret": SECRET,
+        "deviceName": DEVICE,
+    }
+    config.update(config_extra or {})
+    (home / "config.jsonc").write_text(json.dumps(config), encoding="utf-8")
     auth = home / "auth.json"
     auth.write_text(json.dumps({"owner_password": password}), encoding="utf-8")
     auth.chmod(0o600)
