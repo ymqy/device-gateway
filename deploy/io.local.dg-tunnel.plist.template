@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  DeviceGateway 隧道 LaunchAgent 模板（手动维护的 plist 的仓库副本）。
+
+  用法（新设备接入）：
+    1. 把 {{TUNNEL_TOKEN}} 替换为 ~/.cloudflared/<隧道名>.token 的内容
+       （Cloudflare API: POST /accounts/<acct>/tunnels 响应里的 token 字段）
+    2. 存为 ~/Library/LaunchAgents/io.local.dg-tunnel.plist
+    3. launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.local.dg-tunnel.plist
+
+  依赖：~/.cloudflared/config.yml（ingress → http://127.0.0.1:7788，兜底 404）。
+  真实 token 不进 git；本文件只是结构模板。详见 docs/DEPLOYMENT.md §3/§4。
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>io.local.dg-tunnel</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/cloudflared</string>
+    <string>tunnel</string>
+    <string>--config</string><string>~/.cloudflared/config.yml</string>
+    <string>run</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>TUNNEL_TOKEN</key><string>{{TUNNEL_TOKEN}}</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>~/.device-gateway/logs/dg-tunnel.out.log</string>
+  <key>StandardErrorPath</key><string>~/.device-gateway/logs/dg-tunnel.err.log</string>
+</dict>
+</plist>

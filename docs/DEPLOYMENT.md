@@ -67,7 +67,7 @@ Essentially Off + Bot Fight Mode = Off，修 Google 抓取端 403）需面板手
 | 服务 | Label | 来源 |
 |---|---|---|
 | 网关 | `io.local.devicegateway` | `dg install-launchd` 生成（幂等：先 bootout 再 bootstrap） |
-| 隧道 | `io.local.dg-tunnel` | 手工维护 plist（`cloudflared tunnel --config ~/.cloudflared/config.yml run`，`TUNNEL_TOKEN` 环境变量，KeepAlive + ThrottleInterval 10） |
+| 隧道 | `io.local.dg-tunnel` | 手工维护 plist（仓库有模板 `deploy/io.local.dg-tunnel.plist.template`，替换 `{{TUNNEL_TOKEN}}` 后安装；`cloudflared tunnel --config ~/.cloudflared/config.yml run`，KeepAlive + ThrottleInterval 10） |
 
 网关 plist 关键字段（`dg install-launchd`）：
 

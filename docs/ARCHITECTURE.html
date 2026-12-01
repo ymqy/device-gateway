@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>DeviceGateway 架构 · 域名 · 链路</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2330; --line:#30363d;
+    --txt:#e6edf3; --dim:#8b949e; --acc:#58a6ff; --green:#3fb950;
+    --orange:#d29922; --red:#f85149; --purple:#bc8cff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);
+       font:14px/1.65 -apple-system,"PingFang SC",sans-serif;padding:32px 24px 80px}
+  .wrap{max-width:1080px;margin:0 auto}
+  h1{font-size:22px;margin:0 0 4px}
+  h2{font-size:17px;margin:44px 0 14px;color:var(--acc);
+     border-bottom:1px solid var(--line);padding-bottom:8px}
+  .sub{color:var(--dim);margin-bottom:28px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+         padding:18px 20px;margin-bottom:14px}
+  .row{display:flex;gap:12px;flex-wrap:wrap;align-items:stretch}
+  .box{background:var(--panel2);border:1px solid var(--line);border-radius:8px;
+       padding:10px 14px;flex:1;min-width:150px}
+  .box b{display:block;margin-bottom:2px}
+  .box small{color:var(--dim);display:block;line-height:1.5}
+  .tag{display:inline-block;font-size:11px;padding:1px 8px;border-radius:10px;
+       border:1px solid var(--line);color:var(--dim);margin-left:6px;vertical-align:1px}
+  .g{border-color:#2ea04366}.g b{color:var(--green)}
+  .b{border-color:#58a6ff66}.b b{color:var(--acc)}
+  .o{border-color:#d2992266}.o b{color:var(--orange)}
+  .p{border-color:#bc8cff66}.p b{color:var(--purple)}
+  .arrow{align-self:center;color:var(--dim);font-size:18px;padding:0 2px;flex:0}
+  .flow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:8px 0}
+  .flow .box{flex:0 0 auto;min-width:0}
+  table{border-collapse:collapse;width:100%;margin:8px 0}
+  th,td{border:1px solid var(--line);padding:7px 12px;text-align:left;font-size:13px}
+  th{background:var(--panel2);color:var(--dim);font-weight:600}
+  code{background:#21262d;border-radius:4px;padding:1px 6px;font-size:12.5px;
+       color:#79c0ff;font-family:ui-monospace,Menlo,monospace}
+  .seq{counter-reset:step}
+  .seq .step{display:flex;gap:14px;padding:9px 0;border-bottom:1px dashed #21262d}
+  .seq .step:last-child{border-bottom:none}
+  .seq .n{counter-increment:step;flex:0 0 26px;height:26px;border-radius:50%;
+          background:var(--panel2);border:1px solid var(--acc);color:var(--acc);
+          display:flex;align-items:center;justify-content:center;font-size:12px}
+  .seq .n:before{content:counter(step)}
+  .seq .who{flex:0 0 130px;color:var(--dim);font-size:12.5px;padding-top:3px}
+  .seq .what{flex:1}
+  .ok{color:var(--green)}.warn{color:var(--orange)}.bad{color:var(--red)}
+  .legend{color:var(--dim);font-size:12.5px;margin-top:6px}
+</style>
+</head>
+<body><div class="wrap">
+
+<h1>DeviceGateway — 架构 · 域名 · 链路</h1>
+<div class="sub">把这台 Mac 变成一个 Gemini 应用 · 2026-12-01 · 与 docs/DEPLOYMENT.md 同步</div>
+
+<!-- ================= 1 架构 ================= -->
+<h2>① 架构总览（一台设备内部）</h2>
+<div class="panel">
+  <div class="flow">
+    <div class="box b" style="flex:0 0 160px"><b>Gemini 连接器</b><small>一个设备 = 一个自定义应用<br>OAuth 2.1 Bearer</small></div>
+    <div class="arrow">→</div>
+    <div class="box p" style="flex:0 0 190px"><b>Cloudflare 边缘</b><small>命名隧道（proxied DNS）<br>暗路径 + TLS 终结</small></div>
+    <div class="arrow">→</div>
+    <div class="box o" style="flex:0 0 170px"><b>cloudflared</b><small>launchd: dg-tunnel<br>出站长连接 QUIC</small></div>
+    <div class="arrow">→</div>
+    <div class="box g" style="flex:1"><b>DeviceGateway（单进程，127.0.0.1:7788）</b>
+      <small>launchd: devicegateway · FastMCP Streamable HTTP</small>
+      <div class="row" style="margin-top:10px">
+        <div class="box"><b>OAuth 2.1</b><small>DCR /authorize + Owner 密码审批页 /token /revoke · 暗路径 pathSecret</small></div>
+        <div class="box"><b>native 工具 ×13</b><small>shell.exec(策略引擎: 拒绝表+rm→trash) · fs.*(roots 限制) · job.*(SQLite 队列, 重启存活) · skill.*</small></div>
+        <div class="box"><b>mounts: gui.* ×12</b><small>挂载 stdio MCP = cua-driver<br>白名单展开 · 崩溃退避重启</small></div>
+        <div class="box"><b>shots 路由</b><small>GET /&lt;secret&gt;/shots/&lt;name&gt;<br>免 OAuth 能力 URL · 7 天清扫</small></div>
+        <div class="box"><b>audit</b><small>JSONL 按天<br>调用/耗时/结果码</small></div>
+      </div>
+    </div>
+  </div>
+  <div class="legend">安全边界（由外到内）：暗路径 pathSecret → OAuth 2.1 → Owner 密码审批（每客户端一次）→ 策略引擎/roots（每次调用）→ 审计留痕。数据全在本机，云端只做转发。</div>
+</div>
+
+<!-- ================= 2 域名 ================= -->
+<h2>② 域名体系（多设备）</h2>
+<div class="panel">
+  <div class="flow" style="justify-content:flex-start">
+    <div class="box" style="flex:0 0 100%"><b>example.com <span class="tag">Cloudflare zone</span></b>
+      <small>统一前缀 <code>cyber-</code> 写进主机名，二级域名，无 Worker / 无中转 / 无三级</small></div>
+  </div>
+  <table>
+    <tr><th>设备</th><th>域名（=隧道=连接器，一一对应）</th><th>Gemini 连接器名</th><th>状态</th></tr>
+    <tr><td>这台 MacBook Pro</td><td><code>my-mac.example.com</code></td><td>My Mac</td><td class="ok">已上线</td></tr>
+    <tr><td>未来 Mac mini</td><td><code>my-mac-2.example.com</code></td><td>My Mac 2</td><td class="warn">照抄清单接入</td></tr>
+    <tr><td>…</td><td><code>&lt;device&gt;.example.com</code></td><td>My &lt;设备&gt;</td><td class="warn">—</td></tr>
+  </table>
+  <div class="legend">
+    每台设备独立：自己的隧道 + token + pathSecret + 连接器，任何一台故障互不影响。<br>
+    Cloudflare 一条通配规则 <code>*.example.com</code> 管所有设备的安全等级。<br>
+    改名成本：DNS 换记录 + ingress 一行 + publicBaseUrl 一字段 + Gemini 重挂（约 1 分钟）。
+  </div>
+</div>
+
+<!-- ================= 3 链路 A：首次挂连接器 ================= -->
+<h2>③ 链路 A — 首次挂连接器（OAuth 全流程，一次性）</h2>
+<div class="panel seq">
+  <div class="step"><div class="who">你 / Gemini UI</div><div class="what">关联应用 → + 自定义 → 粘贴 <code>https://my-mac.example.com/&lt;secret&gt;/mcp</code> → 勾选风险确认</div></div>
+  <div class="step"><div class="who">Google 后端</div><div class="what">发现元数据 <code>GET /.well-known/oauth-authorization-server</code> → <span class="ok">200</span>；动态注册 <code>POST /register</code> → <span class="ok">201</span>（RFC 7591，无需手工登记）</div></div>
+  <div class="step"><div class="who">浏览器</div><div class="what">Google 同意页（"同意并继续"）→ 跳网关 <code>/authorize</code> → 302 到审批页 <code>/&lt;secret&gt;/approve?ticket=…</code></div></div>
+  <div class="step"><div class="who">你（唯一人工步骤）</div><div class="what">审批页输 <b>Owner 密码</b> → Approve（连错 6 次限流）</div></div>
+  <div class="step"><div class="who">Google ⇄ 网关</div><div class="what">PKCE 授权码换 token <code>POST /token</code> → <span class="ok">200</span>；此后 access token 1h 自动续期（refresh 轮换），连接器长期在线</div></div>
+  <div class="step"><div class="who">结果</div><div class="what">连接器出现在列表，25 项工具可用；<b>URL 永久固定，以后不再重挂</b>（除非换域名）</div></div>
+</div>
+
+<!-- ================= 4 链路 B：日常调用 ================= -->
+<h2>④ 链路 B — 日常工具调用（每次）</h2>
+<div class="panel">
+  <div class="flow">
+    <div class="box b"><b>你在 Gemini 说</b><small>"截个屏看看"</small></div>
+    <div class="arrow">→</div>
+    <div class="box p"><b>Cloud MCP 桥</b><small>Google 侧，带 Bearer</small></div>
+    <div class="arrow">→</div>
+    <div class="box p"><b>Cloudflare</b><small>就近边缘接入</small></div>
+    <div class="arrow">→</div>
+    <div class="box o"><b>隧道</b><small>已建立的出站长连接回源</small></div>
+    <div class="arrow">→</div>
+    <div class="box g"><b>网关鉴权</b><small>token 校验 + 暗路径</small></div>
+    <div class="arrow">→</div>
+    <div class="box g"><b>工具执行</b><small>native 或转发 gui.*<br>策略引擎把关</small></div>
+    <div class="arrow">→</div>
+    <div class="box"><b>audit 落一行</b><small>JSONL</small></div>
+  </div>
+  <div class="legend">合盖/断网 → 隧道断 → Gemini 报设备离线（预期语义）。网关崩溃 → launchd 秒级拉起，后台 job 不受影响。</div>
+</div>
+
+<!-- ================= 5 链路 C：看图 ================= -->
+<h2>⑤ 链路 C — 截图回传（绕开 Gemini 丢图的平台缺陷）</h2>
+<div class="panel">
+  <div class="flow">
+    <div class="box g"><b>gui.get_desktop_state</b><small>screenshot_out_file=<br>~/.device-gateway/shots/x.png</small></div>
+    <div class="arrow">→</div>
+    <div class="box g"><b>网关回文本</b><small>公网链接 https://my-mac…/&lt;secret&gt;/shots/x.png</small></div>
+    <div class="arrow">→</div>
+    <div class="box b"><b>两种消费方式</b><small>人：点开即看<br>Gemini：抓取读图（待 bot 规则验证）</small></div>
+  </div>
+  <table>
+    <tr><th>通道</th><th>原理</th><th>状态</th></tr>
+    <tr><td>MCP 直接回图（ImageContent）</td><td>协议本意</td><td class="bad">Cloud MCP 桥丢弃图片块（平台缺陷，对话/任务模式一致）</td></tr>
+    <tr><td>shots HTTP 链接</td><td>能力 URL，免认证</td><td class="warn">人可看 PASS；Gemini 抓取在 trycloudflare 域被 403，换自有域名 + 调低 bot 防护后待决定性用例验证</td></tr>
+    <tr><td>OCR 文本旁路</td><td>截图落盘 → dg-ocr（Apple Vision）→ 纯文本回传</td><td class="ok">盲测 PASS（备用兜底，二进制已按需移除，源码在 tools/）</td></tr>
+  </table>
+</div>
+
+<!-- ================= 6 运维 ================= -->
+<h2>⑥ 运维速查</h2>
+<div class="panel">
+  <table>
+    <tr><th>要做什么</th><th>怎么做</th></tr>
+    <tr><td>看服务状态</td><td><code>uv run dg status</code> · <code>launchctl print gui/1000/io.local.devicegateway</code>（隧道同理 <code>…dg-tunnel</code>）</td></tr>
+    <tr><td>改配置后重启</td><td><code>launchctl kickstart -k gui/1000/io.local.devicegateway</code></td></tr>
+    <tr><td>公网自检</td><td><code>curl https://my-mac.example.com/healthz</code> → 530 = 隧道没连上；200 = 全通</td></tr>
+    <tr><td>查谁调了什么</td><td><code>~/.device-gateway/audit/$(date +%F).jsonl</code></td></tr>
+    <tr><td>新设备接入</td><td>建隧道 → route dns → config.yml + plist → publicBaseUrl → Gemini 添加（DEPLOYMENT.md §2）</td></tr>
+    <tr><td>回滚</td><td>publicBaseUrl 改回任意可达边缘 + 重启 + Gemini 重挂；网关代码零依赖域名</td></tr>
+  </table>
+  <div class="legend">路由器前提：透明代理需对 <code>argotunnel.com</code> / 端口 7844 放行直连，否则隧道注册不上（特征：healthz 530 / TLS EOF）。完整文件清单见 DEPLOYMENT.md §5。</div>
+</div>
+
+</div></body>
+</html>
