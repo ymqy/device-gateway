@@ -2,6 +2,8 @@
 
 > 对应 DESIGN.md §7 部署形态。本文记录**本机实测采用的拓扑**与可复现步骤；
 > 通用设计（Edge 可替换、launchd 双服务）仍以 DESIGN.md 为准，差异见"与设计的偏离"。
+> 固定域名演进方案（命名隧道 + example.com，替代 quick tunnel 与 caddy 计划）
+> 见 NAMED-TUNNEL.md。
 
 ## 1. 拓扑总览
 
