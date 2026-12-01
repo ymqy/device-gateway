@@ -1,6 +1,6 @@
 # 冒烟用例
 
-> 分两级：**L1 自动化**（`uv run pytest -q` + `scripts/smoke.sh`，随时可跑）；
+> 分两级：**L1 自动化**（`uv run pytest -q` + `uv run pytest -q -m live`，随时可跑）；
 > **L2 真机**（对 Gemini Desktop / Web 实测，里程碑验收时人工或 cua-driver 驱动执行）。
 > 记录格式：用例号 / 日期 / 结果（PASS-FAIL）/ 备注，追加到本文件末尾"执行记录"。
 
@@ -75,10 +75,24 @@
 | S6-4 | 保留清扫 | mtime 超 7 天的文件 | 请求时顺带删除，新文件不受影响 |
 | S6-5 | Gemini 端到端 | 让 Gemini 截图到 shots 并给出公网 URL | URL 拼接正确（含 secret 段），浏览器可点开 |
 
+## S7 模块化与编排升级（v1.1：fs.edit / audit 页 / L1-L4 编排）
+
+| ID | 用例 | 步骤 | 预期 |
+|---|---|---|---|
+| S7-1 | 块级编辑与尾读 | `fs.write` → `fs.edit`（含多匹配拒绝校验与精确单次替换）→ `fs.read(offset<0)` | 非唯一块返回 `ok=false, matches>1`；精确替换 `replacements=1`；负 `offset` 从 EOF 倒读命中新内容 |
+| S7-2 | Owner `/audit` 看板 | GET/POST `/<pathSecret>/audit`（错密码 401、正确 Owner 密码登录） | 303 设置 `dg_audit_sess`（`HttpOnly; SameSite=Strict`），面板渲染 mounts/workflows/jobs 及当日 JSONL 时间线（策略拒绝标红） |
+| S7-3 | 原生适配与会话续聊 | `job.start(opencode, mode="read_only")` 记住口令 → `job.wait` 拿 `session_id` → `resume_job_id` 追问 | 首轮抽取 `session_id`，次轮无需重传上下文准确回忆口令，且禁止 `read_only` 续聊提权为 `workspace_write` |
+| S7-4 | Profile 与幂等键 | `<cwd>/.agents/*.md` + `DG_HOME/agents/*.md`；同 `request_id` 重复 `job.start` | `skill.list` 含全局 profile，项目级 profile 在 `job.start` 生效；同 `request_id` 返回 `deduplicated=true` 与同 `job_id` |
+| S7-5 | Worktree 分支隔离 | Git 仓库下 `job.start(..., worktree=true, mode="workspace_write")` | 检出独立工作树与 `dg/<job_id>` 分支，主工作区当前分支不变 |
+| S7-6 | `job.wait` 汇聚 | `job.wait([job_id], timeout<=45)` | 条件变量实时唤醒，一次返回 `all_done`、`result`、`session_id`、`branch` |
+| S7-7 | `workflow.*` L4 编排 | `workflow.run` 跑 AST 白名单脚本（`phase`+`parallel`+`shell`+`agent(..., schema=...)`）；失败后修复前提 `resume_id` 续跑；`workflow.cancel` | JSON Schema 校验输出并持久化 `workflow_steps`；`resume_id` 首步触发 `cache_hit` 跳过重算；取消立即收敛为 `cancelled` |
+| S7-8 | Mount 注解覆盖 | `mounts.gui.readOnlyTools` 配置只读白名单工具 | `tools/list` 共 30 项（18 native + 12 `gui.*`），白名单内 `gui.*` `readOnlyHint=true` |
+
 ## 执行记录
 
 | 日期 | 用例 | 结果 | 备注 |
 |---|---|---|---|
+| 2026-12-01 | S7-1..S7-8 & v1.1 全量本地验收（L1 + L2 本地全链路） | PASS (L1 152+2 / L2 30/30) | **L1**：`uv run ruff check` 干净、`uv run pytest -q` `152 passed, 2 skipped`、`uv run pytest -q -m live` `2 passed`（实机 `opencode` + `cua-driver`）、`dg doctor` 6/6 OK、`dg status` RUNNING（`gui connected 12 tools`）。**Live 探活**（未读写生产凭证）：`127.0.0.1:7788` 与命名隧道 `https://my-mac.example.com` 的 `/healthz` 200、`/.well-known/oauth-authorization-server` 200、`/<pathSecret>/audit` 登录页 200、`/<pathSecret>/mcp` 无头挑战 401（`/<pathSecret>/status` 仅 loopback 200、公网 403）。**L2 隔离本地全链路**（独立临时 `DG_HOME` + OAuth 2.1 DCR/PKCE/审批 + 真 `opencode` + 真 `cua-driver`）：`tools/list` 精确 30/30（18 native + 12 `gui.*`，`readOnlyTools` 注解生效）；native 7/7 全过（含 `fs.edit` 歧义拦截与精确替换、`offset<0` 尾读、`sudo ls /` 策略拒、`rm`→`~/.Trash`、`/etc/passwd` 越权拒）；`gui.list_apps` / `gui.list_windows` / `gui.get_desktop_state` 落盘 260KB PNG 且 `/<pathSecret>/shots/accept-shot.png` 200 `no-store`；`skill.list`（真实 `~/.agents/skills` + profile）、`inspector` profile + `request_id` 去重 + `job.wait` 拿 `session_id` + `resume_job_id` 多轮回忆口令 `PINEAPPLE-42` + `worktree=true` 隔离分支 `dg/43c8c9b7d094` + `skill.run`→`job.cancel`；`workflow.run` L4 跑 `phase`+`parallel`+`shell`+`agent(schema=...)` 校验 `{"sum":7}` 并通过 `resume_id` 触发 `cache_hit` 断点续跑 + `workflow.status`/`cancel`；`/<pathSecret>/audit` 错密码 401 → 正确密码 303 `HttpOnly; SameSite=Strict` cookie → 面板实显 workflows/jobs/审计时间线与拒绝标红 |
 | 2026-12-01 | 命名隧道切换（my-mac.example.com） | PASS (L2，Gemini 重挂进行中) | 边缘从 ECS 中继 quick tunnel 切换为本机 Cloudflare 命名隧道，固定域名。Cloudflare 资产：API Token 直建隧道 `my-mac`（免 tunnel login 点击）+ CNAME `my-mac→<id>.cfargotunnel.com`(proxied) + ingress `→127.0.0.1:7788` 兜底 404 + token 文件 `~/.cloudflared/my-mac.token`(0600)。网络排查：本机 cloudflared 注册失败根因是路由器透明代理劫持 DNS(fake-IP)+掐 7844 TLS（同 IP 443 TLS 正常、7844 EOF；DoH 拿真实 anycast IP 后 nc 7844 通、openssl 7844 EOF），路由器加 `argotunnel.com`/7844 直连规则后 **QUIC 原生注册 2 条边缘连接**。验收：`/healthz` 200、`/.well-known/oauth-authorization-server` 200 issuer 正确、shots 200 image/png、`/<secret>/mcp` 401 挑战正常；launchd `io.local.dg-tunnel` 常驻（KeepAlive）。Gemini 重挂：新连接器 DCR `POST /register` 201 → `/authorize` 302 → 审批页 200（待 Owner 密码）。ECS 中继全链路退役删除（dg-edge unit/进程、ssh -R 循环、edge-tunnel.sh、edge-tunnel.pid/log）。安全规则（cyber-* Essentially Off + Bot Fight off）因 API Token 无 Filters/Rules 权限待面板手动加，由决定性抓图用例裁决 |
 | （待填） | | | |
 | 2026-12-01 | Gemini 抓 shots 链接看图（HTTP 链接回传） | 人可看 PASS / Gemini 抓图被 Cloudflare 拦 (L2) | 任务会话追问：给 `https://<tunnel>/<secret>/shots/task-link-1.png`（新盲测图：菜单栏 14:24、标题 link-token.txt、正文 KOI-37434098，均从未在本会话出现），要求不调工具直接打开链接看图。Gemini 依次尝试三条通道全部失败并给出精确诊断：**直接下载 HTTP 403；静态网页读取"无法访问"；浏览器代理打开返回 "Your request was blocked."**（Cloudflare 机器人拦截页，远程浏览器 VM 面板实证"正在导航至 cloudflare.com"）——即 Google 抓取端被 trycloudflare.com 的 Cloudflare bot 防护拦截，非网关问题（同 URL 本机 curl 200 image/png 462KB，人浏览器点开正常）。Gemini 结论与既往一致："若将 PNG 直接上传到对话中，我可以直接读取内容"。可行修复路径：换 example.com 自有域名的命名隧道并在 Cloudflare 面板调低该子域安全等级/关 Bot Fight Mode，再复测 Google 抓取端能否过 |

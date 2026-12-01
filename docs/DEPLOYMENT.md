@@ -67,7 +67,7 @@ Essentially Off + Bot Fight Mode = Off，修 Google 抓取端 403）需面板手
 | 服务 | Label | 来源 |
 |---|---|---|
 | 网关 | `io.local.devicegateway` | `dg install-launchd` 生成（幂等：先 bootout 再 bootstrap） |
-| 隧道 | `io.local.dg-tunnel` | 手工维护 plist（仓库有模板 `deploy/io.local.dg-tunnel.plist.template`，替换 `{{TUNNEL_TOKEN}}` 后安装；`cloudflared tunnel --config ~/.cloudflared/config.yml run`，KeepAlive + ThrottleInterval 10） |
+| 隧道 | `io.local.dg-tunnel` | 手工维护 plist（仓库有参数化模板 `deploy/io.local.dg-tunnel.plist.template` 或用 `launchd.render_tunnel_plist_xml`，替换占位符后安装；`cloudflared tunnel --config ~/.cloudflared/config.yml run`，KeepAlive + ThrottleInterval 10） |
 
 网关 plist 关键字段（`dg install-launchd`）：
 
@@ -79,25 +79,27 @@ Essentially Off + Bot Fight Mode = Off，修 Google 抓取端 403）需面板手
 | EnvironmentVariables | `DG_HOME`、`PATH`（安装时快照） |
 
 ```bash
-uv run dg install-launchd / uninstall-launchd / status
+uv run dg install-launchd / uninstall-launchd / status / doctor / set-password
 launchctl kickstart -k gui/1000/io.local.devicegateway   # 改配置后重启网关
 launchctl kickstart -k gui/1000/io.local.dg-tunnel        # 重启隧道
 ```
 
 故障语义（DESIGN.md §7）：网关崩溃 → launchd 拉起，detached job 不受影响；
-合盖 → 隧道断 → Gemini 报离线（预期）。`dg status` 的 mount 状态复用
-`oauth.json` 活 token（TTL 1h），无活 token 时只输出 healthz。
+合盖 → 隧道断 → Gemini 报离线（预期）。`dg status` 直接走本机回环
+`/<pathSecret>/status`（非回环与代理头请求一律 403），无需依赖活 OAuth token。
 
 ## 5. 本机运行时文件清单
 
 | 路径 | 内容 | 生命周期 |
 |---|---|---|
 | `~/.device-gateway/config.jsonc` | 唯一配置（port/pathSecret/publicBaseUrl/roots/mounts…） | 手工维护 |
-| `~/.device-gateway/auth.json` | Owner 密码哈希 | `dg init` 生成 |
-| `~/.device-gateway/oauth.json` | OAuth 客户端 + token（Google 的 DCR 注册结果） | 网关自管 |
-| `~/.device-gateway/jobs.db` + `jobs/logs/` | 作业状态机（SQLite）+ 作业输出日志 | 网关自管 |
-| `~/.device-gateway/audit/YYYY-MM-DD.jsonl` | 工具调用审计，按天一个文件 | 网关自管 |
+| `~/.device-gateway/config.schema.json` | JSON Schema（编辑器校验 `config.jsonc`） | `dg init` 生成 |
+| `~/.device-gateway/auth.json` | Owner 密码加盐 `scrypt` 哈希（`0600`） | `dg init` 生成、`dg set-password` 改密（启动自动升级明文旧版） |
+| `~/.device-gateway/gateway.db` | 统一 SQLite WAL 库（OAuth 客户端/token + 作业状态机，`0600`） | 网关自管（旧 `oauth.json`/`jobs.db` 启动自动迁移为 `.migrated`） |
+| `~/.device-gateway/jobs/logs/` | 作业输出日志（保留最近 200 条终态作业） | 网关自管 |
+| `~/.device-gateway/audit/YYYY-MM-DD.jsonl` | 工具调用审计，按天一个文件（保留 30 天） | 网关自管 |
 | `~/.device-gateway/shots/` | shots 路由服务的截图 | 请求时清扫 >7 天 |
+| `~/.device-gateway/libexec/rm` | `shell.exec` PATH 前置 `rm -> trash` shim | 网关自管 |
 | `~/.device-gateway/logs/dg-server.{out,err}.log` | 网关 launchd 日志 | launchd 重定向 |
 | `~/.device-gateway/logs/dg-tunnel.{out,err}.log` | 隧道 launchd 日志 | launchd 重定向 |
 | `~/.cloudflared/config.yml` | 隧道 ingress（hostname → 127.0.0.1:7788） | 手工维护 |
@@ -123,7 +125,6 @@ git 历史与 SMOKE 执行记录。
 
 1. Cloudflare free 无 SLA（尽力而为）。
 2. 合盖即离线（预期语义）。
-3. `dg status` mount 状态依赖活 token（TTL 1h，见 §4）。
 
 ## 8. 与 DESIGN.md §7 的偏离
 
