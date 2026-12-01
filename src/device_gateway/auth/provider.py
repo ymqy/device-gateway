@@ -1,27 +1,19 @@
-"""OAuth authorization-server provider backed by a JSON file, plus the Owner
-password check and the authorize-page failure rate limiter.
-
-Flow (mcp SDK drives the HTTP endpoints via create_auth_routes):
-  POST /register   -> DCR, stored verbatim (RFC 7591)
-  GET  /authorize  -> SDK validates params, provider.authorize() mints a one-shot
-                      ticket and returns the Owner approval page URL
-  GET/POST /<secret>/approve -> password check (rate limited); on success the
-                      ticket is exchanged for an authorization code and the
-                      browser is redirected to redirect_uri?code=...&state=...
-  POST /token      -> authorization_code (PKCE) or refresh_token grant (rotation)
-  POST /revoke     -> revokes the token pair (RFC 7009)
-"""
+"""OAuth authorization-server provider on GatewayDB, scrypt Owner auth, and keyed limiter."""
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import hmac
 import json
 import secrets
 import time
 from collections import deque
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
+import anyio
 from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
@@ -31,15 +23,15 @@ from mcp.server.auth.provider import (
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
-from .. import paths
-from .store import JsonStore
+from ..core import paths
+from ..core.db import GatewayDB
+from ..core.markdown import atomic_write
 
-# Lifetimes (seconds). Codes are single-use and short-lived; access tokens are
-# short, refresh tokens long. TODO(M-later): make TTLs configurable if needed.
 TICKET_TTL = 600
 CODE_TTL = 60
 ACCESS_TTL = 3600
 REFRESH_TTL = 30 * 24 * 3600
+_SCRYPT_PARAMS = (16384, 8, 1, 32)
 
 
 class ApproveError(Exception):
@@ -47,7 +39,7 @@ class ApproveError(Exception):
 
 
 class RateLimiter:
-    """Sliding-window limiter: at most `max_failures` events per `window_seconds`."""
+    """Sliding-window limiter keyed per caller: at most `max_failures` per `window_seconds`."""
 
     def __init__(
         self,
@@ -58,252 +50,259 @@ class RateLimiter:
         self.max_failures = max_failures
         self.window_seconds = window_seconds
         self._time_fn = time_fn
-        self._events: deque[float] = deque()
+        self._events: dict[str, deque[float]] = {}
 
-    def _prune(self) -> None:
+    def _prune(self, key: str) -> deque[float] | None:
+        bucket = self._events.get(key)
+        if bucket is None:
+            return None
         cutoff = self._time_fn() - self.window_seconds
-        while self._events and self._events[0] <= cutoff:
-            self._events.popleft()
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if not bucket:
+            del self._events[key]
+            return None
+        return bucket
 
-    def allow(self) -> bool:
-        """True while the window has room; checked BEFORE the action is attempted."""
-        self._prune()
-        return len(self._events) < self.max_failures
+    def allow(self, key: str = "default") -> bool:
+        bucket = self._prune(key)
+        return len(bucket) < self.max_failures if bucket is not None else True
 
-    def failure(self) -> None:
-        self._events.append(self._time_fn())
+    def failure(self, key: str = "default") -> None:
+        bucket = self._prune(key)
+        if bucket is None:
+            bucket = self._events.setdefault(key, deque())
+        bucket.append(self._time_fn())
 
-    def reset(self) -> None:
-        self._events.clear()
+    def reset(self, key: str | None = None) -> None:
+        if key is None:
+            self._events.clear()
+        else:
+            self._events.pop(key, None)
 
 
-def _now() -> float:
-    return time.time()
+def hash_password(password: str) -> dict[str, Any]:
+    n, r, p, dklen = _SCRYPT_PARAMS
+    salt = secrets.token_hex(16)
+    digest = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=n, r=r, p=p, dklen=dklen)
+    return {"kdf": "scrypt", "n": n, "r": r, "p": p, "salt": salt, "hash": digest.hex()}
+
+
+def write_auth_file(auth_path: Path, password: str) -> None:
+    atomic_write(auth_path, json.dumps(hash_password(password), indent=2), mode=0o600)
+
+
+def read_auth_file(auth_path: Path) -> dict[str, Any] | None:
+    """Load `auth.json` when valid and formatted as an `scrypt` record."""
+    try:
+        data = json.loads(auth_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("kdf") != "scrypt":
+        return None
+    return data
+
+
+def verify_password(data: Any, password: str) -> bool:
+    if not isinstance(data, dict) or data.get("kdf") != "scrypt":
+        return False
+    try:
+        salt, expected = bytes.fromhex(str(data["salt"])), bytes.fromhex(str(data["hash"]))
+    except (KeyError, ValueError):
+        return False
+    n, r, p, _ = _SCRYPT_PARAMS
+    derived = hashlib.scrypt(
+        password.encode(),
+        salt=salt,
+        n=int(data.get("n", n)),
+        r=int(data.get("r", r)),
+        p=int(data.get("p", p)),
+        dklen=len(expected),
+    )
+    return hmac.compare_digest(derived, expected)
 
 
 def _token() -> str:
     return secrets.token_urlsafe(32)
 
 
-class JsonOAuthProvider:
-    """Implements the mcp SDK's OAuthAuthorizationServerProvider protocol."""
+class OAuthProvider:
+    """Implements the mcp SDK's OAuthAuthorizationServerProvider protocol on GatewayDB."""
 
     def __init__(
         self,
-        store: JsonStore,
+        db: GatewayDB,
         *,
         public_base_url: str,
         path_secret: str,
         limiter: RateLimiter | None = None,
-        auth_file: Callable[[], Any] | None = None,
+        auth_file: Callable[[], Path] | None = None,
     ):
-        self._store = store
-        self._base = public_base_url.rstrip("/")
+        self._db = db
+        self.public_base_url = public_base_url.rstrip("/")
         self._secret = path_secret
         self.limiter = limiter or RateLimiter(max_failures=5, window_seconds=60.0)
         self._auth_file = auth_file or paths.auth_file
 
-    # -- Owner password -----------------------------------------------------
-
-    def check_password(self, password: str) -> bool:
-        try:
-            data = json.loads(self._auth_file().read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return False
-        expected = data.get("owner_password") if isinstance(data, dict) else None
-        if not isinstance(expected, str) or not expected:
-            return False
-        return hmac.compare_digest(password.encode("utf-8"), expected.encode("utf-8"))
-
-    # -- housekeeping ---------------------------------------------------------
+    def auth_signature(self) -> str:
+        """Return a stable fingerprint of the active auth record for cookie invalidation."""
+        data = read_auth_file(self._auth_file())
+        return str(data.get("hash", "")) if data else ""
 
     @staticmethod
-    def _purge(data: dict[str, Any]) -> None:
-        now = _now()
-        for section in ("tickets", "codes", "access", "refresh"):
-            for key, entry in list(data[section].items()):
-                if isinstance(entry, dict) and entry.get("expires_at", now + 1) < now:
-                    del data[section][key]
+    async def _bg(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
 
-    # -- client registration (DCR) ---------------------------------------------
+    def check_password(self, password: str) -> bool:
+        data = read_auth_file(self._auth_file())
+        return verify_password(data, password) if data is not None else False
 
-    async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
-        entry = self._store.data()["clients"].get(client_id)
+    async def _load_model(
+        self, kind: str, key: str, cls: Any, *, check_expiry: bool = True
+    ) -> Any:
+        entry = await self._bg(self._db.get_oauth, kind, key)
         if not isinstance(entry, dict):
             return None
-        return OAuthClientInformationFull.model_validate(entry)
+        rec = cls.model_validate(entry)
+        exp = getattr(rec, "expires_at", None)
+        if check_expiry and exp is not None and exp < time.time():
+            return None
+        return rec
+
+    async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        return await self._load_model(
+            "client", client_id, OAuthClientInformationFull, check_expiry=False
+        )
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
-        def mutate(data: dict[str, Any]) -> None:
-            self._purge(data)
-            data["clients"][client_info.client_id] = client_info.model_dump(mode="json")
-
-        self._store.mutate(mutate)
-
-    # -- authorization ---------------------------------------------------------
+        await self._bg(
+            self._db.put_oauth,
+            "client",
+            client_info.client_id,
+            client_info.client_id,
+            client_info.model_dump(mode="json"),
+        )
 
     async def authorize(
-        self,
-        client: OAuthClientInformationFull,
-        params: AuthorizationParams,
+        self, client: OAuthClientInformationFull, params: AuthorizationParams
     ) -> str:
-        """Mint a one-shot ticket and point the browser at the Owner approval page."""
-        ticket = _token()
-
-        def mutate(data: dict[str, Any]) -> None:
-            self._purge(data)
-            data["tickets"][ticket] = {
-                "client_id": client.client_id,
-                "params": params.model_dump(mode="json"),
-                "expires_at": _now() + TICKET_TTL,
-            }
-
-        self._store.mutate(mutate)
-        return f"{self._base}/{self._secret}/approve?ticket={ticket}"
+        ticket, now = _token(), time.time()
+        await self._bg(
+            self._db.put_oauth,
+            "ticket",
+            ticket,
+            client.client_id,
+            {"client_id": client.client_id, "params": params.model_dump(mode="json")},
+            now=now,
+            expires_at=now + TICKET_TTL,
+        )
+        return f"{self.public_base_url}/{self._secret}/approve?ticket={ticket}"
 
     async def approve(self, ticket: str) -> str:
-        """Complete authorization after the Owner password check; returns the redirect URL."""
-
-        def mutate(data: dict[str, Any]) -> str:
-            self._purge(data)
-            entry = data["tickets"].pop(ticket, None)
-            if not isinstance(entry, dict):
-                raise ApproveError("Authorization request is invalid or was already used.")
-            if entry.get("expires_at", 0) < _now():
-                raise ApproveError("Authorization request expired — start the connection again.")
-            params = AuthorizationParams.model_validate(entry["params"])
-            code = _token()
-            record = AuthorizationCode(
-                code=code,
-                scopes=params.scopes or [],
-                expires_at=_now() + CODE_TTL,
-                client_id=entry["client_id"],
-                code_challenge=params.code_challenge,
-                redirect_uri=params.redirect_uri,
-                redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
-                resource=params.resource,
-            )
-            data["codes"][code] = record.model_dump(mode="json")
-            return construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state)
-
-        return self._store.mutate(mutate)
+        now = time.time()
+        entry, expired = await self._bg(self._db.pop_oauth, "ticket", ticket, now=now)
+        if expired:
+            raise ApproveError("Authorization request expired — start the connection again.")
+        if not isinstance(entry, dict) or "params" not in entry:
+            raise ApproveError("Authorization request is invalid or was already used.")
+        params = AuthorizationParams.model_validate(entry["params"])
+        client_id = str(entry.get("client_id", ""))
+        code, exp = _token(), now + CODE_TTL
+        record = AuthorizationCode(
+            code=code,
+            scopes=params.scopes or [],
+            expires_at=exp,
+            client_id=client_id,
+            code_challenge=params.code_challenge,
+            redirect_uri=params.redirect_uri,
+            redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
+            resource=params.resource,
+        )
+        await self._bg(
+            self._db.put_oauth,
+            "code",
+            code,
+            client_id,
+            record.model_dump(mode="json"),
+            now=now,
+            expires_at=exp,
+        )
+        return construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state)
 
     async def load_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: str
     ) -> AuthorizationCode | None:
-        entry = self._store.data()["codes"].get(authorization_code)
-        if not isinstance(entry, dict):
-            return None
-        return AuthorizationCode.model_validate(entry)
+        return await self._load_model(
+            "code", authorization_code, AuthorizationCode, check_expiry=False
+        )
 
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
-        """Codes are single-use: consume it and mint an access+refresh pair."""
-        return self._issue_pair(
+        return await self._issue_pair(
             client_id=client.client_id,
             scopes=authorization_code.scopes,
             resource=authorization_code.resource,
-            consume_code=authorization_code.code,
+            consume=("code", authorization_code.code),
         )
 
     async def load_refresh_token(
-        self,
-        client: OAuthClientInformationFull,
-        refresh_token: str,
+        self, client: OAuthClientInformationFull, refresh_token: str
     ) -> RefreshToken | None:
-        entry = self._store.data()["refresh"].get(refresh_token)
-        if not isinstance(entry, dict):
-            return None
-        record = RefreshToken.model_validate(entry)
-        if record.expires_at is not None and record.expires_at < _now():
-            return None
-        return record
+        return await self._load_model("refresh", refresh_token, RefreshToken)
 
     async def exchange_refresh_token(
-        self,
-        client: OAuthClientInformationFull,
-        refresh_token: RefreshToken,
-        scopes: list[str],
+        self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]
     ) -> OAuthToken:
-        """Rotate: the old refresh token is consumed, a fresh pair is issued."""
-        return self._issue_pair(
+        return await self._issue_pair(
             client_id=client.client_id,
             scopes=scopes or refresh_token.scopes,
             resource=refresh_token.resource,
-            consume_refresh=refresh_token.token,
+            consume=("refresh", refresh_token.token),
         )
 
-    # -- token verification / revocation ----------------------------------------
-
     async def load_access_token(self, token: str) -> AccessToken | None:
-        entry = self._store.data()["access"].get(token)
-        if not isinstance(entry, dict):
-            return None
-        record = AccessToken.model_validate(entry)
-        if record.expires_at is not None and record.expires_at < _now():
-            return None
-        return record
+        return await self._load_model("access", token, AccessToken)
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
-        """Revoke the whole token pair regardless of which half was presented (RFC 7009)."""
+        kind = "access" if isinstance(token, AccessToken) else "refresh"
+        await self._bg(self._db.revoke_oauth_pair, kind, token.token)
 
-        def mutate(data: dict[str, Any]) -> None:
-            self._purge(data)
-            if isinstance(token, AccessToken):
-                pair = data["access"].pop(token.token, None)
-                refresh_key = (pair or {}).get("refresh_token")
-                if isinstance(refresh_key, str):
-                    data["refresh"].pop(refresh_key, None)
-            else:
-                pair = data["refresh"].pop(token.token, None)
-                access_key = (pair or {}).get("access_token")
-                if isinstance(access_key, str):
-                    data["access"].pop(access_key, None)
+    async def revoke_client_token(self, client_id: str, token: str) -> bool:
+        return await self._bg(self._db.revoke_client_token, client_id, token)
 
-        self._store.mutate(mutate)
-
-    # -- internals ---------------------------------------------------------------
-
-    def _issue_pair(
+    async def _issue_pair(
         self,
         *,
         client_id: str,
         scopes: list[str],
         resource: str | None,
-        consume_code: str | None = None,
-        consume_refresh: str | None = None,
+        consume: tuple[str, str] | None = None,
     ) -> OAuthToken:
         access, refresh = _token(), _token()
-
-        def mutate(data: dict[str, Any]) -> OAuthToken:
-            self._purge(data)
-            if consume_code:
-                data["codes"].pop(consume_code, None)
-            if consume_refresh:
-                data["refresh"].pop(consume_refresh, None)
-            now = int(_now())
-            data["access"][access] = {
-                "token": access,
-                "client_id": client_id,
-                "scopes": scopes,
-                "expires_at": now + ACCESS_TTL,
-                "resource": resource,
-                "refresh_token": refresh,
-            }
-            data["refresh"][refresh] = {
-                "token": refresh,
-                "client_id": client_id,
-                "scopes": scopes,
-                "expires_at": now + REFRESH_TTL,
-                "resource": resource,
-                "access_token": access,
-            }
-            return OAuthToken(
-                access_token=access,
-                expires_in=ACCESS_TTL,
-                refresh_token=refresh,
-                scope=" ".join(scopes) if scopes else None,
-            )
-
-        return self._store.mutate(mutate)
+        now = int(time.time())
+        a_exp, r_exp = now + ACCESS_TTL, now + REFRESH_TTL
+        access_rec = AccessToken(
+            token=access, client_id=client_id, scopes=scopes, expires_at=a_exp, resource=resource
+        )
+        refresh_rec = RefreshToken(
+            token=refresh, client_id=client_id, scopes=scopes, expires_at=r_exp, resource=resource
+        )
+        await self._bg(
+            self._db.issue_oauth_pair,
+            access_token=access,
+            refresh_token=refresh,
+            client_id=client_id,
+            access_payload=access_rec.model_dump(mode="json"),
+            refresh_payload=refresh_rec.model_dump(mode="json"),
+            access_expires_at=float(a_exp),
+            refresh_expires_at=float(r_exp),
+            now=float(now),
+            consume=consume,
+        )
+        return OAuthToken(
+            access_token=access,
+            expires_in=ACCESS_TTL,
+            refresh_token=refresh,
+            scope=" ".join(scopes) if scopes else None,
+        )
