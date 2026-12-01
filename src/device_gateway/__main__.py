@@ -27,10 +27,13 @@ _CONFIG_TEMPLATE = """{{
   "deviceName": "{device_name}",
   // Allowed roots for fs.* tools (M1), e.g. ["~/dev"]
   "roots": [],
-  // job.* CLI templates (M2), e.g. {{"opencode": "opencode run {{prompt}}"}}
-  "agents": {{}},
-  // skill.list scan dirs (M2), e.g. ["~/.agents/skills"]
-  "skillsDirs": [],
+  // job.* CLI templates (M2); built-in defaults opencode/codex/claude, override here.
+  // A template is a shell command containing the {{prompt}} placeholder.
+  "agents": {{ "opencode": "opencode run {{prompt}}", "codex": "codex exec {{prompt}}" }},
+  // skill.list scan dirs (M2)
+  "skillsDirs": ["~/.agents/skills"],
+  // Async jobs (M2): max concurrently running agents, the rest queue FIFO
+  "jobs": {{ "maxConcurrent": 2 }},
   // Mounted stdio MCP servers (M3), e.g. {{"gui": {{"command": "cua-driver"}}}}
   "mounts": {{}},
   // Shell policy (M1): extra deny regexes; rm is rewritten to trash unless disabled.

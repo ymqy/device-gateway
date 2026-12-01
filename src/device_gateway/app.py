@@ -20,7 +20,7 @@ from .auth.approve import register_approval_page
 from .auth.provider import JsonOAuthProvider
 from .auth.store import JsonStore
 from .config import Config
-from .providers import device, fs, shell
+from .providers import device, fs, jobs, shell, skills
 
 
 def auth_enabled() -> bool:
@@ -68,7 +68,11 @@ def build_server(cfg: Config) -> MCPServer:
             "DeviceGateway exposes this Mac as one device. device.info reports status; "
             "shell.exec runs policy-gated commands (rm is rewritten to trash, destructive "
             "commands are denied); fs.read/write/list/search operate inside the allowed "
-            "roots. Jobs and GUI tools arrive in later milestones."
+            "roots. Long-running agent work is async: job.start launches opencode/codex/"
+            "claude as a detached background job and returns immediately - poll "
+            "job.status and follow its next_check_seconds instead of blocking; "
+            "skill.list/skill.run expose the locally installed SKILL.md skills. GUI "
+            "tools arrive in the next milestone."
         ),
         auth=auth_settings,
         auth_server_provider=provider,
@@ -78,6 +82,8 @@ def build_server(cfg: Config) -> MCPServer:
     device.register(server, cfg)
     shell.register(server, cfg)
     fs.register(server, cfg)
+    job_manager = jobs.register(server, cfg)
+    skills.register(server, cfg, job_manager)
 
     @server.custom_route("/healthz", methods=["GET"])
     async def healthz(request: Request) -> JSONResponse:

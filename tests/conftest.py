@@ -15,3 +15,13 @@ def dg_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv("DG_CONFIG", raising=False)
     monkeypatch.delenv("DG_AUTH", raising=False)
     return home
+
+
+def pytest_collection_modifyitems(config, items):
+    """Live tests (real opencode/codex/~/.agents/skills) only run with `-m live`."""
+    if "live" in (config.getoption("markexpr") or ""):
+        return
+    skip_live = pytest.mark.skip(reason="live test: run explicitly with -m live")
+    for item in items:
+        if "live" in item.keywords:
+            item.add_marker(skip_live)

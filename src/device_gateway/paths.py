@@ -43,6 +43,28 @@ def jobs_dir() -> Path:
     return dg_home() / "jobs"
 
 
+def jobs_db() -> Path:
+    """SQLite job store (M2)."""
+    return dg_home() / "jobs.db"
+
+
+def jobs_logs_dir() -> Path:
+    return jobs_dir() / "logs"
+
+
+def job_log_path(job_id: str) -> Path:
+    return jobs_logs_dir() / f"{job_id}.log"
+
+
+def job_exit_path(job_id: str) -> Path:
+    """Exit-code file written by the spawn wrapper just before the shell exits.
+
+    Lets a restarted gateway recover the exit code of a job that finished
+    while the gateway was down (DESIGN.md section 5.2).
+    """
+    return jobs_logs_dir() / f"{job_id}.exit"
+
+
 def ensure_dirs() -> None:
     """Create the data directory tree (idempotent)."""
     for d in (dg_home(), audit_dir(), jobs_dir(), jobs_dir() / "logs"):

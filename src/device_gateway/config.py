@@ -33,6 +33,13 @@ class LoggingConfig:
 
 
 @dataclass
+class JobsConfig:
+    """`jobs` section: async agent job runner (M2)."""
+
+    maxConcurrent: int = 2  # running jobs beyond this are queued FIFO
+
+
+@dataclass
 class PolicyConfig:
     """`policy` section. Consumed by M1 (policy engine); M0 only loads it."""
 
@@ -52,6 +59,7 @@ class Config:
     agents: dict[str, str] = field(default_factory=dict)
     skillsDirs: list[str] = field(default_factory=list)
     mounts: dict[str, Any] = field(default_factory=dict)
+    jobs: JobsConfig = field(default_factory=JobsConfig)
     policy: PolicyConfig = field(default_factory=PolicyConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
 
@@ -84,6 +92,22 @@ def _as_str_dict(value: Any, key: str) -> dict[str, str]:
     for k, v in value.items():
         _expect(isinstance(v, str), f"'{key}.{k}' must be a string, got {v!r}")
     return dict(value)
+
+
+def _parse_jobs(value: Any) -> JobsConfig:
+    _expect(isinstance(value, dict), f"'jobs' must be an object, got {type(value).__name__}")
+    unknown = set(value) - {"maxConcurrent"}
+    _expect(not unknown, f"unknown jobs keys: {sorted(unknown)}")
+    jobs_cfg = JobsConfig()
+    if "maxConcurrent" in value:
+        n = value["maxConcurrent"]
+        _expect(
+            isinstance(n, int) and not isinstance(n, bool),
+            f"'jobs.maxConcurrent' must be an integer, got {n!r}",
+        )
+        _expect(1 <= n <= 16, f"'jobs.maxConcurrent' must be within [1, 16], got {n}")
+        jobs_cfg.maxConcurrent = n
+    return jobs_cfg
 
 
 def _parse_policy(value: Any) -> PolicyConfig:
@@ -129,6 +153,7 @@ def parse_config(data: Any) -> Config:
         "agents",
         "skillsDirs",
         "mounts",
+        "jobs",
         "policy",
         "logging",
     }
@@ -181,6 +206,8 @@ def parse_config(data: Any) -> Config:
             f"'mounts' must be an object, got {type(data['mounts']).__name__}",
         )
         cfg.mounts = dict(data["mounts"])
+    if "jobs" in data:
+        cfg.jobs = _parse_jobs(data["jobs"])
     if "policy" in data:
         cfg.policy = _parse_policy(data["policy"])
     if "logging" in data:

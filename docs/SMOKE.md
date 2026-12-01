@@ -71,3 +71,4 @@
 |---|---|---|---|
 | （待填） | | | |
 | 2026-12-01 | S2-1..S2-7 | PASS (L1) | M1 自动化：tests/test_shell.py（S2-1/2/3/4，含 ~/.Trash 断言）、tests/test_fs.py + tests/test_m1_integration.py（S2-5/6）、集成测试审计断言（S2-7）；`uv run pytest -q` 147 passed |
+| 2026-12-01 | S3-1..S3-7 | PASS (L1) | M2 自动化：tests/test_jobs.py（S3-1/3/4/5 状态机、queued 超限、cancel 杀进程组、重启恢复：exit 文件恢复 done/failed、pid 存活探测、queued 重新排队）、tests/test_m2_integration.py（S3-1/2/3/5 走真实 server + MCP client，网关 kill 重启后 running job 仍 running→done；S3-6 tmp skills 目录 frontmatter+首行回退；S3-7 skill.run 注入 SKILL.md 验证）；S3-6 真实目录 + S3-1 真跑 opencode 见 `-m live`（tests/test_live.py 本机 PASS，6.7s）；`uv run pytest -q` 163 passed, 1 skipped |

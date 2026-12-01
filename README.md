@@ -16,7 +16,9 @@ Milestones M0–M4, see REQUIREMENTS.md. **M0 done**: project skeleton, config,
 `dg init`, Streamable HTTP MCP server, OAuth 2.1 (DCR + Owner-password approval
 page + refresh + revoke), audit JSONL, `device.info`. **M1 done**: `shell.exec`
 with the policy engine (deny table + `rm` → `trash` rewrite) and `fs.*` tools
-restricted to allowed roots. M2 (jobs/skills) next.
+restricted to allowed roots. **M2 done**: async `job.*` agent jobs (detached
+processes + SQLite store + queueing) and `skill.*` over local SKILL.md dirs.
+M3 (GUI mounts) next.
 
 ## Quickstart (dev)
 
@@ -51,6 +53,24 @@ M0 endpoints (all URLs derive from `publicBaseUrl` in the config):
 | `fs.write` | Write/append a file inside `roots`, parent dirs auto-created | destructiveHint |
 | `fs.list` | List a directory inside `roots` (`name`/`type`/`size_bytes`/`mtime`) | read-only |
 | `fs.search` | ripgrep content search inside `roots` (grep fallback), ≤200 matches | read-only |
+| `job.start` | Start an async agent job (`agent`, `prompt`, `cwd?`, `skill?`); returns `{job_id, log_path, state}` immediately, `queued`+`queued_behind` past the concurrency limit | destructiveHint |
+| `job.status` | State + incremental `new_output` via `cursor` (≤8 KB) + `next_check_seconds` (20 while running, 0 once terminal) | read-only |
+| `job.output` | Full log output incrementally from `cursor` (≤64 KB/call, `eof` flag) | read-only |
+| `job.cancel` | Kill the job's whole process group (queued jobs are dropped) | destructiveHint |
+| `job.list` | Recent jobs, newest first (`limit`, default 20) | read-only |
+| `skill.list` | Scan `skillsDirs` (default `~/.agents/skills`), parse SKILL.md frontmatter | read-only |
+| `skill.run` | Run a skill as a job: prompt = SKILL.md + `## User request` + args | destructiveHint |
+
+`job.*` implements the async protocol (DESIGN.md §5.2): the agent CLI template
+(built-in `opencode run {prompt}` / `codex exec {prompt}` / `claude -p
+{prompt}`, overridable via config `agents`) is spawned detached
+(`start_new_session=True`) with output streamed to `<DG_HOME>/jobs/logs/<id>.log`
+and state in `<DG_HOME>/jobs.db` — jobs survive gateway restarts (a restart
+re-probes pids and reads the recorded exit code to fix up state, and queued
+jobs are re-dispatched). State machine `queued → running → done|failed|cancelled`;
+at most `jobs.maxConcurrent` (default 2) run at once, the rest queue FIFO. A
+missing agent CLI (e.g. `claude` not installed) is a structured error, not a
+crash.
 
 `shell.exec` is gated by the policy engine (`src/device_gateway/policy.py`):
 a deny table (`sudo`, `dd`, `mkfs`, `diskutil`, `shutdown`, `reboot`, `killall`,
