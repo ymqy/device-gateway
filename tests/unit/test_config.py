@@ -1,10 +1,10 @@
-"""M0-2: config.jsonc parsing, defaults, DG_CONFIG override, invalid values."""
+"""M0-2 + v1.1: config.jsonc parsing, defaults, DG_CONFIG override, mount annotations."""
 
 from __future__ import annotations
 
 import pytest
 
-from device_gateway.config import ConfigError, load_config, parse_config
+from device_gateway.core.config import ConfigError, load_config, parse_config
 
 FULL = """
 {
@@ -19,8 +19,11 @@ FULL = """
   "skillsDirs": ["~/.agents/skills"],
   "mounts": {
     "gui": {"command": "cua-driver"},
-    "extra": {"command": "some-mcp", "args": ["serve", "--x"], "env": {"K": "V"},
-              "tools": ["t1", "t2"], "enabled": false},
+    "extra": {
+      "command": "some-mcp", "args": ["serve", "--x"], "env": {"K": "V"},
+      "tools": ["t1", "t2"], "readOnlyTools": ["t1"], "destructiveTools": ["t2"],
+      "enabled": false
+    },
   },
   "policy": {"deny": ["^shutdown"], "rewriteRmToTrash": false},
   "logging": {"shellCommands": true},
@@ -34,7 +37,7 @@ def test_defaults_when_file_missing(dg_home):
     assert cfg.host == "127.0.0.1"
     assert cfg.pathSecret == "dev"
     assert cfg.resolved_public_base_url() == "http://127.0.0.1:7788"
-    assert cfg.resolved_device_name()  # falls back to hostname
+    assert cfg.resolved_device_name()
     assert cfg.roots == [] and cfg.agents == {} and cfg.skillsDirs == [] and cfg.mounts == {}
     assert cfg.policy.deny == [] and cfg.policy.rewriteRmToTrash is True
     assert cfg.logging.shellCommands is False
@@ -58,6 +61,7 @@ def test_full_file(dg_home):
     extra = cfg.mounts["extra"]
     assert extra.command == "some-mcp" and extra.args == ["serve", "--x"]
     assert extra.env == {"K": "V"} and extra.tools == ["t1", "t2"] and extra.enabled is False
+    assert extra.readOnlyTools == ["t1"] and extra.destructiveTools == ["t2"]
     assert cfg.policy.deny == ["^shutdown"]
     assert cfg.policy.rewriteRmToTrash is False
     assert cfg.logging.shellCommands is True
@@ -103,6 +107,14 @@ def test_explicit_public_base_url_wins_over_port():
         ({"mounts": {"gui": {"command": "x", "tools": "t"}}}, "must be an array"),
         ({"mounts": {"gui": {"command": "x", "tools": ["t", ""]}}}, "must not be empty"),
         ({"mounts": {"gui": {"command": "x", "tools": ["t", "t"]}}}, "duplicates"),
+        (
+            {
+                "mounts": {
+                    "gui": {"command": "x", "readOnlyTools": ["t"], "destructiveTools": ["t"]}
+                }
+            },
+            "overlap",
+        ),
         ({"mounts": {"gui": {"command": "x", "enabled": "yes"}}}, "must be a boolean"),
         ({"mounts": {"bad prefix": {"command": "x"}}}, "mount prefix"),
         ({"policy": {"nope": 1}}, "unknown policy keys"),
