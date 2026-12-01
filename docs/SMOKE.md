@@ -50,8 +50,8 @@
 
 ## S5 端到端（M4，L2 真机）
 
-隧道：`cloudflared tunnel --url http://127.0.0.1:7788`（quick tunnel）取
-`https://<random>.trycloudflare.com`。
+隧道：命名隧道 `https://my-mac.example.com`（本机 cloudflared，launchd
+`io.local.dg-tunnel`；见 DEPLOYMENT.md）。
 
 | ID | 用例 | 步骤 | 预期 |
 |---|---|---|---|
@@ -79,6 +79,7 @@
 
 | 日期 | 用例 | 结果 | 备注 |
 |---|---|---|---|
+| 2026-12-01 | 命名隧道切换（my-mac.example.com） | PASS (L2，Gemini 重挂进行中) | 边缘从 ECS 中继 quick tunnel 切换为本机 Cloudflare 命名隧道，固定域名。Cloudflare 资产：API Token 直建隧道 `my-mac`（免 tunnel login 点击）+ CNAME `my-mac→<id>.cfargotunnel.com`(proxied) + ingress `→127.0.0.1:7788` 兜底 404 + token 文件 `~/.cloudflared/my-mac.token`(0600)。网络排查：本机 cloudflared 注册失败根因是路由器透明代理劫持 DNS(fake-IP)+掐 7844 TLS（同 IP 443 TLS 正常、7844 EOF；DoH 拿真实 anycast IP 后 nc 7844 通、openssl 7844 EOF），路由器加 `argotunnel.com`/7844 直连规则后 **QUIC 原生注册 2 条边缘连接**。验收：`/healthz` 200、`/.well-known/oauth-authorization-server` 200 issuer 正确、shots 200 image/png、`/<secret>/mcp` 401 挑战正常；launchd `io.local.dg-tunnel` 常驻（KeepAlive）。Gemini 重挂：新连接器 DCR `POST /register` 201 → `/authorize` 302 → 审批页 200（待 Owner 密码）。ECS 中继全链路退役删除（dg-edge unit/进程、ssh -R 循环、edge-tunnel.sh、edge-tunnel.pid/log）。安全规则（cyber-* Essentially Off + Bot Fight off）因 API Token 无 Filters/Rules 权限待面板手动加，由决定性抓图用例裁决 |
 | （待填） | | | |
 | 2026-12-01 | Gemini 抓 shots 链接看图（HTTP 链接回传） | 人可看 PASS / Gemini 抓图被 Cloudflare 拦 (L2) | 任务会话追问：给 `https://<tunnel>/<secret>/shots/task-link-1.png`（新盲测图：菜单栏 14:24、标题 link-token.txt、正文 KOI-37434098，均从未在本会话出现），要求不调工具直接打开链接看图。Gemini 依次尝试三条通道全部失败并给出精确诊断：**直接下载 HTTP 403；静态网页读取"无法访问"；浏览器代理打开返回 "Your request was blocked."**（Cloudflare 机器人拦截页，远程浏览器 VM 面板实证"正在导航至 cloudflare.com"）——即 Google 抓取端被 trycloudflare.com 的 Cloudflare bot 防护拦截，非网关问题（同 URL 本机 curl 200 image/png 462KB，人浏览器点开正常）。Gemini 结论与既往一致："若将 PNG 直接上传到对话中，我可以直接读取内容"。可行修复路径：换 example.com 自有域名的命名隧道并在 Cloudflare 面板调低该子域安全等级/关 Bot Fight Mode，再复测 Google 抓取端能否过 |
 | 2026-12-01 | Gemini 任务模式（Task）长链 + 图片支持 | 无 11 次上限 PASS / 图片仍丢 (L2) | 新会话切「任务」类型 @My Mac 下发 12 步连续任务：audit 实证 06:20:27→06:22:22 **单轮 12 次工具调用不间断跑完**（device.info→list_apps→list_windows→get_desktop_state→shell.exec→fs.list→skill.list→job.list→launch_app→get_window_state→kill_app→fs.read），**对话模式的 11 次/轮上限在任务模式不存在**；且全程无逐工具审批弹窗（此前点过"始终允许"的授权在任务模式直接生效）。**图片**：第 4 步 get_desktop_state 不带 out_file 直接回图，Gemini 明确自述「未看到图像，该步仅返回尺寸文本 desktop screenshot 1366x887 px，客户端未将实际图像数据传入上下文」，未能读出菜单栏时间（盲测要素）——**丢 ImageContent 是 Cloud MCP 桥接层通病，对话/任务两种模式一致**；它改从第 10 步 get_window_state 的辅助功能树文本里拿到 ZEBRA token（正确路径降级）。另 kill_app 业务拒绝再次实证归属边界：TextEdit 是我方 `open -e` 先启动的，cua-driver 拒杀非自己启动的进程（audit ok=true 但业务拒绝，audit 只看 MCP 层的已知局限）。结论：长工具链任务优先走任务模式，免分批免审批打断；看图仍需 shots 链接或 OCR 旁路 |

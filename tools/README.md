@@ -1,4 +1,8 @@
-# dg-ocr — 屏幕文字回传旁路（Gemini 丢图 workaround）
+# dg-ocr — 屏幕文字回传旁路（Gemini 丢图 workaround，备用）
+
+> 状态：二进制 `~/bin/dg-ocr` 已按需移除（2026-12-01）；源码保留备用——命名
+> 隧道 + Cloudflare bot 防护调低后 Gemini 可直接抓 shots 链接看图（SMOKE
+> 决定性用例验证中），OCR 旁路作为不依赖平台修复的兜底。
 
 Gemini 的 Cloud MCP 连接器会丢弃工具结果里的 `ImageContent` 块（只保留
 `TextContent`，见 docs/SMOKE.md 2026-12-01 截图回传盲测）。对"看屏幕内容"类

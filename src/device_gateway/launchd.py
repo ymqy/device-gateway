@@ -1,10 +1,10 @@
 """launchd integration (M4-1): plist generation + bootstrap/bootout for `dg serve`.
 
 One LaunchAgent, `io.local.devicegateway`, keeps `uv run dg serve` alive in the
-repo checkout (KeepAlive + RunAtLoad, ThrottleInterval 10s). The public edge is
-deliberately NOT a launchd job on this machine: the local cloudflared quick tunnel
-is blocked by the network (docs/DEPLOYMENT.md), so the tunnel side is driven by
-scripts/edge-tunnel.sh instead. See docs/DEPLOYMENT.md for the full topology.
+repo checkout (KeepAlive + RunAtLoad, ThrottleInterval 10s). The public edge is a
+separate LaunchAgent (`io.local.dg-tunnel`, cloudflared named tunnel, config in
+~/.cloudflared/) maintained outside this repo. See docs/DEPLOYMENT.md for the full
+topology.
 
 All paths are derived from DG_HOME (logs land in <DG_HOME>/logs/) and $HOME, so
 tests can isolate by pointing both at a tmp dir and injecting a fake `launchctl`

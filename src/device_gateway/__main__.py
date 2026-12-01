@@ -135,7 +135,8 @@ def install_launchd(port: int | None) -> None:
 
     Writes ~/Library/LaunchAgents/io.local.devicegateway.plist and loads it
     with launchctl bootstrap. Idempotent: a previously loaded copy is booted out
-    first. The public edge is not a launchd job here; see scripts/edge-tunnel.sh.
+    first. The tunnel is a separate LaunchAgent (io.local.dg-tunnel; see
+    docs/DEPLOYMENT.md).
     """
     try:
         plist = launchd.install(port=port)
@@ -144,7 +145,7 @@ def install_launchd(port: int | None) -> None:
     click.echo(f"plist:   {plist}")
     click.echo(f"loaded:  launchctl bootstrap gui/{os.getuid()} {launchd.LABEL}")
     click.echo(f"logs:    {launchd.logs_dir()}/dg-server.{{out,err}}.log")
-    click.echo("edge:    not a launchd job here - run scripts/edge-tunnel.sh (docs/DEPLOYMENT.md)")
+    click.echo("edge:    tunnel = separate LaunchAgent io.local.dg-tunnel (docs/DEPLOYMENT.md)")
 
 
 @main.command("uninstall-launchd")

@@ -20,10 +20,9 @@ restricted to allowed roots. **M2 done**: async `job.*` agent jobs (detached
 processes + SQLite store + queueing) and `skill.*` over local SKILL.md dirs.
 **M3 done**: mounted stdio MCP servers (`mounts.*` config, long-lived shared
 session, whitelist, auto-restart with backoff) with `gui.*` = cua-driver as the
-default mount. **M4 deployment part done**: `dg install-launchd` /
-`uninstall-launchd` / `status`, `scripts/edge-tunnel.sh` (ECS relay) and
-[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md); public tunnel + Gemini E2E in
-progress.
+default mount. **M4 done**: launchd dual services (gateway + named tunnel),
+fixed domain `my-mac.example.com`, Gemini Web E2E verified (all 25 tools,
+GUI long tasks, task mode); see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## Quickstart (dev)
 
@@ -131,23 +130,18 @@ config path). `DG_AUTH=disable` skips OAuth for debugging only.
 uv run dg install-launchd [--port N]   # KeepAlive LaunchAgent io.local.devicegateway
 uv run dg status                       # healthz + mount statuses (reuses a live token)
 uv run dg uninstall-launchd            # bootout + delete plist (idempotent)
-
-scripts/edge-tunnel.sh start [--set-base-url]  # ECS relay -> trycloudflare URL
-scripts/edge-tunnel.sh url | status | stop
 ```
 
-The local cloudflared quick tunnel is unusable on this network (fake-IP TUN
-proxy breaks QUIC/HTTP/2 to the Cloudflare edge), so the edge runs on an Aliyun
-ECS: `Mac --ssh -R--> ECS --cloudflared--> https://<random>.trycloudflare.com`.
-Topology, launchd details, ECS components and known limits:
+The edge is a **Cloudflare named tunnel running on the Mac itself** (LaunchAgent
+`io.local.dg-tunnel`, config in `~/.cloudflared/`), giving a fixed URL that
+never drifts: `https://my-mac.example.com`. Multi-device naming:
+`cyber-<device>.example.com`, one tunnel per device, zero cross-dependency.
+Topology, Cloudflare assets, router prerequisites and limits:
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## Connect Gemini
 
-```bash
-scripts/edge-tunnel.sh start --set-base-url   # prints the current tunnel URL
-# Gemini Desktop → Customize → Connectors → + Custom → Cloud MCP
-# URL: https://<tunnel-host>/<pathSecret>/mcp
-# quick-tunnel URLs drift on restart: re-run the command above, then re-add the
-# connector in Gemini (OAuth is per origin)
-```
+Gemini → 关联应用 → + 自定义 → paste
+`https://my-mac.example.com/<pathSecret>/mcp` → OAuth (DCR + Owner-password
+approval page). The URL is permanent; the connector only needs re-adding when
+the domain changes.
