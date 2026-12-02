@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -105,12 +106,20 @@ class MountManager:
                 return await self.call(mount, original, arguments)
         return json_tool_result({"ok": False, "error": f"unknown tool: {name}"}, is_error=True)
 
+    @staticmethod
+    def _stdio_params(mount: _Mount) -> StdioServerParameters:
+        if sys.platform == "darwin" and mount.cfg.disclaim:
+            command = sys.executable
+            args = ["-m", "device_gateway.mounts.disclaim", mount.cfg.command, *mount.cfg.args]
+        else:
+            command = mount.cfg.command
+            args = list(mount.cfg.args)
+        return StdioServerParameters(command=command, args=args, env=dict(mount.cfg.env) or None)
+
     async def _supervise(self, mount: _Mount) -> None:
         backoff = BACKOFF_START
-        params = StdioServerParameters(
-            command=mount.cfg.command, args=list(mount.cfg.args), env=dict(mount.cfg.env) or None
-        )
         while not self._stopping:
+            params = self._stdio_params(mount)
             try:
                 async with stdio_client(params) as (r, w), ClientSession(r, w) as session:
                     await session.initialize()

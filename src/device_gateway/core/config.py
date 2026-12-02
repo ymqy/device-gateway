@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import socket
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -62,6 +61,7 @@ class MountConfig(BaseModel):
     readOnlyTools: list[str] = Field(default_factory=list)
     destructiveTools: list[str] = Field(default_factory=list)
     enabled: bool = True
+    disclaim: bool = True
 
     @field_validator("command")
     @classmethod
@@ -143,7 +143,7 @@ class Config(BaseModel):
         return self.publicBaseUrl or f"http://{self.host}:{self.port}"
 
     def resolved_device_name(self) -> str:
-        return self.deviceName or socket.gethostname().split(".")[0] or "mac"
+        return self.deviceName or "device-gateway"
 
     def resolved_agents(self) -> dict[str, str]:
         return {**DEFAULT_AGENT_TEMPLATES, **self.agents}
@@ -160,7 +160,7 @@ def default_init_config(path_secret: str) -> dict[str, Any]:
         "port": cfg.port,
         "publicBaseUrl": cfg.resolved_public_base_url(),
         "pathSecret": path_secret,
-        "deviceName": cfg.resolved_device_name(),
+        "deviceName": "",
         "roots": list(cfg.roots),
         "agents": dict(DEFAULT_AGENT_TEMPLATES),
         "skillsDirs": list(DEFAULT_SKILLS_DIRS),
