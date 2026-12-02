@@ -66,9 +66,9 @@ HTTPS MCP 端点控制一台 Mac：shell、文件、GUI（cua-driver）、本机
 | `fs.read` | 读取 `roots` 内文件（支持负 `offset` 从 EOF 倒读） | 只读 |
 | `fs.write` / `fs.edit` | 写/追加文件；`fs.edit` 精确唯一文本块替换 | `destructiveHint=true` |
 | `fs.list` / `fs.search` | 目录列表 / `rg`（或 `grep`）内容搜索 | 只读 |
-| `job.start` | 启动异步 CLI/Profile 作业（支持 `mode`、`model`、`worktree`、`resume_job_id`、`request_id`、`output_schema`） | `destructiveHint=true` |
+| `job.start` | 启动异步 CLI/Profile 作业（`agent="shell"` 内置策略门控 shell；支持 `mode`、`model`、`effort` `low\|medium\|high\|xhigh`、`worktree`、`resume_job_id`、`request_id`、`output_schema`） | `destructiveHint=true` |
 | `job.wait` | 批量阻塞等待 1–16 个 `job_ids` 合流返回干净 `result`/`session_id`/`branch`（≤ 45s） | 只读 |
-| `job.status` / `job.output` | 增量轮询进度 + 结构化结果；按 cursor 拉全量 `.log` | 只读 |
+| `job.status` / `job.output` | 增量轮询进度 + 结构化结果；`job.status` 含脱敏 `progress` + `error_kind`/`hint`；按 cursor 拉全量 `.log` | 只读 |
 | `job.cancel` / `job.list` | 终止进程组；列出最近作业 | `cancel` 为 write，`list` 只读 |
 | `skill.list` / `skill.run` | 列出 `skills` 与 `profiles`；注入 `SKILL.md` 启动作业 | `list` 只读，`run` 为 write |
 | `workflow.run` | 在 AST 沙箱运行多 Agent 工作流（`script`/`name`、`mode`、`resume_id`、`wait_seconds`） | `destructiveHint=true` |
@@ -93,8 +93,18 @@ HTTPS MCP 端点控制一台 Mac：shell、文件、GUI（cua-driver）、本机
 
 - **L1 结构化适配器与多轮续聊**：默认 `codex` / `opencode` / `claude` 自动启用结构
   化 CLI 参数（JSON 事件流 + 最终答复文件），提取 `session_id` 与干净 `result`；
+  `agent="shell"` 为内置策略门控异步 shell（`shell_policy` 拒绝 + `rm→trash` shim，
+  不可 `read_only`）。`effort` 按模型原生值透传（任意安全 token，不硬编码档位枚举）：codex
+  `model_reasoning_effort`、claude `--effort`、opencode `model#variant`（需同时提供
+  `model`）+ `DG_EFFORT`、自定义模板 `DG_EFFORT`；Profile frontmatter 支持 `effort`、
+  `args`（禁用沙箱/输出协议覆盖参数，并写入 `DG_EXTRA_ARGS` / `{args}`）及
+  `resume_job_id` 继承。
   传入 `resume_job_id` 原地续聊（禁止 `read_only` 提权为 `workspace_write`）。若在
   `config.jsonc` 自定义了 `agents.<name>` 模板，则回退 `TemplateAdapter`。
+  作业进度 `job.status` 含脱敏 `progress`（≤80 字符里程碑，尾部 `max_items`，
+  折叠连续重复）；失败 `error_kind`（`auth_required|quota_exceeded|invalid_request|
+  runtime_error|lost|policy_denied`，并在模型/CLI 拒绝档位时提取可用值写入 `hint`）；
+  `job.status`/`job.wait`/`job.list` 返回。
 - **L2 角色 Profile 与读写边界**：扫描 `<cwd>/.agents/*.md` 与 `<DG_HOME>/agents/*.md`，
   复用 Markdown Frontmatter 解析器注入 `agent`、`model`、`mode` 与角色指令。
 - **L3 合流等待与 Worktree 隔离**：`job.wait(job_ids, timeout)` 通过条件变量零轮

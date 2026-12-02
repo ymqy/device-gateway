@@ -46,9 +46,9 @@ uv run pytest -q && uv run ruff check
 | `fs.read` | Read UTF-8 file inside `roots` (`offset < 0` tails from EOF) | read-only |
 | `fs.write` / `fs.edit` | Write/append file; `fs.edit` surgically replaces unique `old_text` → `new_text` | destructiveHint |
 | `fs.list` / `fs.search` | Directory listing; ripgrep/grep regex search excluding credential dirs | read-only |
-| `job.start` | Start async CLI/profile job (`mode`, `model`, `worktree`, `resume_job_id`, `request_id`, `output_schema`) | destructiveHint |
+| `job.start` | Start async job (`agent="shell"` policy-gated shell, `codex`/`opencode`/`claude`, profile, or template; `mode`, `model`, `effort` model-native passthrough, `worktree`, `resume_job_id`, `request_id`, `output_schema`) | destructiveHint |
 | `job.wait` | Wait (≤ 45s) for 1..16 jobs and return `{result, session_id, branch}` | read-only |
-| `job.status` / `job.output` | Incremental poll with `next_check_seconds` + structured `result`; incremental raw log | read-only |
+| `job.status` / `job.output` | Incremental poll with `next_check_seconds`, sanitized `progress`, `error_kind`/`hint`, structured `result`; incremental raw log | read-only |
 | `job.cancel` / `job.list` | Kill process group; list recent jobs | cancel=destructive, list=read-only |
 | `skill.list` / `skill.run` | List `SKILL.md` skills & `.md` agent profiles; launch skill as a job | list=read-only, run=destructive |
 | `workflow.run` | Run AST-sandboxed resumable workflow (`agent`, `parallel`, `pipeline`, `phase`, `shell`, `log`, `args`) | destructiveHint |

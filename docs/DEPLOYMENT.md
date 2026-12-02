@@ -73,7 +73,8 @@ Essentially Off + Bot Fight Mode = Off，修 Google 抓取端 403）需面板手
 
 | 键 | 值 |
 |---|---|
-| ProgramArguments | `<uv 绝对路径> run dg serve [--port N]`（WorkingDirectory=仓库） |
+| ProgramArguments | `~/Applications/DeviceGateway.app/Contents/MacOS/DeviceGateway <.venv/bin/dg> serve [--port N]`（WorkingDirectory=仓库） |
+| AssociatedBundleIdentifiers | `["io.local.devicegateway"]`（TCC 权限独立归属 `DeviceGateway.app`） |
 | RunAtLoad / KeepAlive | true（开机自启 + 崩溃拉起） |
 | StandardOut/ErrPath | `<DG_HOME>/logs/dg-server.{out,err}.log`（隧道日志为 `dg-tunnel.*`） |
 | EnvironmentVariables | `DG_HOME`、`PATH`（安装时快照） |
@@ -104,6 +105,7 @@ launchctl kickstart -k gui/1000/io.local.dg-tunnel        # 重启隧道
 | `~/.device-gateway/logs/dg-tunnel.{out,err}.log` | 隧道 launchd 日志 | launchd 重定向 |
 | `~/.cloudflared/config.yml` | 隧道 ingress（hostname → 127.0.0.1:7788） | 手工维护 |
 | `~/.cloudflared/my-mac.token` | 隧道连接 token（0600，已写入 plist） | Cloudflare 创建隧道时下载 |
+| `~/Applications/DeviceGateway.app` | 签名薄壳 `.app`（直调 `.venv/bin/dg`，隔离 `uv` 的 TCC 权限） | `dg install-launchd` 幂等生成 |
 | `~/Library/LaunchAgents/io.local.devicegateway.plist` | 网关服务定义 | `dg install-launchd` 生成 |
 | `~/Library/LaunchAgents/io.local.dg-tunnel.plist` | 隧道服务定义（含 TUNNEL_TOKEN） | 手工维护 |
 | `~/device-gateway` | 代码仓库（launchd WorkingDirectory） | git |
