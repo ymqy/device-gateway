@@ -6,7 +6,7 @@ import contextlib
 import json
 import time
 from collections.abc import Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -60,26 +60,48 @@ def inspect_tool_result(result: Any) -> tuple[bool, str | None, str | None]:
     return True, None, None
 
 
+def local_now() -> datetime:
+    """Return the current timezone-aware local datetime."""
+    return datetime.now().astimezone()
+
+
+def _entry_local_day(entry: dict[str, Any], fallback_day: str) -> str:
+    raw = entry.get("ts")
+    if isinstance(raw, str) and raw:
+        with contextlib.suppress(ValueError):
+            return datetime.fromisoformat(raw).astimezone().strftime("%Y-%m-%d")
+    return fallback_day
+
+
 def read_audit_entries(
     audit_dir: Path, day: str | None = None, limit: int = 200
 ) -> list[dict[str, Any]]:
-    """Read recent JSONL audit records for one UTC day, newest first."""
-    target = day or datetime.now(UTC).strftime("%Y-%m-%d")
-    file = audit_dir / f"{target}.jsonl"
-    if not file.is_file():
-        return []
-    entries: list[dict[str, Any]] = []
-    with contextlib.suppress(OSError):
-        for line in reversed(file.read_text(encoding="utf-8", errors="replace").splitlines()):
-            if not line.strip():
-                continue
-            with contextlib.suppress(ValueError):
-                obj = json.loads(line)
-                if isinstance(obj, dict):
-                    entries.append(obj)
-            if len(entries) >= limit:
-                break
-    return entries
+    """Read recent JSONL audit records for one local calendar day, newest first."""
+    target = day or local_now().strftime("%Y-%m-%d")
+    try:
+        dt = datetime.strptime(target, "%Y-%m-%d")
+        stems = [
+            (dt - timedelta(days=1)).strftime("%Y-%m-%d"),
+            target,
+            (dt + timedelta(days=1)).strftime("%Y-%m-%d"),
+        ]
+    except ValueError:
+        stems = [target]
+
+    matched: list[dict[str, Any]] = []
+    for stem in stems:
+        file = audit_dir / f"{stem}.jsonl"
+        if not file.is_file():
+            continue
+        with contextlib.suppress(OSError):
+            for line in file.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                with contextlib.suppress(ValueError):
+                    obj = json.loads(line)
+                    if isinstance(obj, dict) and _entry_local_day(obj, stem) == target:
+                        matched.append(obj)
+    return list(reversed(matched))[:limit]
 
 
 class AuditWriter:
@@ -90,7 +112,7 @@ class AuditWriter:
 
     def record(self, entry: dict[str, Any]) -> None:
         self._dir.mkdir(parents=True, exist_ok=True)
-        now = datetime.now(UTC)
+        now = local_now()
         day = now.strftime("%Y-%m-%d")
         with (self._dir / f"{day}.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
@@ -117,7 +139,7 @@ class AuditMiddleware:
         tool = str(params.get("name") or "?")
         args = params.get("arguments") or {}
         entry: dict[str, Any] = {
-            "ts": datetime.now(UTC).isoformat(timespec="milliseconds"),
+            "ts": local_now().isoformat(timespec="milliseconds"),
             "tool": tool,
             "args": summarize_args(tool, args, self._shell_full) if isinstance(args, dict) else {},
         }

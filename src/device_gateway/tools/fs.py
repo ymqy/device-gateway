@@ -8,7 +8,7 @@ import shutil
 import signal
 import subprocess
 import threading
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -160,7 +160,9 @@ def fs_list(cfg: Config, path: str, limit: int = MAX_LIST_ENTRIES) -> dict[str, 
                 "name": e.name,
                 "type": kind,
                 "size_bytes": st.st_size if kind == "file" else None,
-                "mtime": datetime.fromtimestamp(st.st_mtime, UTC).isoformat(timespec="seconds"),
+                "mtime": (
+                    datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec="seconds")
+                ),
             }
         )
     return {"ok": True, "path": str(resolved), "entries": entries, "truncated": truncated}

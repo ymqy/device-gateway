@@ -8,7 +8,7 @@ import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import datetime
 from html import escape
 from typing import Any
 from urllib.parse import urlencode
@@ -156,7 +156,7 @@ def _verify_cookie(secret: bytes, auth_sig: str, token: str | None) -> bool:
 def _safe_day(raw: str | None) -> str:
     if raw and _DAY_RE.match(raw):
         return raw
-    return datetime.now(UTC).strftime("%Y-%m-%d")
+    return datetime.now().astimezone().strftime("%Y-%m-%d")
 
 
 def register_audit_route(
