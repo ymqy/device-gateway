@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import secrets
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 
 import click
 import httpx2 as httpx
 import uvicorn
+import uvicorn.config
 
 from .. import __version__
 from ..auth.provider import read_auth_file, write_auth_file
@@ -107,6 +110,19 @@ def set_password(dev: bool, generate: bool, from_stdin: bool) -> None:
         click.echo(f"        Owner password: {password}")
 
 
+def _uvicorn_log_config() -> dict[str, Any]:
+    cfg = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
+    datefmt = "%Y-%m-%d %H:%M:%S%z"
+    cfg["formatters"]["default"]["fmt"] = "%(asctime)s %(levelprefix)s %(message)s"
+    cfg["formatters"]["default"]["datefmt"] = datefmt
+    cfg["formatters"]["access"]["fmt"] = (
+        '%(asctime)s %(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s'
+    )
+    cfg["formatters"]["access"]["datefmt"] = datefmt
+    cfg["root"] = {"handlers": ["default"], "level": "INFO"}
+    return cfg
+
+
 @main.command()
 @click.option("--host", default=None, help="Override config host (default 127.0.0.1).")
 @click.option("--port", default=None, type=int, help="Override config port (default 7788).")
@@ -118,10 +134,17 @@ def serve(host: str | None, port: int | None) -> None:
     if port:
         cfg.port = port
     base = cfg.resolved_public_base_url()
-    click.echo(f"DeviceGateway '{cfg.resolved_device_name()}' -> {base}/{cfg.pathSecret}/mcp")
+    label = f"DeviceGateway {cfg.deviceName!r}" if cfg.deviceName else "DeviceGateway"
+    click.echo(f"{label} -> {base}/{cfg.pathSecret}/mcp")
     if not auth_enabled():
         click.echo("WARNING: DG_AUTH=disable - OAuth is OFF (debug only, never in production).")
-    uvicorn.run(build_asgi_app(cfg), host=cfg.host, port=cfg.port, log_level="info")
+    uvicorn.run(
+        build_asgi_app(cfg),
+        host=cfg.host,
+        port=cfg.port,
+        log_level="info",
+        log_config=_uvicorn_log_config(),
+    )
 
 
 @main.command("install-launchd")
@@ -132,16 +155,20 @@ def install_launchd(port: int | None) -> None:
         plist = launchd.install(port=port)
     except launchd.LaunchdError as exc:
         raise click.ClickException(str(exc)) from exc
+    click.echo(f"app:     {launchd.app_bundle_path()}")
     click.echo(f"plist:   {plist}\nloaded:  launchctl bootstrap gui/{os.getuid()} {launchd.LABEL}")
     click.echo(f"logs:    {launchd.logs_dir()}/dg-server.{{out,err}}.log")
 
 
 @main.command("uninstall-launchd")
-def uninstall_launchd() -> None:
+@click.option("--remove-app", is_flag=True, help="Also remove ~/Applications/DeviceGateway.app.")
+def uninstall_launchd(remove_app: bool) -> None:
     """Boot out the agent and delete its plist. Idempotent."""
-    removed = launchd.uninstall()
+    removed = launchd.uninstall(remove_app=remove_app)
     click.echo("unloaded: launchctl bootout issued" if removed else "nothing loaded to remove")
     click.echo(f"plist:   {launchd.plist_path()} {'deleted' if removed else 'not present'}")
+    if remove_app:
+        click.echo(f"app:     {launchd.app_bundle_path()} removed if present")
 
 
 @main.command()
