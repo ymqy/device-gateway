@@ -46,13 +46,18 @@ _INSTRUCTIONS = (
     "shell.exec runs policy-gated commands (rm -> trash via PATH shim, destructive commands "
     "denied); fs.read/write/edit/list/search operate inside allowed roots (negative `offset` "
     "in fs.read tails files; credential/state dirs always off-limits). Long-running work is "
-    "async: job.start spawns codex/opencode/claude/profile jobs detached and returns immediately "
-    "(use job.wait for multi-job fan-in or poll job.status; pass resume_job_id to continue a "
-    "session, worktree=true to isolate parallel writes); skill.list/skill.run expose skills & "
-    "profiles; workflow.run/status/cancel run resumable AST-sandboxed multi-agent workflows. "
-    "Tools named <prefix>.<tool> (e.g. gui.*) are mounted local MCP servers. For screenshot "
-    "links, write screenshot_out_file=~/.device-gateway/shots/<name>.png and reference "
-    "<same-origin>/shots/<name>.png."
+    "async: job.start spawns shell/codex/opencode/claude/profile jobs detached and returns "
+    "immediately (use job.wait for multi-job fan-in or poll job.status; pass resume_job_id to "
+    "continue a session, worktree=true to isolate parallel writes); skill.list/skill.run expose "
+    "skills & profiles; workflow.run/status/cancel run resumable AST-sandboxed multi-agent "
+    "workflows. Tools named <prefix>.<tool> (e.g. gui.*) are mounted local MCP servers sharing "
+    "one persistent backend: for `gui.*` multi-step work, pick ONE short unique `session` "
+    "label per task/conversation and pass that exact same `session` on every `gui.*` call that "
+    "accepts it (do not rename mid-task or omit `session` once chosen, so `element_token` "
+    "snapshots stay valid and isolated across concurrent clients); prefer `gui.run_steps` with "
+    "`observe:{}` to batch actions and `since:\"latest\"` on `gui.get_window_state` re-reads. "
+    "For screenshot links, write screenshot_out_file=~/.device-gateway/shots/<name>.png and "
+    "reference <same-origin>/shots/<name>.png."
 )
 
 
@@ -98,12 +103,25 @@ def _build_sync_snapshot(
         }
         for name, tmpl in sorted(templates.items())
     ]
+    if "shell" not in templates:
+        adapter_list.append(
+            {
+                "name": "shell",
+                "native": False,
+                "binary": "bash",
+                "installed": shutil.which("bash") is not None,
+                "builtin": True,
+            }
+        )
     prof_list = [
         {
             "name": p.name,
             "agent": p.agent,
+            "model": p.model,
             "mode": p.mode,
             "description": p.description,
+            "effort": p.effort,
+            "args": list(p.args),
             "source": Path(p.path).parent.name,
         }
         for p in profiles.scan_profiles(cfg)
@@ -145,10 +163,12 @@ def _build_sync_snapshot(
     return {
         "version": __version__,
         "device": dev,
+        "device_label": cfg.deviceName,
         "mounts": mounts.statuses(),
         "adapters": adapter_list,
         "profiles": prof_list,
         "skills": skills,
+        "efforts": list(adapters.EFFORT_SUGGESTIONS),
         "worktrees": wt_list,
         "saved_workflows": saved_wfs,
         "jobs_max": cfg.jobs.maxConcurrent,
@@ -207,8 +227,10 @@ async def _handle_console_action(
         if not prompt:
             return "", "作业提示词不能为空。" if zh else "Job prompt must not be empty."
         mode = str(get_f("mode") or "").strip() or None
+        model = str(get_f("model") or "").strip() or None
         cwd = str(get_f("cwd") or "").strip() or None
         resume_id = str(get_f("resume_job_id") or "").strip() or None
+        effort = str(get_f("effort") or "").strip() or None
         use_wt = bool(get_f("worktree"))
         res = await anyio.to_thread.run_sync(
             lambda: job_manager.start(
@@ -216,8 +238,10 @@ async def _handle_console_action(
                 prompt=prompt,
                 cwd=cwd,
                 mode=mode,
+                model=model,
                 worktree=use_wt,
                 resume_job_id=resume_id,
+                effort=effort,
             )
         )
         if res.get("ok"):

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from html import escape
 from typing import Any
 
@@ -333,6 +334,13 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "run_wf": ("运行工作流", "Run Workflow"),
     "launcher_job": ("发起 L1–L3 Agent 作业", "Start L1–L3 Agent Job"),
     "def_mode": ("默认权限模式", "default mode"),
+    "effort": ("推理 effort", "effort"),
+    "effort_ph": ("可选 effort/variant", "Optional effort/variant"),
+    "opt_model": (
+        "可选 model（如 gpt-6-luna 或 provider/model#variant）",
+        "Optional model (e.g. gpt-6-luna or provider/model#variant)",
+    ),
+    "builtin_shell": ("策略门控", "policy-gated"),
     "wt_label": ("worktree 隔离分支", "worktree"),
     "res_id_ph": ("可选 resume_job_id（续聊）", "Optional resume_job_id"),
     "opt_cwd": ("可选工作目录 cwd", "Optional cwd"),
@@ -442,10 +450,27 @@ def _state_pill(state: str, lang: str = "zh") -> str:
     return _pill(label, "warn")
 
 
+def _local_tz_label() -> str:
+    now = datetime.now().astimezone()
+    off = now.strftime("%z")
+    if len(off) == 5 and off[1:].isdigit():
+        hrs = int(off[:3])
+        mins = off[3:]
+        return f"UTC{hrs:+d}:{mins}" if mins != "00" else f"UTC{hrs:+d}"
+    return now.strftime("%Z") or "Local"
+
+
 def _fmt_ts(ts: float | None) -> str:
     if not ts:
         return "-"
-    return datetime.fromtimestamp(float(ts), UTC).strftime("%H:%M:%S")
+    return datetime.fromtimestamp(float(ts)).astimezone().strftime("%H:%M:%S")
+
+
+def _fmt_iso_time(raw: object) -> str:
+    s = str(raw or "")
+    with contextlib.suppress(ValueError):
+        return datetime.fromisoformat(s).astimezone().strftime("%H:%M:%S")
+    return s[11:19] or "-"
 
 
 def _fmt_dur(start: float | None, end: float | None) -> str:
@@ -467,7 +492,7 @@ def _fmt_uptime(seconds: int, lang: str) -> str:
 
 
 def _adjacent_day(day: str, delta: int) -> str:
-    dt = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=UTC) + timedelta(days=delta)
+    dt = datetime.strptime(day, "%Y-%m-%d") + timedelta(days=delta)
     return dt.strftime("%Y-%m-%d")
 
 
@@ -564,6 +589,14 @@ def _render_launcher(snapshot: dict[str, Any], day: str, lang: str) -> str:
         f"({_esc(p['agent'])})</option>"
         for p in profiles
     )
+    effort_opts = "".join(
+        f"<option value='{_esc(e)}'>" for e in snapshot.get("efforts") or []
+    )
+    effort_input = (
+        "<input type='text' name='effort' list='effort-list' "
+        f"placeholder='{_esc(t(lang, 'effort_ph'))}' style='width:155px'>"
+        f"<datalist id='effort-list'>{effort_opts}</datalist>"
+    )
 
     return (
         "<details id='launcher' class='panel'>"
@@ -600,9 +633,13 @@ def _render_launcher(snapshot: dict[str, Any], day: str, lang: str) -> str:
         f"<select name='mode'><option value=''>{_esc(t(lang, 'def_mode'))}</option>"
         "<option value='read_only'>read_only</option>"
         "<option value='workspace_write'>workspace_write</option></select>"
-        "<label class='sm' style='display:flex;align-items:center;gap:4px'>"
+        + effort_input
+        + "<label class='sm' style='display:flex;align-items:center;gap:4px'>"
         f"<input type='checkbox' name='worktree' value='1'> {_esc(t(lang, 'wt_label'))}"
         "</label></div><div class='form-row'>"
+        f"<input type='text' name='model' placeholder='{_esc(t(lang, 'opt_model'))}' "
+        "style='flex:1'>"
+        "</div><div class='form-row'>"
         "<input id='job-resume-input' type='text' name='resume_job_id' "
         f"placeholder='{_esc(t(lang, 'res_id_ph'))}' style='flex:1'>"
         f"<input type='text' name='cwd' placeholder='{_esc(t(lang, 'opt_cwd'))}' style='flex:1'>"
@@ -615,11 +652,18 @@ def _render_launcher(snapshot: dict[str, Any], day: str, lang: str) -> str:
     )
 
 
+def _adapter_kind_pill(a: dict[str, Any], lang: str) -> str:
+    if a.get("native"):
+        return _pill(t(lang, "native_json"), "info")
+    if a.get("builtin"):
+        return _pill(t(lang, "builtin_shell"), "ok")
+    return _pill(t(lang, "tmpl"), "")
+
+
 def _render_stack_section(snapshot: dict[str, Any], lang: str) -> str:
     adapters_html = "".join(
         "<div class='item-row'><div>"
-        f"<code>{_esc(a['name'])}</code> "
-        f"{_pill(t(lang, 'native_json'), 'info') if a['native'] else _pill(t(lang, 'tmpl'), '')}"
+        f"<code>{_esc(a['name'])}</code> {_adapter_kind_pill(a, lang)}"
         f"<div class='muted sm'>bin: <code>{_esc(a['binary'])}</code>"
         f"{' · session_id · schema' if a['native'] else ''}</div></div>"
         f"{_state_pill('READY' if a['installed'] else 'MISSING', lang)}</div>"
@@ -632,7 +676,10 @@ def _render_stack_section(snapshot: dict[str, Any], lang: str) -> str:
         "<div class='item-row'><div>"
         f"<code>{_esc(p['name'])}</code> -> <code>{_esc(p['agent'])}</code> "
         f"<div class='muted sm'>{_esc(p['description'] or p['source'])}</div></div>"
-        f"{_pill(p['mode'] or 'default', 'acc')}</div>"
+        f"{_pill(p['mode'] or 'default', 'acc')}"
+        f"{_pill('model:' + p['model'], 'info') if p.get('model') else ''}"
+        f"{_pill('effort:' + p['effort'], 'info') if p.get('effort') else ''}"
+        f"{_pill('args:' + ' '.join(p['args']), '') if p.get('args') else ''}</div>"
         for p in profiles
     ) or f"<div class='muted sm'>{_esc(t(lang, 'no_prof'))}</div>"
 
@@ -805,6 +852,17 @@ def _render_workflows_section(workflows: list[dict[str, Any]], day: str, lang: s
     return f"<div class='panel' data-sec='workflows'><h2>{_esc(t(lang, 'wf_h'))}</h2>{body}</div>"
 
 
+def _err_line(j: dict[str, Any]) -> str:
+    """Failed-job error box: `error`, then `hint` underneath when present."""
+    failed = j.get("state") == "failed"
+    if not j.get("error") and not (failed and j.get("hint")):
+        return ""
+    inner = _esc(j["error"]) if j.get("error") else ""
+    if failed and j.get("hint"):
+        inner += f"<div class='sm'>{_esc(j['hint'])}</div>"
+    return f"<div class='err-box'>{inner}</div>"
+
+
 def _render_jobs_section(jobs: list[dict[str, Any]], day: str, lang: str) -> str:
     cards: list[str] = []
     for j in jobs:
@@ -828,6 +886,10 @@ def _render_jobs_section(jobs: list[dict[str, Any]], day: str, lang: str) -> str
             lineage.append(_pill(f"req:{j['request_id']}", ""))
         if j.get("output_schema"):
             lineage.append(_pill("output_schema", "warn"))
+        if j.get("model"):
+            lineage.append(_pill(f"model:{j['model']}", "info"))
+        if j.get("effort"):
+            lineage.append(_pill(f"effort:{j['effort']}", "acc"))
 
         btns: list[str] = []
         if j["state"] in ("running", "queued"):
@@ -846,12 +908,17 @@ def _render_jobs_section(jobs: list[dict[str, Any]], day: str, lang: str) -> str
             )
 
         out_preview = str(j.get("result") or j.get("log_tail") or "")
-        err_line = f"<div class='err-box'>{_esc(j['error'])}</div>" if j.get("error") else ""
+        err_kind = (
+            _pill(str(j["error_kind"]), "bad")
+            if j.get("state") == "failed" and j.get("error_kind")
+            else ""
+        )
+        err_line = _err_line(j)
         cards.append(
             f"<div class='job-card{fail_cls}' id='job-{_esc(j['id'])}'>"
             "<div class='panel-head' style='margin-bottom:4px'><div>"
             f"<code>{_esc(j['id'])}</code> · <strong>{_esc(j['agent'])}</strong> "
-            f"{_state_pill(str(j['state']), lang)} "
+            f"{_state_pill(str(j['state']), lang)} {err_kind} "
             f"{_pill(str(j.get('mode') or 'workspace_write'), 'info')} "
             f"{_pill('exit ' + str(j['exit_code']), '') if j.get('exit_code') is not None else ''}"
             "</div><div class='actions'>"
@@ -876,7 +943,8 @@ def _render_jobs_section(jobs: list[dict[str, Any]], day: str, lang: str) -> str
 def _render_audit_section(
     entries: list[dict[str, Any]], day: str, available_days: list[str], lang: str
 ) -> str:
-    today = datetime.now(UTC).strftime("%Y-%m-%d")
+    today = datetime.now().astimezone().strftime("%Y-%m-%d")
+    tz_lbl = _local_tz_label()
     prev_day, next_day = _adjacent_day(day, -1), _adjacent_day(day, 1)
     day_opts = "".join(
         f"<option value='{_esc(d)}'{' selected' if d == day else ''}>{_esc(d)}</option>"
@@ -897,7 +965,7 @@ def _render_audit_section(
         rows.append(
             f"<tr class='{'' if ok_flag else 'fail'}' "
             f"data-tool='{_esc(tool)}' data-ok='{'1' if ok_flag else '0'}'>"
-            f"<td><code>{_esc(str(e.get('ts', ''))[11:19])}</code></td>"
+            f"<td><code>{_esc(_fmt_iso_time(e.get('ts')))}</code></td>"
             f"<td><code>{_esc(tool)}</code></td>"
             f"<td>{_state_pill(str(ok_flag), lang)}</td>"
             f"<td>{_esc(e.get('duration_ms', '-'))} ms</td>"
@@ -910,7 +978,7 @@ def _render_audit_section(
     return (
         "<div class='panel' data-sec='audit'>"
         "<div class='panel-head'>"
-        f"<h2>{_esc(t(lang, 'audit_h'))} ({_esc(day)} UTC)</h2>"
+        f"<h2>{_esc(t(lang, 'audit_h'))} ({_esc(day)} {_esc(tz_lbl)})</h2>"
         "<div class='actions'>"
         f"<a class='btn' href='?day={_esc(prev_day)}'>&larr; {_esc(t(lang, 'prev'))}</a>"
         "<form method='get' action='' class='inline-form actions'>"
@@ -1014,7 +1082,7 @@ def render_audit_dashboard(
         f"{_pill(job_run_s, 'warn')}{_pill(job_q_s, 'info')}{_pill(wt_s, 'acc')}"
         "</div></div>"
         f"<div class='kpi'><div class='muted sm'>{_esc(t(lang, 'kpi_audit'))} "
-        f"({_esc(day)} UTC)</div>"
+        f"({_esc(day)} {_esc(_local_tz_label())})</div>"
         f"<div class='kpi-val'>{len(entries)} {_esc(t(lang, 'kpi_calls'))}</div>"
         "<div class='meta-pills'>"
         f"{_pill(ok_pill_lbl, 'ok')}"
@@ -1037,15 +1105,27 @@ def render_audit_dashboard(
     disk_lbl = f"{t(lang, 'disk')} {disk['usedPercent']}% ({free_gb} GB {t(lang, 'free')})"
     up_lbl = f"{t(lang, 'uptime')} {_fmt_uptime(int(dev['uptimeSeconds']), lang)}"
     html_lang = "en" if lang == "en" else "zh-CN"
+    raw_label = snapshot.get("device_label")
+    dev_label = (
+        str(raw_label).strip()
+        if raw_label is not None
+        else ("" if dev["deviceName"] == "device-gateway" else str(dev["deviceName"]))
+    )
+    page_title = (
+        f"{_esc(t(lang, 'console_title'))} ({_esc(dev_label)})"
+        if dev_label
+        else _esc(t(lang, "console_title"))
+    )
+    brand_h1 = f"DeviceGateway — {_esc(dev_label)}" if dev_label else "DeviceGateway"
 
     return (
         f"<!doctype html><html lang='{html_lang}'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        f"<title>{_esc(t(lang, 'console_title'))} ({_esc(dev['deviceName'])})</title>"
+        f"<title>{page_title}</title>"
         f"<style>{_DASHBOARD_CSS}</style></head><body><div class='wrap'>"
         "<div class='topbar'><div>"
         "<div class='brand'><span class='dot pulse'></span>"
-        f"<h1>DeviceGateway — {_esc(dev['deviceName'])}</h1>"
+        f"<h1>{brand_h1}</h1>"
         f"{_pill('v' + str(snapshot['version']), 'acc')}</div>"
         "<div class='meta-pills'>"
         f"{_pill(os_lbl, '')}{_pill(up_lbl, '')}{_pill(disk_lbl, '')}"
