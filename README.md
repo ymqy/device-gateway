@@ -37,27 +37,29 @@ uv run pytest -q && uv run ruff check
 | `/healthz` | none | `{ok, deviceName, version}` |
 | `/register`, `/authorize`, `/token`, `/revoke`, `/.well-known/*` | OAuth 2.1 | DCR, PKCE, refresh rotation, RFC 7009 revocation |
 
-## Tools (18 native + 12 default `gui.*` = 30)
+## Tools (21 native + 12 pinned `gui.*` = 33, plus unlimited `mount.call`)
 
 | Tool | Purpose | Annotations |
 | :--- | :--- | :--- |
-| `device.info` | Device name, macOS version, uptime, disk, mount statuses | read-only |
-| `shell.exec` | Policy-gated bash command (default 60s timeout; `rm` routed via PATH shim to macOS Trash) | destructiveHint |
-| `fs.read` | Read UTF-8 file inside `roots` (`offset < 0` tails from EOF) | read-only |
-| `fs.write` / `fs.edit` | Write/append file; `fs.edit` surgically replaces unique `old_text` → `new_text` | destructiveHint |
+| `device.info` | Device name, macOS version, uptime, disk, mount statuses, installed skills | read-only |
+| `shell.exec` | Policy-gated bash command (default 60s timeout; `rm` routed via PATH shim to macOS Trash with Red/Yellow/Green zones & batch limit; hard-delete bypasses denied) | destructiveHint |
+| `fs.read` | Read UTF-8 file (full-disk read-only when `roots` is empty; `offset < 0` tails from EOF; credential/keychain dirs always off-limits) | read-only |
+| `fs.write` / `fs.edit` | Write/append file with automatic SHA-256 pre-write snapshot; `fs.edit` surgically replaces unique `old_text` → `new_text` | destructiveHint |
+| `fs.undo` | Restore a file or trashed item to its pre-change snapshot (new files move to Trash) | non-destructive |
 | `fs.list` / `fs.search` | Directory listing; ripgrep/grep regex search excluding credential dirs | read-only |
-| `job.start` | Start async job (`agent="shell"` policy-gated shell, `codex`/`opencode`/`claude`, profile, or template; `mode`, `model`, `effort` model-native passthrough, `worktree`, `resume_job_id`, `request_id`, `output_schema`) | destructiveHint |
+| `mount.tools` / `mount.call` | Inspect all mounted MCP tools (including unpinned/advanced tools) & call any mounted tool over the shared backend | `tools`=read-only, `call`=destructive |
+| `job.start` | Start async job (`agent="shell"` policy-gated shell, `codex`/`opencode`/`claude`, profile, or template; `mode`, `model`, `effort` model-native passthrough, `worktree`, `resume_job_id`, `request_id`, `output_schema`; auto-pins Git `refs/dg-snapshots/<job_id>`) | destructiveHint |
 | `job.wait` | Wait (≤ 45s) for 1..16 jobs and return `{result, session_id, branch}` | read-only |
 | `job.status` / `job.output` | Incremental poll with `next_check_seconds`, sanitized `progress`, `error_kind`/`hint`, structured `result`; incremental raw log | read-only |
 | `job.cancel` / `job.list` | Kill process group; list recent jobs | cancel=destructive, list=read-only |
-| `skill.list` / `skill.run` | List `SKILL.md` skills & `.md` agent profiles; launch skill as a job | list=read-only, run=destructive |
+| `skill.list` / `skill.run` | List `SKILL.md` skills & `.md` agent profiles (or pass `name` to read full `SKILL.md` read-only); launch skill as a job | list=read-only, run=destructive |
 | `workflow.run` | Run AST-sandboxed resumable workflow (`agent`, `parallel`, `pipeline`, `phase`, `shell`, `log`, `args`) | destructiveHint |
 | `workflow.status` | Inspect steps/events (optional `wait_seconds`), or list recent runs | read-only |
 | `workflow.cancel` | Cancel running workflow and active child jobs | destructiveHint |
-| `gui.*` | Mounted `cua-driver` subset (12 tools; `MountConfig` supports `readOnlyTools` / `destructiveTools` overrides) | per source/override |
+| `gui.*` | Pinned `cua-driver` shortcuts (12 tools; remaining 48+ tools accessible via `mount.tools`/`mount.call`) | per source/override |
 
 ## Layered Architecture (`src/device_gateway/`)
 
 `cli/` · `server/` → `tools/` · `mounts/` · `orchestration/` → `guard/` · `auth/` → `core/`.
 All state lives under `DG_HOME` (default `~/.device-gateway/`): `config.jsonc`, `auth.json` (`scrypt`),
-`gateway.db` (SQLite WAL), `audit/`, `jobs/logs/`, `shots/`, `libexec/`, `agents/`, `workflows/`, `worktrees/`.
+`gateway.db` (SQLite WAL), `audit/`, `snapshots/`, `jobs/logs/`, `shots/`, `libexec/`, `agents/`, `workflows/`, `worktrees/`.

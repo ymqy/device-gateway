@@ -52,29 +52,31 @@ HTTPS MCP 端点控制一台 Mac：shell、文件、GUI（cua-driver）、本机
 
 | 层 / 通道 | 持久形态 | 不可退化为无状态 CLI / `shell.exec` 的原因 |
 | :--- | :--- | :--- |
-| **网关 ⇄ Gemini（`/<secret>/mcp`）** | **易失传输会话**：Streamable HTTP 会话 | 仅承载握手与 `tools/list_changed`；Bearer 按请求查 `gateway.db`，隧道/连接闪断不影响底层作业与授权 |
+| **网关 ⇄ Gemini（`/<secret>/mcp`）** | **无状态 HTTP 传输**：Streamable HTTP（`stateless_http=True`） | 不签发/不校验内存态 `Mcp-Session-Id`；Bearer 按请求查 `gateway.db`，长驻对话闲置、多节点切换与网关重启均不会触发 `404` 断连 |
 | **网关 ⇄ `mounts.*`** | **进程内存持久**：长驻 stdio 共享单会话 | 保护挂载 server 内存态与隐式会话（如 `cua-driver` 快照句柄），并保留独立 Schema 与只读注解（避免退化成 `shell.exec` 的破坏性确认弹窗） |
 | **网关 ⇄ `job.*` / `workflow.*`** | **存储状态机持久**：`gateway.db` + 独立进程组 + 检查点 | 绕开云端工具调用超时、支持网关重启恢复与断流续跑（`resume`）、集中控制 `maxConcurrent`、提供只读轮询与结构化审计 |
 | **网关 ⇄ `shell.exec` / `fs.*`** | **无状态即时调用**：单次请求闭环 | 同步过 `guard/`（`shell_policy` 拒绝表/`rm→trash` 与 `fs_guard` 路径黑名单） |
 
-## 4. 工具面（预算 ≤ 30 个，实有 18 个原生 + 12 个默认 `gui.*` = 30，描述一律英文）
+## 4. 工具面（精简置顶 21 个原生 + 12 个置顶 `gui.*` = 33，全量通过 `mount.call` 穿透）
 
 | 工具 | 说明 | 关键注解 |
 | :--- | :--- | :--- |
-| `device.info` | 设备名/系统/uptime/磁盘/挂载状态 | 只读 |
-| `shell.exec` | 同步执行（默认 60s 超时，策略与 `rm` shim 拦截） | `destructiveHint=true` |
-| `fs.read` | 读取 `roots` 内文件（支持负 `offset` 从 EOF 倒读） | 只读 |
-| `fs.write` / `fs.edit` | 写/追加文件；`fs.edit` 精确唯一文本块替换 | `destructiveHint=true` |
+| `device.info` | 设备名/系统/uptime/磁盘/挂载状态/已装全局 Skills | 只读 |
+| `shell.exec` | 同步执行（默认 60s 超时，`rm` 经红/黄/绿分区与批量熔断后进 `~/.Trash`，拦截物理硬删） | `destructiveHint=true` |
+| `fs.read` | 读取文件（`roots` 为空时全盘只读；支持负 `offset` 从 EOF 倒读；密钥目录始终禁止） | 只读 |
+| `fs.write` / `fs.edit` | 写/追加文件并自动拍摄 SHA-256 写前快照；`fs.edit` 精确唯一文本块替换 | `destructiveHint=true` |
+| `fs.undo` | 按 `snapshot_id` 或 `path` 一键还原写改或从废纸篓恢复（新建文件移入 `~/.Trash`） | 非破坏性 |
 | `fs.list` / `fs.search` | 目录列表 / `rg`（或 `grep`）内容搜索 | 只读 |
-| `job.start` | 启动异步 CLI/Profile 作业（`agent="shell"` 内置策略门控 shell；支持 `mode`、`model`、`effort` `low\|medium\|high\|xhigh`、`worktree`、`resume_job_id`、`request_id`、`output_schema`） | `destructiveHint=true` |
+| `mount.tools` / `mount.call` | 查询与穿透调用所有已挂载 MCP 的全量工具（含未置顶的 48+ GUI 工具） | `tools` 只读，`call` 破坏性 |
+| `job.start` | 启动异步 CLI/Profile 作业（`agent="shell"` 内置策略门控 shell；支持 `mode`、`model`、`effort`、`worktree`、`resume_job_id`、`request_id`、`output_schema`；写作业前自动打 Git `refs/dg-snapshots/<job_id>`） | `destructiveHint=true` |
 | `job.wait` | 批量阻塞等待 1–16 个 `job_ids` 合流返回干净 `result`/`session_id`/`branch`（≤ 45s） | 只读 |
 | `job.status` / `job.output` | 增量轮询进度 + 结构化结果；`job.status` 含脱敏 `progress` + `error_kind`/`hint`；按 cursor 拉全量 `.log` | 只读 |
 | `job.cancel` / `job.list` | 终止进程组；列出最近作业 | `cancel` 为 write，`list` 只读 |
-| `skill.list` / `skill.run` | 列出 `skills` 与 `profiles`；注入 `SKILL.md` 启动作业 | `list` 只读，`run` 为 write |
+| `skill.list` / `skill.run` | 列出 `skills` 与 `profiles`，或传 `name` 只读读取完整 `SKILL.md`；注入 `SKILL.md` 启动作业 | `list` 只读，`run` 为 write |
 | `workflow.run` | 在 AST 沙箱运行多 Agent 工作流（`script`/`name`、`mode`、`resume_id`、`wait_seconds`） | `destructiveHint=true` |
 | `workflow.status` | 查询工作流步骤与事件（可 `wait_seconds`），不传 `workflow_id` 时列最近 runs | 只读 |
 | `workflow.cancel` | 取消运行中工作流及关联子作业 | `destructiveHint=true` |
-| `gui.*` | 挂载 server 展开子集（`cua-driver` 白名单 12 个） | 按源/覆写注解 |
+| `gui.*` | 挂载 `cua-driver` 置顶快捷子集（12 个；其余工具通过 `mount.tools`/`mount.call` 调用） | 按源/覆写注解 |
 
 挂载工具命名：`<mount_prefix>.<original_tool>`，如 `gui.list_windows`。
 
@@ -130,14 +132,14 @@ HTTPS MCP 端点控制一台 Mac：shell、文件、GUI（cua-driver）、本机
   签发 HMAC `HttpOnly; SameSite=Strict` 会话 Cookie，服务端一屏渲染挂载状态、
   最近 Workflows、Jobs 输出与当日审计时间线（标红拒绝项）。
 
-## 6. 安全分层（防乱删文件）
+## 6. 安全分层（红/黄/绿分区 + 可逆时光机）
 
 | 层 | 机制 |
 | :--- | :--- |
-| 1 | 平台：Gemini 对 `destructiveHint=true` 操作弹确认 |
-| 2 | `guard/shell_policy.py`：基于 `shlex` 的拒绝表 + `<DG_HOME>/libexec/rm` PATH shim 转到 macOS `trash` |
-| 3 | `guard/fs_guard.py`：`fs.*` 限 `roots`（显式 `roots` 亦约束 `cwd`），保护 `DG_HOME` 凭据库、`~/.ssh`、`~/.cloudflared`、`~/.gnupg`、`~/.aws`（放行 `shots/`、`worktrees/` 与只读 `jobs/logs/`） |
-| 4 | `server/audit.py`：JSONL 全量审计（30 天轮转）+ `/<secret>/audit` Web 人审页 |
+| 1 | 平台：Gemini 对 `destructiveHint=true` 操作弹确认；Handshake 自动注入 `~/.agents/AGENTS.md` 与全局 Skill 目录 |
+| 2 | `guard/shell_policy.py`：`shlex` 拒绝表（含 `unlink`/`find -delete`/`git reset --hard` 等物理硬删）+ `<DG_HOME>/libexec/rm` 红/黄/绿分区校验与单次 20 文件批量熔断，合规删除转 `~/.Trash` 并记录恢复点 |
+| 3 | `guard/fs_guard.py` + `guard/snapshots.py`：`roots` 为空时全盘只读（含已注册软链 Skill 目录），写改限绿/黄工作区且每次写前自动存 SHA-256 快照（30 天保留，支持 `fs.undo` / `dg undo` / `/audit` 一键还原）；写作业前自动留 `refs/dg-snapshots/<job_id>` |
+| 4 | `server/audit.py`：JSONL 全量审计（30 天轮转，密钥自动脱敏）+ `/<secret>/audit` Web 人审与一键还原页 |
 | 5 | Owner `scrypt` 密码鉴权（per-IP 限流 + CSRF）+ token 撤销 + 暗路径 |
 
 ## 7. 部署形态
