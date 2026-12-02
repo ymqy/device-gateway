@@ -20,6 +20,8 @@ from .. import __version__
 from ..auth.provider import read_auth_file, write_auth_file
 from ..core import paths
 from ..core.config import ConfigError, config_json_schema, default_init_config, load_config
+from ..core.db import GatewayDB
+from ..guard.snapshots import SnapshotStore
 from ..orchestration.adapters import template_binary
 from ..orchestration.profiles import scan_profiles
 from ..server.app import auth_enabled, build_asgi_app
@@ -209,7 +211,10 @@ def status(timeout: float) -> None:
         return
     click.echo("mounts:")
     for m in mounts:
-        click.echo(f"  {m['name']:<12} {m['status']} ({m['toolCount']} tools)")
+        cnt = int(m.get("toolCount") or 0)
+        total = int(m.get("totalToolCount") or cnt)
+        detail = f"{total} tools, {cnt} pinned" if total > cnt else f"{cnt} tools"
+        click.echo(f"  {m['name']:<12} {m['status']} ({detail})")
 
 
 @main.command()
@@ -273,6 +278,36 @@ def doctor() -> None:
 
     if errors:
         sys.exit(1)
+
+
+@main.command()
+@click.argument("snapshot_id", required=False, default="")
+@click.option(
+    "--path", "target_path", default="", help="Restore latest snapshot for this file path."
+)
+@click.option(
+    "--list", "list_only", is_flag=True, help="List recent snapshots instead of restoring."
+)
+def undo(snapshot_id: str, target_path: str, list_only: bool) -> None:
+    """List or restore reversible file snapshots captured before fs.write / fs.edit / rm."""
+    paths.ensure_dirs()
+    db = GatewayDB(paths.gateway_db())
+    try:
+        if list_only or (not snapshot_id and not target_path):
+            rows = db.recent_snapshots(25)
+            if not rows:
+                click.echo("no snapshots recorded yet.")
+                return
+            for r in rows:
+                state = "restored" if r.get("restored_at") is not None else "pending"
+                click.echo(f"{r['id']}  {r['op']:<8}  {state:<8}  {r['path']}")
+            return
+        res = SnapshotStore(db).restore(snapshot_id=snapshot_id, path=target_path)
+        if not res.get("ok"):
+            raise click.ClickException(str(res.get("error") or "restore failed"))
+        click.echo(f"{res['action']}: {res['path']} ({res['snapshot_id']})")
+    finally:
+        db.close()
 
 
 if __name__ == "__main__":

@@ -700,8 +700,13 @@ def register(
     server: Any, cfg: Config, db: GatewayDB, job_manager: jobs.JobManager
 ) -> WorkflowManager:
     manager = WorkflowManager(cfg, db, job_manager)
-    rw = ToolAnnotations(destructive_hint=True, open_world_hint=False)
-    ro = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+    rw = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False)
+    ro = ToolAnnotations(
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    )
 
     server.register_tool(
         manager.run,

@@ -121,8 +121,32 @@ def _default_agent(templates: dict[str, str]) -> str | None:
     )
 
 
-def list_skills(cfg: Config) -> dict[str, Any]:
+def list_skills(cfg: Config, name: str = "") -> dict[str, Any]:
     skills, dirs = scan_skills(cfg)
+    if target := name.strip():
+        match = next(
+            (s for s in skills if s["name"] == target or Path(s["dir"]).name == target), None
+        )
+        if match is None:
+            return {
+                "ok": False,
+                "error": f"skill not found: {name}",
+                "available": [s["name"] for s in skills],
+                "hint": "call skill.list() without name to see installed skills.",
+            }
+        skill_dir = Path(match["dir"])
+        content = (skill_dir / "SKILL.md").read_text(encoding="utf-8", errors="replace")
+        files: list[str] = []
+        for p in sorted(skill_dir.rglob("*")):
+            parts = p.relative_to(skill_dir).parts
+            if p.is_file() and not any(part.startswith(".") for part in parts):
+                rel = p.relative_to(skill_dir).as_posix()
+                if rel != "SKILL.md":
+                    files.append(rel)
+                    if len(files) >= 60:
+                        break
+        return {"ok": True, "skill": {**match, "content": content, "files": files}}
+
     profiles = [
         {
             "name": p.name,
@@ -136,6 +160,31 @@ def list_skills(cfg: Config) -> dict[str, Any]:
         for p in scan_profiles(cfg)
     ]
     return {"ok": True, "skills": skills, "dirs": dirs, "profiles": profiles}
+
+
+def build_gateway_instructions(cfg: Config, base_instructions: str) -> str:
+    """Append Host Brain rules (`AGENTS.md`) and global skill catalog to MCP instructions."""
+    parts = [base_instructions.strip()]
+    for raw_rule in cfg.resolved_rules_files():
+        rp = Path(raw_rule)
+        if not rp.is_file():
+            continue
+        try:
+            text = rp.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if text:
+            if len(text) > 6000:
+                text = text[:6000] + "\n...(truncated)"
+            parts.append(f"## Host Rules ({rp.name})\n{text}")
+    skills, _ = scan_skills(cfg)
+    if skills:
+        lines = [f"- `{s['name']}`: {s['description'][:180]}" for s in skills]
+        parts.append(
+            "## Available Host Skills (call `skill.list(name=...)` to read full SKILL.md)\n"
+            + "\n".join(lines)
+        )
+    return "\n\n".join(parts)
 
 
 def run_skill(
@@ -171,10 +220,15 @@ def register(server: Any, cfg: Config, manager: Any) -> None:
         cfg,
         name="skill.list",
         title="List skills",
-        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
         description=(
-            "List installed SKILL.md skills & agent profiles: "
-            "{ok, skills: [{name, description, dir}], dirs, profiles}."
+            "List installed SKILL.md skills & agent profiles, or pass `name` to read the full "
+            "SKILL.md content & helper files read-only."
         ),
     )
     server.register_tool(
@@ -183,7 +237,9 @@ def register(server: Any, cfg: Config, manager: Any) -> None:
         manager,
         name="skill.run",
         title="Run skill",
-        annotations=ToolAnnotations(destructive_hint=True, open_world_hint=False),
+        annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=True, open_world_hint=False
+        ),
         description=(
             "Run a skill as an async agent job (injects SKILL.md + args). "
             "Returns job.start payload."

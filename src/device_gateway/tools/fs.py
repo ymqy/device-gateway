@@ -17,6 +17,7 @@ from mcp.types import ToolAnnotations
 from ..core.config import Config
 from ..core.markdown import atomic_write
 from ..guard import fs_guard
+from ..guard.snapshots import SnapshotStore
 
 MAX_READ_BYTES = 262144
 MAX_LIST_ENTRIES = 2000
@@ -77,12 +78,19 @@ def fs_read(
     }
 
 
-def fs_write(cfg: Config, path: str, content: str, append: bool = False) -> dict[str, Any]:
+def fs_write(
+    cfg: Config,
+    path: str,
+    content: str,
+    append: bool = False,
+    snapshots: SnapshotStore | None = None,
+) -> dict[str, Any]:
     resolved, err = fs_guard.resolve_fs_path(cfg, path, write=True)
     if resolved is None:
         return err or _err("path denied")
     if resolved.is_dir():
         return _err(f"path is a directory: {resolved}", "give a file path")
+    sid = snapshots.capture_before_write(resolved, op="fs.write") if snapshots is not None else None
     resolved.parent.mkdir(parents=True, exist_ok=True)
     data = content.encode("utf-8")
     if append:
@@ -90,11 +98,24 @@ def fs_write(cfg: Config, path: str, content: str, append: bool = False) -> dict
             fh.write(data)
     else:
         atomic_write(resolved, data)
-    return {"ok": True, "path": str(resolved), "bytes_written": len(data), "appended": bool(append)}
+    out: dict[str, Any] = {
+        "ok": True,
+        "path": str(resolved),
+        "bytes_written": len(data),
+        "appended": bool(append),
+    }
+    if sid is not None:
+        out["snapshot_id"] = sid
+    return out
 
 
 def fs_edit(
-    cfg: Config, path: str, old_text: str, new_text: str, replace_all: bool = False
+    cfg: Config,
+    path: str,
+    old_text: str,
+    new_text: str,
+    replace_all: bool = False,
+    snapshots: SnapshotStore | None = None,
 ) -> dict[str, Any]:
     if not isinstance(old_text, str) or not old_text:
         return _err("old_text must be a non-empty string")
@@ -121,16 +142,31 @@ def fs_edit(
             "matches": count,
             "hint": "include surrounding lines so old_text matches uniquely",
         }
+    sid = snapshots.capture_before_write(resolved, op="fs.edit") if snapshots is not None else None
     updated = (
         text.replace(old_text, new_text) if replace_all else text.replace(old_text, new_text, 1)
     )
     atomic_write(resolved, updated)
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "path": str(resolved),
         "replacements": count if replace_all else 1,
         "bytes_written": len(updated.encode("utf-8")),
     }
+    if sid is not None:
+        out["snapshot_id"] = sid
+    return out
+
+
+def fs_undo(
+    _cfg: Config,
+    snapshots: SnapshotStore | None = None,
+    snapshot_id: str = "",
+    path: str = "",
+) -> dict[str, Any]:
+    if snapshots is None:
+        return _err("snapshot store unavailable")
+    return snapshots.restore(snapshot_id=snapshot_id, path=path)
 
 
 def fs_list(cfg: Config, path: str, limit: int = MAX_LIST_ENTRIES) -> dict[str, Any]:
@@ -256,9 +292,45 @@ def fs_search(cfg: Config, query: str, path: str = "", limit: int = 200) -> dict
     }
 
 
-def register(server: Any, cfg: Config) -> None:
-    ro = ToolAnnotations(read_only_hint=True, open_world_hint=False)
-    rw = ToolAnnotations(destructive_hint=True, open_world_hint=False)
+def _tool_fs_write(
+    cfg: Config,
+    snapshots: SnapshotStore | None,
+    path: str,
+    content: str,
+    append: bool = False,
+) -> dict[str, Any]:
+    return fs_write(cfg, path, content, append=append, snapshots=snapshots)
+
+
+def _tool_fs_edit(
+    cfg: Config,
+    snapshots: SnapshotStore | None,
+    path: str,
+    old_text: str,
+    new_text: str,
+    replace_all: bool = False,
+) -> dict[str, Any]:
+    return fs_edit(cfg, path, old_text, new_text, replace_all=replace_all, snapshots=snapshots)
+
+
+def _tool_fs_undo(
+    cfg: Config,
+    snapshots: SnapshotStore | None,
+    snapshot_id: str = "",
+    path: str = "",
+) -> dict[str, Any]:
+    return fs_undo(cfg, snapshots=snapshots, snapshot_id=snapshot_id, path=path)
+
+
+def register(server: Any, cfg: Config, *, snapshots: SnapshotStore | None = None) -> None:
+    ro = ToolAnnotations(
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    )
+    rw = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False)
+    undo_ann = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
     hint = "check the path (must be inside allowed roots and not protected) and retry."
 
     server.register_tool(
@@ -269,34 +341,49 @@ def register(server: Any, cfg: Config) -> None:
         annotations=ro,
         error_hint=hint,
         description=(
-            f"Read a UTF-8 file inside allowed roots (default max_bytes={MAX_READ_BYTES}; "
+            f"Read a UTF-8 file (default max_bytes={MAX_READ_BYTES}; "
             "negative `offset` reads backwards from EOF like `tail`). "
             "Returns {ok, path, offset, content, size_bytes, truncated}."
         ),
     )
     server.register_tool(
-        fs_write,
+        _tool_fs_write,
         cfg,
+        snapshots,
         name="fs.write",
         title="Write file",
         annotations=rw,
         error_hint=hint,
         description=(
-            "Write/append a UTF-8 file inside allowed roots (auto-creates parents). "
-            "Returns {ok, path, bytes_written, appended}."
+            "Write/append a UTF-8 file (auto-creates parents; captures reversible pre-write "
+            "snapshot). Returns {ok, path, bytes_written, appended, snapshot_id?}."
         ),
     )
     server.register_tool(
-        fs_edit,
+        _tool_fs_edit,
         cfg,
+        snapshots,
         name="fs.edit",
         title="Edit file block",
         annotations=rw,
         error_hint=hint,
         description=(
-            "Surgically replace exact `old_text` with `new_text` inside allowed roots "
-            "(fails if missing or ambiguous unless `replace_all=true`). "
-            "Returns {ok, path, replacements, bytes_written}."
+            "Surgically replace exact `old_text` with `new_text` (captures reversible pre-edit "
+            "snapshot; fails if missing or ambiguous unless `replace_all=true`). "
+            "Returns {ok, path, replacements, bytes_written, snapshot_id?}."
+        ),
+    )
+    server.register_tool(
+        _tool_fs_undo,
+        cfg,
+        snapshots,
+        name="fs.undo",
+        title="Undo file change",
+        annotations=undo_ann,
+        error_hint="pass a valid snapshot_id or path with an un-restored snapshot.",
+        description=(
+            "Restore a file or trashed item to its pre-change snapshot state "
+            "(newly created files move safely to ~/.Trash). Pass `snapshot_id` or `path`."
         ),
     )
     server.register_tool(

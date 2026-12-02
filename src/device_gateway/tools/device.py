@@ -13,6 +13,7 @@ from mcp.types import ToolAnnotations
 
 from ..core.config import Config
 from ..mounts.manager import MountManager
+from ..orchestration.profiles import scan_skills
 
 
 def _uptime_seconds() -> int:
@@ -29,6 +30,7 @@ def collect(cfg: Config, mounts: MountManager | None = None) -> dict[str, Any]:
     if not release:
         release, machine = platform.release(), platform.machine()
     total, used, free = shutil.disk_usage("/")
+    skills, _ = scan_skills(cfg)
     return {
         "ok": True,
         "deviceName": cfg.resolved_device_name(),
@@ -45,6 +47,7 @@ def collect(cfg: Config, mounts: MountManager | None = None) -> dict[str, Any]:
             "usedPercent": round(used / total * 100, 1) if total else 0.0,
         },
         "mounts": mounts.statuses() if mounts is not None else [],
+        "skills": [s["name"] for s in skills],
     }
 
 
@@ -55,10 +58,15 @@ def register(server: Any, cfg: Config, mounts: MountManager | None = None) -> No
         mounts,
         name="device.info",
         title="Device info",
-        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
         error_hint="device.info needs sysctl and disk stats; check system permissions.",
         description=(
             "Get Mac status (deviceName, os, uptimeSeconds, disk, "
-            "mounts: [{name, status, toolCount}])."
+            "mounts: [{name, status, toolCount, totalToolCount}], skills)."
         ),
     )

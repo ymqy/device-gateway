@@ -22,6 +22,7 @@ from ..core import paths
 from ..core.config import Config
 from ..core.db import GatewayDB
 from ..guard import fs_guard, shell_policy
+from ..guard.snapshots import capture_git_checkpoint
 from . import adapters, profiles, worktrees
 
 log = logging.getLogger(__name__)
@@ -77,6 +78,7 @@ def _job_summary(cfg: Config, row: dict[str, Any]) -> dict[str, Any]:
         "session_id",
         "worktree_path",
         "branch",
+        "git_snapshot_ref",
         "error",
         "effort",
         "error_kind",
@@ -405,6 +407,12 @@ class JobManager:
                 ):
                     p.unlink(missing_ok=True)
 
+        git_snapshot_ref = (
+            capture_git_checkpoint(worktree_path or workdir, job_id)
+            if eff_mode != "read_only"
+            else None
+        )
+
         log_path = paths.job_log_path(job_id)
         paths.jobs_logs_dir().mkdir(parents=True, exist_ok=True)
         self._db.insert_job(
@@ -425,6 +433,7 @@ class JobManager:
                 "output_schema": json.dumps(output_schema) if output_schema is not None else None,
                 "effort": eff_effort,
                 "extra_args": json.dumps(eff_extra_args) if eff_extra_args else None,
+                "git_snapshot_ref": git_snapshot_ref,
                 "log_path": str(log_path),
                 "created_at": time.time(),
             }
@@ -449,6 +458,8 @@ class JobManager:
         if worktree_path:
             payload["worktree_path"] = worktree_path
             payload["branch"] = branch
+        if git_snapshot_ref:
+            payload["git_snapshot_ref"] = git_snapshot_ref
         if parent_job_id:
             payload["parent_job_id"] = parent_job_id
         if eff_effort:
@@ -668,8 +679,13 @@ class JobManager:
 def register(server: Any, cfg: Config, db: GatewayDB | None = None) -> JobManager:
     manager = JobManager(cfg, db=db)
     manager.recover()
-    ro = ToolAnnotations(read_only_hint=True, open_world_hint=False)
-    rw = ToolAnnotations(destructive_hint=True, open_world_hint=False)
+    ro = ToolAnnotations(
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    )
+    rw = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False)
 
     server.register_tool(
         manager.start,

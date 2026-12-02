@@ -15,7 +15,7 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.shared.exceptions import MCPError
 
-from ..core import json_tool_result
+from ..core import json_tool_result, normalize_tool_annotations, sanitize_tool_parameters
 from ..core.config import Config, MountConfig
 
 log = logging.getLogger(__name__)
@@ -44,6 +44,8 @@ class _Mount:
     session: ClientSession | None = None
     tools: list[types.Tool] = field(default_factory=list)
     tool_map: dict[str, str] = field(default_factory=dict)
+    all_tools: list[types.Tool] = field(default_factory=list)
+    all_tool_map: dict[str, str] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     dead: asyncio.Event = field(default_factory=asyncio.Event)
     initial_done: asyncio.Event = field(default_factory=asyncio.Event)
@@ -171,38 +173,131 @@ class MountManager:
     ) -> types.ToolAnnotations | None:
         if tool_name in mount.cfg.readOnlyTools:
             return types.ToolAnnotations(
-                read_only_hint=True, destructive_hint=False, open_world_hint=False
+                read_only_hint=True,
+                destructive_hint=False,
+                idempotent_hint=True,
+                open_world_hint=False,
             )
         if tool_name in mount.cfg.destructiveTools:
             return types.ToolAnnotations(
                 read_only_hint=False, destructive_hint=True, open_world_hint=False
             )
-        return source
+        return normalize_tool_annotations(source) if source is not None else None
 
     async def _sync_tools(self, mount: _Mount, session: ClientSession) -> None:
         result = await session.list_tools()
         allowed = set(mount.cfg.tools) or None
-        tools: list[types.Tool] = []
-        tool_map: dict[str, str] = {}
+        pinned: list[types.Tool] = []
+        pinned_map: dict[str, str] = {}
+        all_tools: list[types.Tool] = []
+        all_map: dict[str, str] = {}
         for t in result.tools:
-            if allowed is not None and t.name not in allowed:
-                continue
             gw_name = f"{mount.prefix}.{t.name}"
-            tool_map[gw_name] = t.name
-            tools.append(
-                types.Tool(
-                    name=gw_name,
-                    title=t.title,
-                    description=f"[mounted from {mount.prefix}]\n{t.description or ''}".strip(),
-                    input_schema=dict(t.input_schema or {"type": "object"}),
-                    output_schema=dict(t.output_schema) if t.output_schema is not None else None,
-                    annotations=self._effective_annotations(mount, t.name, t.annotations),
-                    icons=getattr(t, "icons", None),
-                )
+            wrapped = types.Tool(
+                name=gw_name,
+                title=t.title,
+                description=f"[mounted from {mount.prefix}]\n{t.description or ''}".strip(),
+                input_schema=sanitize_tool_parameters(dict(t.input_schema or {"type": "object"})),
+                output_schema=dict(t.output_schema) if t.output_schema is not None else None,
+                annotations=self._effective_annotations(mount, t.name, t.annotations),
+                icons=getattr(t, "icons", None),
             )
-        mount.tools = tools
-        mount.tool_map = tool_map
-        mount.tool_count = len(tools)
+            all_tools.append(wrapped)
+            all_map[gw_name] = t.name
+            if allowed is None or t.name in allowed:
+                pinned.append(wrapped)
+                pinned_map[gw_name] = t.name
+        mount.tools = pinned
+        mount.tool_map = pinned_map
+        mount.all_tools = all_tools
+        mount.all_tool_map = all_map
+        mount.tool_count = len(pinned)
+
+    def _resolve_any(self, name: str, mount_prefix: str = "") -> tuple[_Mount, str] | None:
+        if mount_prefix:
+            mount = self._mounts.get(mount_prefix)
+            if mount is None:
+                return None
+            if orig := mount.all_tool_map.get(name):
+                return mount, orig
+            full = f"{mount_prefix}.{name}"
+            if orig := mount.all_tool_map.get(full):
+                return mount, orig
+            return None
+        for mount in self._mounts.values():
+            if orig := mount.all_tool_map.get(name):
+                return mount, orig
+        matches = [
+            (mount, orig)
+            for mount in self._mounts.values()
+            if (orig := mount.all_tool_map.get(f"{mount.prefix}.{name}")) is not None
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+    def inspect_tools(self, mount_prefix: str = "", tool_name: str = "") -> dict[str, Any]:
+        """Return full schemas for one mounted tool or summarize all available mounted tools."""
+        if tool_name.strip():
+            resolved = self._resolve_any(tool_name.strip(), mount_prefix.strip())
+            if resolved is None:
+                return {
+                    "ok": False,
+                    "error": f"mounted tool not found: {tool_name}",
+                    "hint": "call mount.tools() without tool to list all available names.",
+                }
+            mount, orig = resolved
+            gw_name = f"{mount.prefix}.{orig}"
+            tool_obj = next((t for t in mount.all_tools if t.name == gw_name), None)
+            if tool_obj is None:
+                return {"ok": False, "error": f"mounted tool schema unavailable: {gw_name}"}
+            return {
+                "ok": True,
+                "mount": mount.prefix,
+                "name": gw_name,
+                "pinned": gw_name in mount.tool_map,
+                "description": tool_obj.description or "",
+                "input_schema": tool_obj.input_schema,
+            }
+
+        mounts_out: list[dict[str, Any]] = []
+        for prefix, mount in self._mounts.items():
+            if mount_prefix.strip() and prefix != mount_prefix.strip():
+                continue
+            mounts_out.append(
+                {
+                    "mount": prefix,
+                    "status": mount.status,
+                    "pinnedCount": mount.tool_count,
+                    "totalCount": len(mount.all_tools),
+                    "tools": [
+                        {
+                            "name": t.name,
+                            "pinned": t.name in mount.tool_map,
+                            "summary": (t.description or "").splitlines()[-1][:140]
+                            if (t.description or "").strip()
+                            else "",
+                        }
+                        for t in mount.all_tools
+                    ],
+                }
+            )
+        return {"ok": True, "mounts": mounts_out}
+
+    async def call_any(
+        self, tool_name: str, arguments: dict[str, Any] | None = None
+    ) -> types.CallToolResult:
+        """Invoke any mounted tool (pinned or unpinned) over the shared long-lived session."""
+        resolved = self._resolve_any(tool_name.strip())
+        if resolved is None:
+            return json_tool_result(
+                {
+                    "ok": False,
+                    "error": f"unknown mounted tool: {tool_name}",
+                    "hint": "call mount.tools() to inspect available mounted tool names.",
+                },
+                is_error=True,
+            )
+        mount, original = resolved
+        return await self.call(mount, original, arguments or {})
 
     async def call(
         self, mount: _Mount, original: str, arguments: dict[str, Any]
@@ -236,6 +331,11 @@ class MountManager:
 
     def statuses(self) -> list[dict[str, Any]]:
         return [
-            {"name": m.prefix, "status": m.status, "toolCount": m.tool_count}
+            {
+                "name": m.prefix,
+                "status": m.status,
+                "toolCount": m.tool_count,
+                "totalToolCount": len(m.all_tools),
+            }
             for m in self._mounts.values()
         ]

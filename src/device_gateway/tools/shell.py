@@ -95,7 +95,9 @@ def register(server: Any, cfg: Config) -> None:
         cfg,
         name="shell.exec",
         title="Execute shell command",
-        annotations=ToolAnnotations(destructive_hint=True, open_world_hint=False),
+        annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=True, open_world_hint=False
+        ),
         error_hint="shell.exec runs via bash; check the command and cwd, then retry.",
         description=(
             "Run a policy-gated bash command synchronously (default timeout 60s; destructive "
