@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import plistlib
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -67,22 +69,68 @@ def test_init_creates_dirs_schema_and_scrypt_idempotently(dg_home, tmp_path, mon
     assert (tmp_path / ".dev" / "config.jsonc").exists()
 
 
-def test_launchd_render_install_and_uninstall(dg_home, fake_env):
+def test_launchd_render_install_and_uninstall(dg_home, fake_env, monkeypatch):
     pl = launchd.render_plist(port=7799)
     assert pl["Label"] == launchd.LABEL
+    assert pl["AssociatedBundleIdentifiers"] == [launchd.LABEL]
     assert pl["WorkingDirectory"] == str(launchd.repo_root())
     assert (launchd.repo_root() / "pyproject.toml").is_file()
-    assert pl["ProgramArguments"][-2:] == ["--port", "7799"]
+    assert pl["ProgramArguments"][0] == str(launchd.app_executable_path())
+    assert pl["ProgramArguments"][2:] == ["serve", "--port", "7799"]
     assert plistlib.loads(launchd.render_plist_xml(port=7799)) == pl
 
-    assert CliRunner().invoke(main, ["install-launchd", "--port", "7799"]).exit_code == 0
+    res = CliRunner().invoke(main, ["install-launchd", "--port", "7799"])
+    assert res.exit_code == 0, res.output
     assert launchd.plist_path().exists()
+    assert launchd.app_executable_path().is_file()
+    info = plistlib.loads((launchd.app_bundle_path() / "Contents" / "Info.plist").read_bytes())
+    assert info["CFBundleIdentifier"] == launchd.LABEL
+
+    mtime_before = launchd.app_executable_path().stat().st_mtime_ns
+    launchd.ensure_app_bundle()
+    assert launchd.app_executable_path().stat().st_mtime_ns == mtime_before
+
     assert CliRunner().invoke(main, ["uninstall-launchd"]).exit_code == 0
     assert not launchd.plist_path().exists()
+    assert launchd.app_bundle_path().exists()
     assert f"launchctl bootout gui/{os.getuid()}/{launchd.LABEL}" in _calls(fake_env)
 
-    (fake_env / "bin" / "uv").unlink()
+    assert CliRunner().invoke(main, ["uninstall-launchd", "--remove-app"]).exit_code == 0
+    assert not launchd.app_bundle_path().exists()
+
+    monkeypatch.setenv("DG_BIN", str(fake_env / "missing-dg"))
     assert CliRunner().invoke(main, ["install-launchd"]).exit_code != 0
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS only")
+def test_app_wrapper_owns_child_tcc_responsibility_and_forwards_sigterm(dg_home, fake_env):
+    launchd.ensure_app_bundle()
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    lib.responsibility_get_pid_responsible_for_pid.argtypes = [ctypes.c_int]
+    lib.responsibility_get_pid_responsible_for_pid.restype = ctypes.c_int
+
+    proc = subprocess.Popen(  # noqa: S603
+        [
+            sys.executable,
+            "-m",
+            "device_gateway.mounts.disclaim",
+            str(launchd.app_executable_path()),
+            sys.executable,
+            "-c",
+            "import os, time; print(os.getpid(), flush=True); time.sleep(10)",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        child_pid = int(proc.stdout.readline().strip())
+        assert lib.responsibility_get_pid_responsible_for_pid(child_pid) == proc.pid
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
 
 
 def test_status_and_doctor(dg_home):

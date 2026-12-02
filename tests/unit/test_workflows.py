@@ -189,3 +189,50 @@ return {"r1": r1, "r2": r2["stdout"]}
         await wm.close()
         jm.close()
         db.close()
+
+
+# --- Enhancement 2: reasoning effort forwarding -------------------------------------
+
+async def test_workflow_agent_effort_high_forwarded(dg_home, tmp_path, monkeypatch):
+    arg_log = tmp_path / "argv.json"
+    _fake_codex(
+        tmp_path / "fakebin",
+        f"""
+import json, os, pathlib, sys
+p = {str(arg_log)!r}
+prev = json.loads(pathlib.Path(p).read_text()) if pathlib.Path(p).exists() else []
+prev.append(sys.argv[1:])
+pathlib.Path(p).write_text(json.dumps(prev))
+out_idx = sys.argv[1:].index('-o') + 1
+pathlib.Path(sys.argv[1:][out_idx]).write_text('ok')
+print(json.dumps({{'type': 'thread.started', 'thread_id': 'wf-t'}}))
+""",
+    )
+    monkeypatch.setenv("PATH", f"{tmp_path / 'fakebin'}{os.pathsep}{os.environ.get('PATH', '')}")
+    db = GatewayDB(dg_home / "gateway.db")
+    cfg = Config()
+    jm = JobManager(cfg, db=db)
+    jm.start_worker()
+    wm = WorkflowManager(cfg, db, jm)
+    try:
+        script = """
+res = await agent("hi", target="codex", effort="max")
+return res
+"""
+        out = await wm.run(script=script, mode="read_only", wait_seconds=15)
+        assert out["ok"] and out["state"] == "completed"
+        calls = json.loads(arg_log.read_text())
+        argv = calls[0]
+        assert "-c" in argv and 'model_reasoning_effort="max"' in argv
+    finally:
+        await wm.close()
+        jm.close()
+        db.close()
+
+
+async def test_workflow_agent_invalid_effort_rejected(dg_home, wf_env):
+    _, _, _, wm = wf_env
+    res = await wm.run(
+        script="return await agent('hi', target='echo', effort='bad value!')", wait_seconds=10
+    )
+    assert res["state"] == "failed" and "effort" in res["error"]

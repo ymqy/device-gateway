@@ -183,6 +183,42 @@ async def test_oauth_flow_then_mcp_and_revoke(dg_home):
             res = await session.call_tool("device.info", {})
             assert json.loads(res.content[0].text)["ok"] is True
 
+        # Cross-DCR client_id reuse of the same Mcp-Session-Id must succeed (200, not 404)
+        common_hdr = {"Accept": "application/json, text/event-stream"}
+        init_http = c.post(
+            f"/{SECRET}/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "c1", "version": "1"},
+                },
+            },
+            headers={**common_hdr, "Authorization": f"Bearer {access}"},
+        )
+        assert init_http.status_code == 200
+        sid = init_http.headers["mcp-session-id"]
+        inited = c.post(
+            f"/{SECRET}/mcp",
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            headers={**common_hdr, "Authorization": f"Bearer {access}", "mcp-session-id": sid},
+        )
+        assert inited.status_code == 202
+        tok2, _ = full_oauth_flow(c)
+        reused = c.post(
+            f"/{SECRET}/mcp",
+            json={"jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {}},
+            headers={
+                **common_hdr,
+                "Authorization": f"Bearer {tok2['access_token']}",
+                "mcp-session-id": sid,
+            },
+        )
+        assert reused.status_code == 200
+
         assert any(e["tool"] == "device.info" and e["ok"] for e in read_audit_lines(dg_home))
 
         r = c.post(

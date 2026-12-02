@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from device_gateway.core.config import ConfigError, load_config, parse_config
+from device_gateway.core.config import (
+    ConfigError,
+    default_init_config,
+    load_config,
+    parse_config,
+)
 
 FULL = """
 {
@@ -37,7 +42,9 @@ def test_defaults_when_file_missing(dg_home):
     assert cfg.host == "127.0.0.1"
     assert cfg.pathSecret == "dev"
     assert cfg.resolved_public_base_url() == "http://127.0.0.1:7788"
-    assert cfg.resolved_device_name()
+    assert cfg.deviceName == ""
+    assert cfg.resolved_device_name() == "device-gateway"
+    assert default_init_config("s3cr3t")["deviceName"] == ""
     assert cfg.roots == [] and cfg.agents == {} and cfg.skillsDirs == [] and cfg.mounts == {}
     assert cfg.policy.deny == [] and cfg.policy.rewriteRmToTrash is True
     assert cfg.logging.shellCommands is False
@@ -57,7 +64,8 @@ def test_full_file(dg_home):
     assert cfg.skillsDirs == ["~/.agents/skills"]
     assert cfg.mounts["gui"].command == "cua-driver"
     assert cfg.mounts["gui"].args == [] and cfg.mounts["gui"].tools == []
-    assert cfg.mounts["gui"].enabled is True and cfg.mounts["gui"].env == {}
+    assert cfg.mounts["gui"].enabled is True and cfg.mounts["gui"].disclaim is True
+    assert cfg.mounts["gui"].env == {}
     extra = cfg.mounts["extra"]
     assert extra.command == "some-mcp" and extra.args == ["serve", "--x"]
     assert extra.env == {"K": "V"} and extra.tools == ["t1", "t2"] and extra.enabled is False
@@ -116,6 +124,7 @@ def test_explicit_public_base_url_wins_over_port():
             "overlap",
         ),
         ({"mounts": {"gui": {"command": "x", "enabled": "yes"}}}, "must be a boolean"),
+        ({"mounts": {"gui": {"command": "x", "disclaim": "yes"}}}, "must be a boolean"),
         ({"mounts": {"bad prefix": {"command": "x"}}}, "mount prefix"),
         ({"policy": {"nope": 1}}, "unknown policy keys"),
         ({"logging": {"shellCommands": "yes"}}, "must be a boolean"),

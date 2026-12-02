@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -76,9 +78,37 @@ async def test_middleware_records_wire_dict_and_ok_false_and_reader(dg_home):
 
     lines = read_audit_lines(dg_home / "audit")
     assert len(lines) == 4
+    assert datetime.fromisoformat(lines[0]["ts"]).tzinfo is not None
     assert lines[0]["ok"] is True and lines[1]["args"] == {"cmd": "<2 words>"}
     assert lines[2]["ok"] is False and lines[2]["rule"] == "roots"
     assert lines[3]["error"] == "boom"
 
     recent = read_audit_entries(dg_home / "audit", limit=2)
     assert [e["tool"] for e in recent] == ["x.y", "fs.write"]
+
+
+def test_read_audit_entries_bridges_utc_adjacent_day_into_local_day(tmp_path, monkeypatch):
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    if hasattr(time, "tzset"):
+        time.tzset()
+    try:
+        # 2026-12-01T17:30:00+00:00 == 2026-12-02T01:30:00+08:00 (same local day)
+        # 2026-12-01T15:30:00+00:00 == 2026-12-01T23:30:00+08:00 (previous local day)
+        (tmp_path / "2026-12-01.jsonl").write_text(
+            json.dumps({"ts": "2026-12-01T15:30:00+00:00", "tool": "old.day", "ok": True})
+            + "\n"
+            + json.dumps({"ts": "2026-12-01T17:30:00+00:00", "tool": "bridge.hit", "ok": True})
+            + "\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "2026-12-02.jsonl").write_text(
+            json.dumps({"ts": "2026-12-02T09:00:00+08:00", "tool": "local.hit", "ok": True})
+            + "\n",
+            encoding="utf-8",
+        )
+        items = read_audit_entries(tmp_path, day="2026-12-02")
+        assert [i["tool"] for i in items] == ["local.hit", "bridge.hit"]
+    finally:
+        monkeypatch.undo()
+        if hasattr(time, "tzset"):
+            time.tzset()

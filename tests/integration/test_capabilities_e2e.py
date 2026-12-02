@@ -179,3 +179,44 @@ async def test_mounts_annotations_and_crash_recovery_e2e(dg_home: Path, tmp_path
                     break
             assert saw_restart
             assert (await wait_mount(session, "broken", "failed"))["toolCount"] == 0
+
+
+@pytest.mark.asyncio
+async def test_builtin_shell_job_and_tool_count_e2e(dg_home: Path, tmp_path: Path):
+    with running_gateway(dg_home, env_extra={"DG_AUTH": "disable"}) as gw:
+        async with mcp_session(gw) as session:
+            tools = (await session.list_tools()).tools
+            names = {t.name for t in tools}
+            # exactly 18 native (+ 12 default gui.* = 30 when mounted); no extra tools
+            native = [t for t in tools if not t.name.startswith("gui.")]
+            assert len(native) == 18, len(native)
+            assert len(tools) in (18, 30), len(tools)
+            assert "shell.exec" in names and "job.start" in names
+            for t in native:
+                dumped = json.dumps(t.input_schema)
+                assert "anyOf" not in dumped and "additionalProperties" not in dumped, t.name
+            by_name = {t.name: t for t in native}
+            assert (
+                by_name["job.start"].input_schema["properties"]["output_schema"]["type"]
+                == "object"
+            )
+            assert by_name["workflow.run"].input_schema["properties"]["args"]["type"] == "object"
+
+            j = await call_tool_json(
+                session, "job.start", {"agent": "shell", "prompt": "echo e2e-shell"}
+            )
+            assert j["ok"] and j["agent"] == "shell"
+            w = await call_tool_json(session, "job.wait", {"job_ids": [j["job_id"]], "timeout": 15})
+            assert w["all_done"] and w["jobs"][0]["state"] == "done"
+            assert "e2e-shell" in w["jobs"][0]["result"]
+
+            denied = await call_tool_json(
+                session, "job.start", {"agent": "shell", "prompt": "sudo ls"}
+            )
+            assert not denied["ok"] and denied["error_kind"] == "policy_denied"
+
+            # tool count unchanged after starting a builtin shell job; native stays == 18
+            tools_after = (await session.list_tools()).tools
+            native_after = [t for t in tools_after if not t.name.startswith("gui.")]
+            assert len(native_after) == 18
+            assert len(tools_after) == len(tools)
