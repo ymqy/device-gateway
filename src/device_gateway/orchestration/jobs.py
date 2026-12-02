@@ -21,7 +21,7 @@ from mcp.types import ToolAnnotations
 from ..core import paths
 from ..core.config import Config
 from ..core.db import GatewayDB
-from ..guard import fs_guard
+from ..guard import fs_guard, shell_policy
 from . import adapters, profiles, worktrees
 
 log = logging.getLogger(__name__)
@@ -62,7 +62,7 @@ def _read_log_slice(log_path: str, cursor: int, cap: int) -> tuple[str, int, boo
         return "", cursor, True
 
 
-def _job_summary(row: dict[str, Any]) -> dict[str, Any]:
+def _job_summary(cfg: Config, row: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {
         "job_id": row["id"],
         "agent": row["agent"],
@@ -70,13 +70,27 @@ def _job_summary(row: dict[str, Any]) -> dict[str, Any]:
         "state": row["state"],
         "log_path": row["log_path"],
     }
-    for key in ("profile", "skill", "session_id", "worktree_path", "branch", "error"):
+    keys = (
+        "profile",
+        "skill",
+        "model",
+        "session_id",
+        "worktree_path",
+        "branch",
+        "error",
+        "effort",
+        "error_kind",
+        "hint",
+    )
+    for key in keys:
         if row.get(key) is not None:
             out[key] = row[key]
     if row["state"] in ("done", "failed") and row.get("exit_code") is not None:
         out["exit_code"] = row["exit_code"]
     if row.get("result") is not None:
         out["result"] = row["result"]
+    if prog := adapters.extract_job_progress(cfg, row):
+        out["progress"] = prog
     return out
 
 
@@ -178,19 +192,25 @@ class JobManager:
                     state="failed",
                     finished_at=time.time(),
                     error="process disappeared without a recorded exit code (killed while down?)",
+                    error_kind="lost",
                 )
                 counts["lost"] += 1
                 changed = True
                 continue
             sid, result = adapters.parse_job_output(self._cfg, row)
-            self._db.update_job(
-                jid,
-                state="done" if rc == 0 else "failed",
-                exit_code=rc,
-                session_id=sid or row.get("session_id"),
-                result=result,
-                finished_at=time.time(),
-            )
+            fields: dict[str, Any] = {
+                "state": "done" if rc == 0 else "failed",
+                "exit_code": rc,
+                "session_id": sid or row.get("session_id"),
+                "result": result,
+                "finished_at": time.time(),
+            }
+            if rc != 0:
+                err_kind, err_msg, err_hint = adapters.classify_job_failure(self._cfg, row, rc)
+                fields["error_kind"] = err_kind
+                fields["error"] = err_msg
+                fields["hint"] = err_hint
+            self._db.update_job(jid, **fields)
             counts["finished"] += 1
             changed = True
         if changed:
@@ -209,9 +229,19 @@ class JobManager:
         worktree: bool = False,
         request_id: str | None = None,
         output_schema: dict[str, Any] | None = None,
+        effort: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(prompt, str) or not prompt.strip():
             return {"ok": False, "error": "prompt must be a non-empty string"}
+        if effort is not None and not adapters.is_valid_effort(effort):
+            return {
+                "ok": False,
+                "error": (
+                    "effort must be 1..32 chars matching [A-Za-z0-9_.-] "
+                    f"(e.g. low/high/xhigh/max/thinking), got {effort!r}"
+                ),
+                "error_kind": "invalid_request",
+            }
         if mode is not None and mode not in VALID_MODES:
             return {
                 "ok": False,
@@ -224,6 +254,7 @@ class JobManager:
         parent_job_id: str | None = None
         worktree_path: str | None = None
         branch: str | None = None
+        eff_extra_args: list[str] | None = None
         job_id = secrets.token_hex(6)
 
         if resume_job_id:
@@ -252,6 +283,8 @@ class JobManager:
             profile_name = parent.get("profile")
             eff_mode = mode or str(parent.get("mode") or "workspace_write")
             eff_model = model or parent.get("model")
+            eff_effort = effort if effort is not None else parent.get("effort")
+            eff_extra_args = adapters.decode_extra_args(parent.get("extra_args")) or None
             workdir = parent.get("cwd")
             worktree_path = parent.get("worktree_path")
             branch = parent.get("branch")
@@ -266,32 +299,85 @@ class JobManager:
                 return cwd_err
             profs = {p.name: p for p in profiles.scan_profiles(self._cfg, workdir)}
             if prof := profs.get(agent):
+                if prof.args_error:
+                    return {
+                        "ok": False,
+                        "error": f"profile {prof.name!r}: {prof.args_error}",
+                        "error_kind": "policy_denied",
+                    }
                 resolved_agent = prof.agent
                 profile_name = prof.name
                 eff_mode = mode or prof.mode or "workspace_write"
                 eff_model = model or prof.model
+                eff_effort = effort if effort is not None else prof.effort
+                eff_extra_args = list(prof.args) if prof.args else None
                 eff_prompt = f"{prof.instructions}\n\n{prompt}" if prof.instructions else prompt
             else:
                 resolved_agent = agent
                 eff_mode = mode or "workspace_write"
                 eff_model = model
+                eff_effort = effort
                 eff_prompt = prompt
 
             _, err = adapters.check_agent_spec(self._cfg, resolved_agent)
             if err is not None:
                 return err
 
+        if adapters.is_builtin_shell(self._cfg, resolved_agent):
+            if eff_effort is not None:
+                return {
+                    "ok": False,
+                    "error": "agent='shell' does not support `effort`",
+                    "error_kind": "invalid_request",
+                    "hint": "omit `effort` for shell jobs.",
+                }
+            if eff_mode == "read_only":
+                return {
+                    "ok": False,
+                    "error": "agent='shell' cannot run in read_only mode",
+                    "error_kind": "invalid_request",
+                    "hint": "omit mode or use mode='workspace_write'.",
+                }
+            decision = shell_policy.evaluate(eff_prompt, self._cfg.policy)
+            if decision.action == "deny":
+                return {
+                    "ok": False,
+                    "error": "denied by policy",
+                    "error_kind": "policy_denied",
+                    "rule": decision.rule,
+                    "reason": decision.reason,
+                    "hint": decision.hint,
+                }
+
+        if (
+            adapters.is_native_agent(self._cfg, resolved_agent)
+            and resolved_agent == "opencode"
+            and eff_effort
+            and not eff_model
+        ):
+            return {
+                "ok": False,
+                "error": "agent='opencode' requires `model` when `effort` is set",
+                "error_kind": "invalid_request",
+                "hint": (
+                    "pass `model='provider/model'` with `effort`, "
+                    "or pass `model='provider/model#variant'` directly."
+                ),
+            }
+
         if request_id and (existing := self._db.get_job_by_request_id(request_id)):
             if (
                 existing["prompt"] != eff_prompt
                 or existing["agent"] != resolved_agent
                 or existing.get("parent_job_id") != parent_job_id
+                or existing.get("model") != eff_model
+                or existing.get("effort") != eff_effort
             ):
                 return {
                     "ok": False,
                     "error": f"request_id {request_id!r} conflicts with an existing job",
                 }
-            res = _job_summary(existing)
+            res = _job_summary(self._cfg, existing)
             res["ok"] = True
             res["deduplicated"] = True
             return res
@@ -337,6 +423,8 @@ class JobManager:
                 "branch": branch,
                 "state": "queued",
                 "output_schema": json.dumps(output_schema) if output_schema is not None else None,
+                "effort": eff_effort,
+                "extra_args": json.dumps(eff_extra_args) if eff_extra_args else None,
                 "log_path": str(log_path),
                 "created_at": time.time(),
             }
@@ -356,11 +444,15 @@ class JobManager:
         }
         if profile_name:
             payload["profile"] = profile_name
+        if eff_model:
+            payload["model"] = eff_model
         if worktree_path:
             payload["worktree_path"] = worktree_path
             payload["branch"] = branch
         if parent_job_id:
             payload["parent_job_id"] = parent_job_id
+        if eff_effort:
+            payload["effort"] = eff_effort
         if state == "queued":
             payload["queued_behind"] = self._db.queued_behind(job_id)
             payload["reason"] = f"concurrency limit reached ({self._max} running); queued FIFO"
@@ -387,7 +479,7 @@ class JobManager:
                         "ok": True,
                         "all_done": True,
                         "timed_out": False,
-                        "jobs": [_job_summary(r) for r in rows],
+                        "jobs": [_job_summary(self._cfg, r) for r in rows],
                     }
                 rem = deadline - time.monotonic()
                 if rem <= 0:
@@ -395,7 +487,7 @@ class JobManager:
                         "ok": True,
                         "all_done": False,
                         "timed_out": True,
-                        "jobs": [_job_summary(r) for r in rows],
+                        "jobs": [_job_summary(self._cfg, r) for r in rows],
                     }
                 self._state_cv.wait(timeout=min(rem, 0.5))
                 self._reconcile_running_locked()
@@ -421,13 +513,28 @@ class JobManager:
             "log_path": row["log_path"],
             "mode": row.get("mode") or "workspace_write",
         }
-        for opt in ("skill", "profile", "session_id", "worktree_path", "branch", "result", "error"):
+        opts = (
+            "skill",
+            "profile",
+            "model",
+            "session_id",
+            "worktree_path",
+            "branch",
+            "result",
+            "error",
+            "effort",
+            "error_kind",
+            "hint",
+        )
+        for opt in opts:
             if row.get(opt) is not None:
                 payload[opt] = row[opt]
         if row["state"] in ("done", "failed") and row.get("exit_code") is not None:
             payload["exit_code"] = row["exit_code"]
         if poll_hint:
             payload["next_check_seconds"] = NEXT_CHECK_RUNNING if row["state"] == "running" else 0
+            if prog := adapters.extract_job_progress(self._cfg, row):
+                payload["progress"] = prog
         return payload
 
     def status(
@@ -469,23 +576,25 @@ class JobManager:
             preview = r["prompt"].replace("\n", " ")
             if len(preview) > 120:
                 preview = preview[:120] + "..."
-            jobs.append(
-                {
-                    "id": r["id"],
-                    "agent": r["agent"],
-                    "profile": r.get("profile"),
-                    "skill": r.get("skill"),
-                    "mode": r.get("mode") or "workspace_write",
-                    "state": r["state"],
-                    "session_id": r.get("session_id"),
-                    "branch": r.get("branch"),
-                    "exit_code": r.get("exit_code"),
-                    "created_at": r["created_at"],
-                    "finished_at": r.get("finished_at"),
-                    "log_path": r["log_path"],
-                    "prompt_preview": preview,
-                }
-            )
+            item: dict[str, Any] = {
+                "id": r["id"],
+                "agent": r["agent"],
+                "profile": r.get("profile"),
+                "skill": r.get("skill"),
+                "mode": r.get("mode") or "workspace_write",
+                "state": r["state"],
+                "session_id": r.get("session_id"),
+                "branch": r.get("branch"),
+                "exit_code": r.get("exit_code"),
+                "created_at": r["created_at"],
+                "finished_at": r.get("finished_at"),
+                "log_path": r["log_path"],
+                "prompt_preview": preview,
+            }
+            for key in ("model", "effort", "error_kind", "hint"):
+                if r.get(key) is not None:
+                    item[key] = r[key]
+            jobs.append(item)
         return {"ok": True, "jobs": jobs}
 
     def summary_counts(self) -> dict[str, int]:
@@ -568,10 +677,12 @@ def register(server: Any, cfg: Config, db: GatewayDB | None = None) -> JobManage
         title="Start agent job",
         annotations=rw,
         description=(
-            "Start a detached async agent job (codex/opencode/claude, profile name, or config "
-            "template). Supports `mode` (read_only|workspace_write), `model`, `worktree`, "
-            "`resume_job_id` (continue previous session), `request_id` (idempotent), and "
-            "`output_schema`. Returns {ok, job_id, state, worktree_path?, branch?}."
+            "Start a detached async agent job (shell, codex/opencode/claude, profile, or "
+            "config template; `shell` = policy-gated shell). Supports `mode` "
+            "(read_only|workspace_write), `model`, `effort` (model-native reasoning "
+            "level/variant, e.g. low/high/xhigh/max/thinking), `worktree`, `resume_job_id`, "
+            "`request_id` (idempotent), and `output_schema`. Returns {ok, job_id, state, "
+            "model?, effort?, worktree_path?, branch?}."
         ),
     )
     server.register_tool(
@@ -591,7 +702,8 @@ def register(server: Any, cfg: Config, db: GatewayDB | None = None) -> JobManage
         annotations=ro,
         description=(
             "Poll an async job: {ok, job_id, state, new_output, next_cursor, eof, "
-            "next_check_seconds, result?, session_id?, log_path, exit_code?, error?}."
+            "next_check_seconds, progress?, result?, session_id?, log_path, exit_code?, error?, "
+            "error_kind?, hint?}."
         ),
     )
     server.register_tool(

@@ -50,6 +50,10 @@ CREATE TABLE IF NOT EXISTS jobs (
   result TEXT,
   output_schema TEXT,
   error TEXT,
+  effort TEXT,
+  extra_args TEXT,
+  error_kind TEXT,
+  hint TEXT,
   log_path TEXT NOT NULL,
   created_at REAL NOT NULL,
   started_at REAL,
@@ -95,6 +99,10 @@ _JOB_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("branch", "TEXT"),
     ("result", "TEXT"),
     ("output_schema", "TEXT"),
+    ("effort", "TEXT"),
+    ("extra_args", "TEXT"),
+    ("error_kind", "TEXT"),
+    ("hint", "TEXT"),
 )
 
 _JOB_INSERT_COLS = (
@@ -112,6 +120,8 @@ _JOB_INSERT_COLS = (
     "branch",
     "state",
     "output_schema",
+    "effort",
+    "extra_args",
     "log_path",
     "created_at",
 )

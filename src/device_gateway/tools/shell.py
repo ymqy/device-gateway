@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-import shutil
 import signal
 import subprocess
 from typing import Any
@@ -13,7 +12,7 @@ from mcp.types import ToolAnnotations
 
 from ..core.config import Config
 from ..guard import fs_guard
-from ..guard.shell_policy import ensure_rm_shim, evaluate
+from ..guard.shell_policy import evaluate, shell_env
 
 MAX_OUTPUT_BYTES = 65536
 MAX_TIMEOUT = 600
@@ -26,11 +25,7 @@ def _cap(data: bytes) -> tuple[str, bool]:
 
 
 def _child_env(cfg: Config) -> dict[str, str]:
-    env = os.environ.copy()
-    if cfg.policy.rewriteRmToTrash and shutil.which("trash") is not None:
-        shim_dir = str(ensure_rm_shim().parent)
-        env["PATH"] = f"{shim_dir}{os.pathsep}{env['PATH']}" if env.get("PATH") else shim_dir
-    return env
+    return shell_env(cfg.policy)
 
 
 def run_shell(

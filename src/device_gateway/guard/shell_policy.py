@@ -276,6 +276,15 @@ def _filter_rm_args(args: list[str]) -> list[str]:
     return out
 
 
+def shell_env(policy: PolicyConfig) -> dict[str, str]:
+    """Environment for spawned shells: `os.environ` copy + rm-shim PATH prepend."""
+    env = os.environ.copy()
+    if policy.rewriteRmToTrash and shutil.which("trash") is not None:
+        shim_dir = str(ensure_rm_shim().parent)
+        env["PATH"] = f"{shim_dir}{os.pathsep}{env['PATH']}" if env.get("PATH") else shim_dir
+    return env
+
+
 def ensure_rm_shim() -> Path:
     """Create or refresh the executable `<DG_HOME>/libexec/rm` shim (mode 0755)."""
     shim = paths.rm_shim_path()

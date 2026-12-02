@@ -237,6 +237,7 @@ class _WorkflowRunContext:
         use_worktree: bool,
         resume_job_id: str | None,
         schema: dict[str, Any] | None,
+        effort: str | None = None,
     ) -> Any:
         start_res = await anyio.to_thread.run_sync(
             lambda: self.job_manager.start(
@@ -248,6 +249,7 @@ class _WorkflowRunContext:
                 worktree=use_worktree,
                 resume_job_id=resume_job_id,
                 output_schema=schema,
+                effort=effort,
             )
         )
         if not start_res.get("ok"):
@@ -334,9 +336,14 @@ class _WorkflowRunContext:
         workspace: str | None = None,
         resume_job_id: str | None = None,
         schema: dict[str, Any] | None = None,
+        effort: str | None = None,
         label: str | None = None,
     ) -> Any:
         self._count_call()
+        if effort is not None and not adapters.is_valid_effort(effort):
+            raise WorkflowScriptError(
+                f"effort must be 1..32 chars matching [A-Za-z0-9_.-], got {effort!r}"
+            )
         step_key = self._next_step_key(label or "agent")
         cached = self.db.get_workflow_step(self.run_id, step_key)
         if cached and cached["status"] == "completed" and cached.get("output_json") is not None:
@@ -359,6 +366,7 @@ class _WorkflowRunContext:
                 use_worktree=eff_worktree,
                 resume_job_id=resume_job_id,
                 schema=schema,
+                effort=effort,
             )
         except Exception as exc:
             self.db.put_workflow_step(self.run_id, step_key, "agent", "failed", error=str(exc))

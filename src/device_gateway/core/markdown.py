@@ -65,7 +65,9 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
             i = j
         else:
             i += 1
-        cleaned = val.strip().strip("\"'")
-        if cleaned:
-            meta[key] = cleaned
+        s = val.strip()
+        if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+            s = s[1:-1].strip()
+        if s:
+            meta[key] = s
     return meta, body

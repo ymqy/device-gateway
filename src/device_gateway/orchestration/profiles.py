@@ -12,7 +12,7 @@ from mcp.types import ToolAnnotations
 from ..core import paths
 from ..core.config import DEFAULT_AGENT_TEMPLATES, Config
 from ..core.markdown import parse_frontmatter
-from .adapters import template_binary
+from .adapters import is_valid_effort, parse_profile_args, template_binary
 
 
 @dataclass(frozen=True)
@@ -24,6 +24,9 @@ class AgentProfile:
     mode: str | None
     instructions: str
     path: str
+    effort: str | None = None
+    args: tuple[str, ...] = ()
+    args_error: str | None = None
 
 
 def scan_profiles(cfg: Config, cwd: str | None = None) -> list[AgentProfile]:
@@ -54,6 +57,9 @@ def scan_profiles(cfg: Config, cwd: str | None = None) -> list[AgentProfile]:
             seen.add(name)
             raw_mode = meta.get("mode")
             mode = raw_mode if raw_mode in ("read_only", "workspace_write") else None
+            raw_effort = meta.get("effort")
+            effort = raw_effort if is_valid_effort(raw_effort) else None
+            parsed_args, args_err = parse_profile_args(meta.get("args"))
             profiles.append(
                 AgentProfile(
                     name=name,
@@ -63,6 +69,9 @@ def scan_profiles(cfg: Config, cwd: str | None = None) -> list[AgentProfile]:
                     mode=mode,
                     instructions=body.strip(),
                     path=str(md.resolve()),
+                    effort=effort,
+                    args=parsed_args,
+                    args_error=args_err,
                 )
             )
     return profiles
@@ -115,7 +124,15 @@ def _default_agent(templates: dict[str, str]) -> str | None:
 def list_skills(cfg: Config) -> dict[str, Any]:
     skills, dirs = scan_skills(cfg)
     profiles = [
-        {"name": p.name, "agent": p.agent, "mode": p.mode, "description": p.description}
+        {
+            "name": p.name,
+            "agent": p.agent,
+            "model": p.model,
+            "mode": p.mode,
+            "description": p.description,
+            "effort": p.effort,
+            "args": list(p.args),
+        }
         for p in scan_profiles(cfg)
     ]
     return {"ok": True, "skills": skills, "dirs": dirs, "profiles": profiles}
