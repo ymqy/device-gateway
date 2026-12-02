@@ -73,6 +73,7 @@ def test_launchd_render_install_and_uninstall(dg_home, fake_env, monkeypatch):
     pl = launchd.render_plist(port=7799)
     assert pl["Label"] == launchd.LABEL
     assert pl["AssociatedBundleIdentifiers"] == [launchd.LABEL]
+    assert pl["KeepAlive"] == {"SuccessfulExit": False}
     assert pl["WorkingDirectory"] == str(launchd.repo_root())
     assert (launchd.repo_root() / "pyproject.toml").is_file()
     assert pl["ProgramArguments"][0] == str(launchd.app_executable_path())
@@ -100,6 +101,33 @@ def test_launchd_render_install_and_uninstall(dg_home, fake_env, monkeypatch):
 
     monkeypatch.setenv("DG_BIN", str(fake_env / "missing-dg"))
     assert CliRunner().invoke(main, ["install-launchd"]).exit_code != 0
+
+
+def test_ensure_app_bundle_preserves_signed_menubar_bundle(dg_home, fake_env, monkeypatch):
+    monkeypatch.delenv("DG_BIN", raising=False)
+    launchd.ensure_app_bundle()
+    gw_dir = launchd.app_bundle_path() / "Contents" / "Resources" / "gateway"
+    gw_dir.mkdir(parents=True, exist_ok=True)
+    (gw_dir / "pyproject.toml").write_text('[project]\nname = "device-gateway"\n', encoding="utf-8")
+    # Re-sign bundle cleanly after adding Contents/Resources/gateway/pyproject.toml
+    subprocess.run(  # noqa: S603
+        [
+            "/usr/bin/codesign",
+            "--force",
+            "--sign",
+            "-",
+            "--identifier",
+            launchd.LABEL,
+            str(launchd.app_bundle_path()),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    mtime_before = launchd.app_executable_path().stat().st_mtime_ns
+    launchd.ensure_app_bundle()
+    assert launchd.app_executable_path().stat().st_mtime_ns == mtime_before
+    pl = launchd.render_plist(port=7799)
+    assert pl["ProgramArguments"] == [str(launchd.app_executable_path()), "--port", "7799"]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS only")

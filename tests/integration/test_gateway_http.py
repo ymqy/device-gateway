@@ -183,7 +183,7 @@ async def test_oauth_flow_then_mcp_and_revoke(dg_home):
             res = await session.call_tool("device.info", {})
             assert json.loads(res.content[0].text)["ok"] is True
 
-        # Cross-DCR client_id reuse of the same Mcp-Session-Id must succeed (200, not 404)
+        # Stateless Streamable HTTP: no Mcp-Session-Id issued and stale/cross-DCR IDs succeed (200)
         common_hdr = {"Accept": "application/json, text/event-stream"}
         init_http = c.post(
             f"/{SECRET}/mcp",
@@ -200,11 +200,16 @@ async def test_oauth_flow_then_mcp_and_revoke(dg_home):
             headers={**common_hdr, "Authorization": f"Bearer {access}"},
         )
         assert init_http.status_code == 200
-        sid = init_http.headers["mcp-session-id"]
+        assert "mcp-session-id" not in init_http.headers
+        stale_sid = "4266160457f34e18b3d43f82b0ced1e8"
         inited = c.post(
             f"/{SECRET}/mcp",
             json={"jsonrpc": "2.0", "method": "notifications/initialized"},
-            headers={**common_hdr, "Authorization": f"Bearer {access}", "mcp-session-id": sid},
+            headers={
+                **common_hdr,
+                "Authorization": f"Bearer {access}",
+                "mcp-session-id": stale_sid,
+            },
         )
         assert inited.status_code == 202
         tok2, _ = full_oauth_flow(c)
@@ -214,10 +219,33 @@ async def test_oauth_flow_then_mcp_and_revoke(dg_home):
             headers={
                 **common_hdr,
                 "Authorization": f"Bearer {tok2['access_token']}",
-                "mcp-session-id": sid,
+                "mcp-session-id": stale_sid,
             },
         )
         assert reused.status_code == 200
+        stale_call = c.post(
+            f"/{SECRET}/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {"name": "device.info", "arguments": {}},
+            },
+            headers={
+                **common_hdr,
+                "Authorization": f"Bearer {tok2['access_token']}",
+                "mcp-session-id": stale_sid,
+            },
+        )
+        assert stale_call.status_code == 200
+        data_line = next(
+            line.removeprefix("data: ")
+            for line in stale_call.text.splitlines()
+            if line.startswith("data: ")
+        )
+        rpc_res = json.loads(data_line)["result"]
+        assert rpc_res["isError"] is False
+        assert json.loads(rpc_res["content"][0]["text"])["ok"] is True
 
         assert any(e["tool"] == "device.info" and e["ok"] for e in read_audit_lines(dg_home))
 
@@ -268,3 +296,46 @@ async def test_mcp_auth_and_dg_auth_disable(dg_home):
     with running_gateway(dg_home / "noauth", env_extra={"DG_AUTH": "disable"}) as gw2:
         async with mcp_session(gw2) as session:
             assert "device.info" in [t.name for t in (await session.list_tools()).tools]
+
+
+@pytest.mark.asyncio
+async def test_audit_local_vs_remote_shell_visibility(dg_home):
+    with running_gateway(dg_home) as gw, httpx.Client(base_url=gw.base, timeout=5) as c:
+        tok, _ = full_oauth_flow(c)
+        async with mcp_session(gw, tok["access_token"]) as session:
+            res = await session.call_tool(
+                "shell.exec",
+                {"cmd": "echo local-vis-marker && FOO_TOKEN=topsecret999 true"},
+            )
+            assert json.loads(res.content[0].text)["ok"] is True
+
+        assert (
+            c.post(
+                f"/{SECRET}/audit", data={"password": PASSWORD}, follow_redirects=False
+            ).status_code
+            == 303
+        )
+
+        # Direct loopback view shows command with secrets locally redacted
+        local_html = c.get(f"/{SECRET}/audit").text
+        assert "本地审查 · 密钥脱敏" in local_html
+        assert "local-vis-marker" in local_html
+        assert "FOO_TOKEN=***" in local_html
+        assert "topsecret999" not in local_html
+
+        # Proxied request (Cloudflare Tunnel header) hides shell commands completely
+        remote_cf = c.get(
+            f"/{SECRET}/audit", headers={"CF-Connecting-IP": "203.0.113.5"}
+        ).text
+        assert "远端视图 · Shell 命令已隐藏" in remote_cf
+        assert "local-vis-marker" not in remote_cf
+        assert "topsecret999" not in remote_cf
+        assert "5 words" in remote_cf
+
+        # Non-loopback Host header also forces remote privacy posture
+        remote_host = c.get(
+            f"/{SECRET}/audit", headers={"Host": "device.example.com"}
+        ).text
+        assert "远端视图 · Shell 命令已隐藏" in remote_host
+        assert "local-vis-marker" not in remote_host
+        assert "topsecret999" not in remote_host

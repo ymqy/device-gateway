@@ -78,9 +78,14 @@ async def test_shell_fs_edit_and_audit_end_to_end(dg_home: Path, tmp_path: Path)
             ed = await call_tool_json(
                 session, "fs.edit", {"path": target, "old_text": "b = 2", "new_text": "b = 99"}
             )
-            assert ed["ok"] and ed["replacements"] == 1
+            assert ed["ok"] and ed["replacements"] == 1 and ed["snapshot_id"].startswith("snap_")
             tail = await call_tool_json(session, "fs.read", {"path": target, "offset": -7})
             assert tail["ok"] and tail["content"] == "b = 99\n"
+            undone = await call_tool_json(
+                session, "fs.undo", {"snapshot_id": ed["snapshot_id"]}
+            )
+            assert undone["ok"] and undone["action"] == "restored_content"
+            assert (ws / "app.py").read_text(encoding="utf-8") == "a = 1\nb = 2\n"
 
             assert not (await call_tool_json(session, "fs.read", {"path": "/etc/passwd"}))["ok"]
 
@@ -107,6 +112,9 @@ async def test_jobs_wait_skills_workflows_and_restart_survival(dg_home: Path, tm
                 session, "job.wait", {"job_ids": [j1["job_id"]], "timeout": 15}
             )
             assert w1["all_done"] and "hi-wait" in w1["jobs"][0]["result"]
+
+            sk_read = await call_tool_json(session, "skill.list", {"name": "example-skill-test"})
+            assert sk_read["ok"] and "MARKER-SKILL-BODY" in sk_read["skill"]["content"]
 
             sk = await call_tool_json(session, "skill.run", {"name": "example-skill-test", "args": "go"})
             w_sk = await call_tool_json(
@@ -154,6 +162,11 @@ async def test_mounts_annotations_and_crash_recovery_e2e(dg_home: Path, tmp_path
                 "readOnlyTools": ["beta"],
                 "env": {"FAKE_PID_FILE": str(pid_file)},
             },
+            "lazy": {
+                "command": sys.executable,
+                "args": [str(FAKE_MCP_SERVER)],
+                "tools": ["alpha"],
+            },
             "off": {"command": sys.executable, "args": [str(FAKE_MCP_SERVER)], "enabled": False},
             "broken": {"command": "dg-no-such-binary-xyz"},
         }
@@ -161,9 +174,20 @@ async def test_mounts_annotations_and_crash_recovery_e2e(dg_home: Path, tmp_path
     with running_gateway(dg_home, env_extra={"DG_AUTH": "disable"}, config_extra=cfg) as gw:
         async with mcp_session(gw) as session:
             await wait_mount(session, "fake", "connected")
+            await wait_mount(session, "lazy", "connected")
             tools = {t.name: t for t in (await session.list_tools()).tools}
             assert tools["fake.beta"].annotations.read_only_hint is True
+            assert "lazy.beta" not in tools
             assert (await call_tool_json(session, "fake.alpha", {"text": "ok"}))["echo"] == "ok"
+
+            mt = await call_tool_json(session, "mount.tools", {"mount": "lazy"})
+            by_lazy = {item["name"]: item for item in mt["mounts"][0]["tools"]}
+            assert by_lazy["lazy.alpha"]["pinned"] is True
+            assert by_lazy["lazy.beta"]["pinned"] is False
+            mc = await call_tool_json(
+                session, "mount.call", {"tool": "lazy.beta", "arguments": {"x": 42}}
+            )
+            assert mc["tool"] == "beta" and mc["x"] == 42
 
             os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
             saw_restart = False
@@ -187,11 +211,11 @@ async def test_builtin_shell_job_and_tool_count_e2e(dg_home: Path, tmp_path: Pat
         async with mcp_session(gw) as session:
             tools = (await session.list_tools()).tools
             names = {t.name for t in tools}
-            # exactly 18 native (+ 12 default gui.* = 30 when mounted); no extra tools
+            # 21 native (+ 12 pinned gui.* = 33 when mounted)
             native = [t for t in tools if not t.name.startswith("gui.")]
-            assert len(native) == 18, len(native)
-            assert len(tools) in (18, 30), len(tools)
-            assert "shell.exec" in names and "job.start" in names
+            assert len(native) == 21, len(native)
+            assert len(tools) in (21, 33), len(tools)
+            assert {"shell.exec", "job.start", "fs.undo", "mount.tools", "mount.call"} <= names
             for t in native:
                 dumped = json.dumps(t.input_schema)
                 assert "anyOf" not in dumped and "additionalProperties" not in dumped, t.name
@@ -215,8 +239,8 @@ async def test_builtin_shell_job_and_tool_count_e2e(dg_home: Path, tmp_path: Pat
             )
             assert not denied["ok"] and denied["error_kind"] == "policy_denied"
 
-            # tool count unchanged after starting a builtin shell job; native stays == 18
+            # tool count unchanged after starting a builtin shell job; native stays == 21
             tools_after = (await session.list_tools()).tools
             native_after = [t for t in tools_after if not t.name.startswith("gui.")]
-            assert len(native_after) == 18
+            assert len(native_after) == 21
             assert len(tools_after) == len(tools)

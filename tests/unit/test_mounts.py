@@ -66,6 +66,7 @@ async def test_sync_tools_applies_annotation_overrides():
     assert by_name["ext.drop_item"].annotations.destructive_hint is True
     assert by_name["ext.drop_item"].annotations.read_only_hint is False
     assert by_name["ext.keep_src"].annotations.read_only_hint is True
+    assert by_name["ext.keep_src"].annotations.destructive_hint is False
 
 
 def test_stdio_params_disclaim_toggle(monkeypatch):
