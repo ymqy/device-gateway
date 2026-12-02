@@ -10,6 +10,7 @@ import shutil
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 
 import anyio
@@ -26,38 +27,41 @@ from starlette.types import ASGIApp
 
 from .. import __version__
 from ..auth.provider import OAuthProvider
-from ..auth.web import register_approval_route, register_audit_route
+from ..auth.web import is_local_request, register_approval_route, register_audit_route
 from ..core import paths
 from ..core.config import Config
 from ..core.db import GatewayDB
 from ..guard.shell_policy import ensure_rm_shim
+from ..guard.snapshots import SnapshotStore
 from ..mounts.manager import MountManager
 from ..orchestration import adapters, jobs, profiles, workflows
 from ..tools import device, fs, shell
-from .audit import AuditMiddleware, AuditWriter, read_audit_entries
+from ..tools import mounts as mounts_tool
+from .audit import AuditMiddleware, AuditWriter, local_now, project_audit_entries, read_audit_day
 from .mcp import GatewayMCPServer
 
 _SHOT_MEDIA = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
 SHOT_RETENTION_SECONDS = 7 * 24 * 3600
-_PROXY_HEADERS = ("cf-connecting-ip", "x-forwarded-for", "forwarded", "x-real-ip")
 
 _INSTRUCTIONS = (
-    "DeviceGateway exposes this Mac as one device. device.info reports status; "
-    "shell.exec runs policy-gated commands (rm -> trash via PATH shim, destructive commands "
-    "denied); fs.read/write/edit/list/search operate inside allowed roots (negative `offset` "
-    "in fs.read tails files; credential/state dirs always off-limits). Long-running work is "
-    "async: job.start spawns shell/codex/opencode/claude/profile jobs detached and returns "
-    "immediately (use job.wait for multi-job fan-in or poll job.status; pass resume_job_id to "
-    "continue a session, worktree=true to isolate parallel writes); skill.list/skill.run expose "
-    "skills & profiles; workflow.run/status/cancel run resumable AST-sandboxed multi-agent "
-    "workflows. Tools named <prefix>.<tool> (e.g. gui.*) are mounted local MCP servers sharing "
-    "one persistent backend: for `gui.*` multi-step work, pick ONE short unique `session` "
-    "label per task/conversation and pass that exact same `session` on every `gui.*` call that "
-    "accepts it (do not rename mid-task or omit `session` once chosen, so `element_token` "
-    "snapshots stay valid and isolated across concurrent clients); prefer `gui.run_steps` with "
-    "`observe:{}` to batch actions and `since:\"latest\"` on `gui.get_window_state` re-reads. "
-    "For screenshot links, write screenshot_out_file=~/.device-gateway/shots/<name>.png and "
-    "reference <same-origin>/shots/<name>.png."
+    "DeviceGateway exposes this Mac as your Commander endpoint. device.info reports status and "
+    "installed skills; shell.exec runs commands with reversible guardrails (rm -> ~/.Trash, Red "
+    "Zone & batch-limit protections, irreversible hard-delete blocked); fs.read/list/search have "
+    "full-disk read-only visibility (credentials/keychains always off-limits); fs.write/edit "
+    "capture automatic SHA-256 pre-write snapshots reversible via fs.undo. Call "
+    "`skill.list(name=...)` BEFORE specialized tasks (browser, virtual screens, iOS, Jev closed "
+    "loops) to read the full SKILL.md read-only; use `job.start`/`job.wait`/`workflow.run` for "
+    "async coding/agent work (write jobs auto-pin Git refs/dg-snapshots/<job_id>). Tools named "
+    "<prefix>.<tool> (e.g. gui.*) are pinned shortcuts for mounted MCP servers sharing one "
+    "persistent backend — use `mount.tools` and `mount.call` to inspect and call ANY mounted "
+    "tool beyond the pinned shortcuts (e.g. gui.run_script, gui.hotkey, gui.invoke_menu, "
+    "gui.verify_state). For `gui.*` multi-step work, pick ONE short unique `session` label per "
+    "task/conversation and pass that exact same `session` on every `gui.*` call that accepts it "
+    "(do not rename mid-task or omit `session` once chosen, so `element_token` snapshots stay "
+    "valid and isolated across concurrent clients); prefer `gui.run_steps` with `observe:{}` to "
+    "batch actions and `since:\"latest\"` on `gui.get_window_state` re-reads. For screenshot "
+    "links, write screenshot_out_file=~/.device-gateway/shots/<name>.png and reference "
+    "<same-origin>/shots/<name>.png."
 )
 
 
@@ -85,12 +89,23 @@ def _tail_text(path_str: str, max_bytes: int = 2000) -> str:
         return ""
 
 
+def _epoch_local_day(ts: object) -> str:
+    if not ts:
+        return ""
+    with contextlib.suppress(TypeError, ValueError, OSError):
+        return datetime.fromtimestamp(float(ts)).astimezone().strftime("%Y-%m-%d")
+    return ""
+
+
 def _build_sync_snapshot(
     cfg: Config,
     mounts: MountManager,
     job_manager: jobs.JobManager,
     workflow_manager: workflows.WorkflowManager,
     day: str,
+    is_local: bool = True,
+    snapshots: SnapshotStore | None = None,
+    audit_limit: int = 500,
 ) -> dict[str, object]:
     dev = device.collect(cfg, mounts)
     templates = cfg.resolved_agents()
@@ -143,28 +158,100 @@ def _build_sync_snapshot(
         [p.stem for p in sorted(wf_dir.glob("*.py")) if p.is_file()] if wf_dir.is_dir() else []
     )
 
+    audit_dir = paths.audit_dir()
+    raw_entries, audit_total = read_audit_day(audit_dir, day, limit=audit_limit)
+    audit_entries = project_audit_entries(raw_entries, is_local=is_local)
+
+    today_str = local_now().strftime("%Y-%m-%d")
+    ref_job_ids = {
+        str((e.get("args") or {}).get("job_id") or "")
+        for e in audit_entries
+        if isinstance(e.get("args"), dict)
+    } - {""}
+    ref_wf_ids = {
+        str((e.get("args") or {}).get("workflow_id") or "")
+        for e in audit_entries
+        if isinstance(e.get("args"), dict)
+    } - {""}
+
     recent_jobs = job_manager._db.recent_jobs(30)
+    if day != today_str:
+        job_by_id = {str(j["id"]): j for j in recent_jobs}
+        keep_jobs: set[str] = set()
+        for j in recent_jobs:
+            jid = str(j["id"])
+            if (
+                jid in ref_job_ids
+                or _epoch_local_day(j.get("created_at")) == day
+                or _epoch_local_day(j.get("finished_at")) == day
+            ):
+                cur = jid
+                while cur and cur in job_by_id and cur not in keep_jobs:
+                    keep_jobs.add(cur)
+                    cur = str(job_by_id[cur].get("parent_job_id") or "")
+        recent_jobs = [j for j in recent_jobs if str(j["id"]) in keep_jobs]
     for j in recent_jobs:
         j["log_tail"] = "" if j.get("result") else _tail_text(str(j.get("log_path", "")))
 
     recent_wfs = workflow_manager._db.recent_workflow_runs(20)
+    if day != today_str:
+        recent_wfs = [
+            w
+            for w in recent_wfs
+            if str(w["id"]) in ref_wf_ids
+            or _epoch_local_day(w.get("created_at")) == day
+            or _epoch_local_day(w.get("finished_at")) == day
+        ]
     for w in recent_wfs:
         w["steps"] = workflow_manager._db.get_workflow_steps(str(w["id"]))
         with contextlib.suppress(ValueError):
             w["events"] = json.loads(w.get("events_json") or "[]")
         w.setdefault("events", [])
-
-    audit_dir = paths.audit_dir()
     avail_days = (
         sorted((p.stem for p in audit_dir.glob("*.jsonl") if p.is_file()), reverse=True)
         if audit_dir.is_dir()
+        else []
+    )
+    mount_statuses = mounts.statuses()
+    mount_details = []
+    for m in mount_statuses:
+        detail = dict(m)
+        detail["transport"] = "MCP stdio"
+        if mcfg := cfg.mounts.get(str(m["name"])):
+            detail["command"] = f"{mcfg.command} {' '.join(mcfg.args)}".strip()
+            detail["enabled"] = mcfg.enabled
+        mount_details.append(detail)
+
+    protocol_info = {
+        "transport": "MCP Streamable HTTP",
+        "mcp_path_display": "/<pathSecret>/mcp",
+        "public_base_url": cfg.resolved_public_base_url(),
+        "local_listen": f"{cfg.host}:{cfg.port}",
+        "auth_enabled": auth_enabled(),
+        "oauth": job_manager._db.oauth_summary(),
+        "roots": list(cfg.roots),
+        "deny_rules_count": len(cfg.policy.deny),
+        "rm_to_trash": cfg.policy.rewriteRmToTrash,
+        "shell_commands_logged": cfg.logging.shellCommands,
+        "viewer_local": is_local,
+    }
+
+    restored_snaps = (
+        [
+            str(s["id"])
+            for s in snapshots._db.recent_snapshots(300)
+            if s.get("restored_at") is not None
+        ]
+        if snapshots is not None
         else []
     )
     return {
         "version": __version__,
         "device": dev,
         "device_label": cfg.deviceName,
-        "mounts": mounts.statuses(),
+        "mounts": mount_statuses,
+        "mount_details": mount_details,
+        "protocol": protocol_info,
         "adapters": adapter_list,
         "profiles": prof_list,
         "skills": skills,
@@ -176,7 +263,11 @@ def _build_sync_snapshot(
         "job_counts": job_manager._db.count_jobs_by_state(),
         "workflows": recent_wfs,
         "workflow_counts": workflow_manager._db.count_workflows_by_state(),
-        "audit_entries": read_audit_entries(audit_dir, day, 200),
+        "audit_entries": audit_entries,
+        "audit_total": audit_total,
+        "restored_snapshots": restored_snaps,
+        "shell_commands_logged": cfg.logging.shellCommands,
+        "viewer_local": is_local,
         "available_days": avail_days,
     }
 
@@ -187,6 +278,7 @@ async def _handle_console_action(
     job_manager: jobs.JobManager,
     workflow_manager: workflows.WorkflowManager,
     lang: str = "zh",
+    snapshots: SnapshotStore | None = None,
 ) -> tuple[str, str]:
     zh = lang != "en"
     get_f = form.get  # type: ignore[attr-defined]
@@ -257,6 +349,16 @@ async def _handle_console_action(
             return f"{lbl} {job_id} ({res['state']})", ""
         return "", str(res.get("error") or ("取消作业失败" if zh else "job cancel failed"))
 
+    if action == "undo_snapshot":
+        sid = str(get_f("snapshot_id") or "").strip()
+        if snapshots is None or not sid:
+            return "", "缺少快照编号。" if zh else "Missing snapshot_id."
+        res = await anyio.to_thread.run_sync(lambda: snapshots.restore(snapshot_id=sid))
+        if res.get("ok"):
+            lbl = "已还原快照" if zh else "Restored snapshot"
+            return f"{lbl} {sid} -> {res.get('path')}", ""
+        return "", str(res.get("error") or ("还原失败" if zh else "snapshot restore failed"))
+
     return "", f"{'未知操作' if zh else 'Unknown console action'}: {action}"
 
 
@@ -267,7 +369,9 @@ def _register_http_routes(
     job_manager: jobs.JobManager,
     workflow_manager: workflows.WorkflowManager,
     provider: OAuthProvider | None,
+    snapshots: SnapshotStore | None = None,
 ) -> None:
+    started_at = time.monotonic()
     last_sweep = -60.0
 
     @server.custom_route("/healthz", methods=["GET"])
@@ -278,12 +382,10 @@ def _register_http_routes(
 
     @server.custom_route(f"/{cfg.pathSecret}/status", methods=["GET"])
     async def local_status(request: Request) -> JSONResponse:
-        host = request.client.host if request.client else ""
-        if host not in ("127.0.0.1", "::1", "localhost") or any(
-            h in request.headers for h in _PROXY_HEADERS
-        ):
+        if not is_local_request(request):
             return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
         payload = await anyio.to_thread.run_sync(device.collect, cfg, mounts)
+        payload["gatewayUptimeSeconds"] = max(0, int(time.monotonic() - started_at))
         payload["jobs"] = await anyio.to_thread.run_sync(job_manager.summary_counts)
         payload["workflows"] = await anyio.to_thread.run_sync(workflow_manager.summary_counts)
         return JSONResponse(payload)
@@ -316,9 +418,19 @@ def _register_http_routes(
     if provider is not None:
         register_approval_route(server, provider, cfg.pathSecret)
 
-    async def get_snapshot(day: str) -> dict[str, object]:
+    async def get_snapshot(
+        day: str, is_local: bool = True, audit_limit: int = 500
+    ) -> dict[str, object]:
         snap = await anyio.to_thread.run_sync(
-            _build_sync_snapshot, cfg, mounts, job_manager, workflow_manager, day
+            _build_sync_snapshot,
+            cfg,
+            mounts,
+            job_manager,
+            workflow_manager,
+            day,
+            is_local,
+            snapshots,
+            audit_limit,
         )
         registered = await server.list_tools()
         snap["tools"] = [
@@ -333,7 +445,9 @@ def _register_http_routes(
         return snap
 
     async def on_action(action: str, form: object, lang: str) -> tuple[str, str]:
-        return await _handle_console_action(action, form, job_manager, workflow_manager, lang)
+        return await _handle_console_action(
+            action, form, job_manager, workflow_manager, lang, snapshots=snapshots
+        )
 
     register_audit_route(server, cfg, provider, cfg.pathSecret, get_snapshot, on_action)
 
@@ -373,6 +487,7 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
     if cfg.policy.rewriteRmToTrash and shutil.which("trash") is not None:
         ensure_rm_shim()
     db = GatewayDB(paths.gateway_db())
+    snapshots = SnapshotStore(db, retention_days=cfg.policy.snapshotRetentionDays)
     base, mcp_path = cfg.resolved_public_base_url(), f"/{cfg.pathSecret}/mcp"
 
     provider = (
@@ -410,7 +525,7 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
         mounts=mounts,
         name=cfg.resolved_device_name(),
         version=__version__,
-        instructions=_INSTRUCTIONS,
+        instructions=profiles.build_gateway_instructions(cfg, _INSTRUCTIONS),
         auth=auth_settings,
         auth_server_provider=provider,
         middleware=[
@@ -422,15 +537,17 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
 
     device.register(server, cfg, mounts)
     shell.register(server, cfg)
-    fs.register(server, cfg)
+    fs.register(server, cfg, snapshots=snapshots)
+    mounts_tool.register(server, mounts)
     job_manager = jobs.register(server, cfg, db=db)
     profiles.register(server, cfg, job_manager)
     workflow_manager = workflows.register(server, cfg, db, job_manager)
 
-    _register_http_routes(server, cfg, mounts, job_manager, workflow_manager, provider)
+    _register_http_routes(server, cfg, mounts, job_manager, workflow_manager, provider, snapshots)
 
     app = server.streamable_http_app(
         streamable_http_path=mcp_path,
+        stateless_http=True,
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
     if provider is not None:

@@ -1,0 +1,1152 @@
+"""Semantic formatting and day-level telemetry aggregation for /audit."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import re
+import time
+from collections import Counter, defaultdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+_REDACTED_CMD_RE = re.compile(r"^<\d+\s+words>$")
+_FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.DOTALL)
+_FM_NAME_RE = re.compile(r"^name:\s*['\"]?([^\n'\"]+)['\"]?\s*$", re.MULTILINE)
+
+_POLL_TOOLS = frozenset(
+    {
+        "device.info",
+        "gui.get_window_state",
+        "gui.list_windows",
+        "gui.get_desktop_state",
+        "gui.list_apps",
+        "job.status",
+        "job.output",
+        "job.list",
+        "workflow.status",
+        "skill.list",
+        "skills.list",
+    }
+)
+
+_CATEGORY_LABELS: dict[str, tuple[str, str]] = {
+    "gui": ("GUI", "GUI"),
+    "shell": ("Shell", "Shell"),
+    "fs": ("文件", "Files"),
+    "orch": ("编排", "Orch"),
+    "device": ("设备", "Device"),
+    "other": ("其他", "Other"),
+}
+
+_ACTION_LABELS: dict[str, tuple[str, str]] = {
+    "device.info": ("设备状态", "Device Info"),
+    "shell.exec": ("执行命令", "Run Shell"),
+    "fs.read": ("读取文件", "Read File"),
+    "fs.write": ("写入文件", "Write File"),
+    "fs.edit": ("编辑文件", "Edit File"),
+    "fs.list": ("列出目录", "List Dir"),
+    "fs.search": ("搜索文件", "Search Files"),
+    "job.start": ("启动作业", "Start Job"),
+    "job.status": ("查询作业", "Job Status"),
+    "job.output": ("读取输出", "Job Output"),
+    "job.wait": ("等待作业", "Wait Jobs"),
+    "job.cancel": ("取消作业", "Cancel Job"),
+    "job.list": ("作业列表", "List Jobs"),
+    "workflow.run": ("运行工作流", "Run Workflow"),
+    "workflow.status": ("工作流状态", "Workflow Status"),
+    "workflow.cancel": ("取消工作流", "Cancel Workflow"),
+    "skill.list": ("技能列表", "List Skills"),
+    "skills.list": ("技能列表", "List Skills"),
+    "skill.run": ("运行技能", "Run Skill"),
+    "gui.launch_app": ("启动应用", "Launch App"),
+    "gui.kill_app": ("结束应用", "Kill App"),
+    "gui.list_apps": ("应用列表", "List Apps"),
+    "gui.list_windows": ("窗口列表", "List Windows"),
+    "gui.get_desktop_state": ("桌面快照", "Desktop State"),
+    "gui.get_window_state": ("读取窗口", "Window State"),
+    "gui.run_steps": ("批量操作", "Run Steps"),
+    "gui.click": ("点击", "Click"),
+    "gui.double_click": ("双击", "Double Click"),
+    "gui.right_click": ("右键", "Right Click"),
+    "gui.type_text": ("输入文本", "Type Text"),
+    "gui.press_key": ("按键", "Press Key"),
+    "gui.hotkey": ("快捷键", "Hotkey"),
+    "gui.set_value": ("设置值", "Set Value"),
+    "gui.scroll": ("滚动", "Scroll"),
+    "gui.drag": ("拖拽", "Drag"),
+    "gui.bring_to_front": ("前置窗口", "Bring To Front"),
+    "gui.invoke_menu": ("调用菜单", "Invoke Menu"),
+}
+
+_META_KEYS = frozenset({"session", "pid", "window_id", "job_id"})
+
+
+def _clip(text: str, max_len: int = 120) -> str:
+    clean = " ".join(text.split())
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max(1, max_len - 1)] + "…"
+
+
+def categorize_tool(tool: str) -> str:
+    """Map a full MCP tool name to a normalized dashboard category."""
+    low = tool.lower()
+    if low.startswith("gui."):
+        return "gui"
+    if low.startswith(("job.", "workflow.", "skill.", "skills.")):
+        return "orch"
+    if low.startswith("fs."):
+        return "fs"
+    if low.startswith("shell."):
+        return "shell"
+    if low.startswith("device."):
+        return "device"
+    return "other"
+
+
+def category_label(category: str, lang: str = "zh") -> str:
+    """Return localized display label for a tool category."""
+    zh, en = _CATEGORY_LABELS.get(category, _CATEGORY_LABELS["other"])
+    return en if lang == "en" else zh
+
+
+def format_duration_ms(ms: Any) -> tuple[str, str, float]:
+    """Return `(label, tone, numeric_ms)` for a duration value in milliseconds."""
+    if ms is None or isinstance(ms, bool):
+        return "-", "", 0.0
+    try:
+        val = float(ms)
+    except (TypeError, ValueError):
+        return "-", "", 0.0
+    if not math.isfinite(val) or val < 0:
+        return "-", "", 0.0
+    if val < 1000:
+        return f"{round(val)}ms", "", val
+    tone = "bad" if val >= 3000 else "warn"
+    return f"{val / 1000:.1f}s", tone, val
+
+
+def _action_label(tool: str, lang: str) -> str:
+    if tool in _ACTION_LABELS:
+        zh, en = _ACTION_LABELS[tool]
+        return en if lang == "en" else zh
+    tail = tool.split(".", 1)[-1] if "." in tool else tool
+    return tail.replace("_", " ").strip().title() or tool
+
+
+def _parse_ts(raw: Any) -> tuple[str, int | None, float | None]:
+    s = str(raw or "").strip()
+    if not s:
+        return "-", None, None
+    with contextlib.suppress(ValueError):
+        dt = datetime.fromisoformat(s).astimezone()
+        return dt.strftime("%H:%M:%S"), dt.hour, dt.timestamp()
+    return (s[11:19] or "-"), None, None
+
+
+def _describe_target_dict(obj: dict[str, Any]) -> str:
+    name = obj.get("name") or obj.get("title") or obj.get("label")
+    role = obj.get("role")
+    tok = obj.get("element_token")
+    if name:
+        role_s = f"({role})" if role else ""
+        return f"「{name}」{role_s}"
+    if tok:
+        return f"({tok})"
+    if "x" in obj and "y" in obj:
+        return f"({obj['x']}, {obj['y']})"
+    return ""
+
+
+def _summarize_step(step: Any) -> str:
+    if not isinstance(step, dict):
+        return str(step)
+    if isinstance(step.get("tool"), str):
+        kind = step["tool"]
+        sargs = step.get("args") if isinstance(step.get("args"), dict) else {}
+        if kind in ("click", "double_click", "right_click"):
+            tgt = _describe_target_dict(sargs)
+            return f"{kind}{tgt}"
+        if kind in ("press_key", "hotkey"):
+            val = sargs.get("key") or sargs.get("keys") or ""
+            return f"{kind}({val})" if val else kind
+        if kind in ("type_text", "set_value"):
+            txt = sargs.get("text") if "text" in sargs else sargs.get("value")
+            return f'{kind}("{_clip(str(txt or ""), 24)}")'
+        if kind == "scroll":
+            return f"scroll({sargs.get('direction', '')})"
+        return kind
+    for key, val in step.items():
+        if isinstance(val, dict):
+            if key in ("click", "double_click", "right_click"):
+                return f"{key}{_describe_target_dict(val)}"
+            if key in ("press_key", "hotkey"):
+                kval = val.get("key") or val.get("keys") or ""
+                return f"{key}({kval})" if kval else key
+            if key in ("type_text", "set_value"):
+                txt = val.get("text") if "text" in val else val.get("value")
+                return f'{key}("{_clip(str(txt or ""), 24)}")'
+            return key
+        return f"{key}({val})"
+    return "step"
+
+
+def _summarize_gui(tool: str, args: dict[str, Any], lang: str) -> str:
+    zh = lang != "en"
+    if tool in ("gui.launch_app", "gui.kill_app"):
+        target = args.get("bundle_id") or args.get("app") or args.get("name") or ""
+        urls = args.get("urls")
+        url_part = ""
+        if isinstance(urls, list) and urls:
+            first_name = Path(str(urls[0])).name or str(urls[0])
+            url_part = f" · {first_name}" + (f" (+{len(urls) - 1})" if len(urls) > 1 else "")
+        return f"{target}{url_part}".strip() or (f"pid {args['pid']}" if args.get("pid") else "-")
+
+    if tool == "gui.get_window_state":
+        wid = args.get("window_id")
+        base = f"窗口 #{wid}" if (zh and wid is not None) else (f"Window #{wid}" if wid else "-")
+        flags: list[str] = []
+        if args.get("include_screenshot"):
+            flags.append("含截图" if zh else "screenshot")
+        if args.get("since"):
+            flags.append(f"since:{args['since']}")
+        return f"{base} ({', '.join(flags)})" if flags else base
+
+    if tool == "gui.run_steps":
+        steps = args.get("steps")
+        if isinstance(steps, list) and steps:
+            preview = ", ".join(_summarize_step(s) for s in steps[:3])
+            more = f" +{len(steps) - 3}" if len(steps) > 3 else ""
+            unit = "步" if zh else ("step" if len(steps) == 1 else "steps")
+            return f"{len(steps)} {unit}: {preview}{more}"
+        return "0 steps"
+
+    if tool in ("gui.click", "gui.double_click", "gui.right_click"):
+        return _describe_target_dict(args) or "-"
+
+    if tool in ("gui.type_text", "gui.set_value"):
+        val = args.get("text") if "text" in args else args.get("value", "")
+        tok = f" -> {args['element_token']}" if args.get("element_token") else ""
+        return f'"{_clip(str(val or ""), 55)}"{tok}'
+
+    if tool in ("gui.press_key", "gui.hotkey"):
+        keys = args.get("keys") or args.get("key") or ""
+        if isinstance(keys, list):
+            keys = "+".join(str(k) for k in keys)
+        mods = args.get("modifiers")
+        if isinstance(mods, list) and mods:
+            return f"{'+'.join(str(m) for m in mods)}+{keys}"
+        return str(keys or "-")
+
+    if tool == "gui.scroll":
+        direction = args.get("direction", "")
+        amount = args.get("amount")
+        return f"{direction} ×{amount}" if amount is not None else str(direction or "-")
+
+    if tool == "gui.list_windows":
+        if args.get("on_screen_only"):
+            return "仅屏幕可见窗口" if zh else "on-screen only"
+        if args.get("pid") is not None:
+            return f"pid {args['pid']}"
+        return "全部窗口" if zh else "all windows"
+
+    if tool == "gui.invoke_menu":
+        path = args.get("path") or args.get("menu_path")
+        if isinstance(path, list):
+            return " -> ".join(str(p) for p in path)
+        return str(path or "-")
+
+    if tool in ("gui.get_desktop_state", "gui.list_apps"):
+        return "全量" if zh else "snapshot"
+
+    return _generic_summary(args)
+
+
+def _summarize_fs(tool: str, args: dict[str, Any], lang: str) -> str:
+    zh = lang != "en"
+    path = str(args.get("path") or "")
+    if tool == "fs.search":
+        q = str(args.get("query") or "")
+        return f'"{_clip(q, 40)}" in {path}' if path else f'"{_clip(q, 50)}"'
+    if tool == "fs.read":
+        extra: list[str] = []
+        if args.get("offset") is not None:
+            extra.append(f"offset={args['offset']}")
+        if args.get("limit") is not None:
+            extra.append(f"limit={args['limit']}")
+        return f"{path} ({', '.join(extra)})" if extra else (path or "-")
+    if tool == "fs.edit":
+        suffix = (" (全部替换)" if zh else " (replace_all)") if args.get("replace_all") else ""
+        return f"{path}{suffix}" if path else "-"
+    if tool == "fs.write":
+        content = args.get("content")
+        size_hint = f" ({len(str(content))} chars)" if isinstance(content, str) else ""
+        return f"{path}{size_hint}" if path else "-"
+    return path or _generic_summary(args)
+
+
+def _summarize_orch(tool: str, args: dict[str, Any], lang: str) -> str:
+    zh = lang != "en"
+    if tool == "job.start":
+        agent = str(args.get("profile") or args.get("agent") or "-")
+        mode = f" [{args['mode']}]" if args.get("mode") else ""
+        prompt = clean_prompt_preview(str(args.get("prompt") or ""), 75)
+        return f"{agent}{mode}: {prompt}" if prompt else f"{agent}{mode}"
+    if tool in ("job.status", "job.output", "job.cancel"):
+        jid = args.get("job_id") or ""
+        cur = f" (cursor={args['cursor']})" if args.get("cursor") is not None else ""
+        return f"#{jid}{cur}" if jid else "-"
+    if tool == "job.wait":
+        jids = args.get("job_ids")
+        if isinstance(jids, list) and jids:
+            joined = ", ".join(f"#{j}" for j in jids[:3])
+            more = f" +{len(jids) - 3}" if len(jids) > 3 else ""
+            return f"{joined}{more}"
+        return "-"
+    if tool == "job.list":
+        st = args.get("state")
+        lim = args.get("limit")
+        parts: list[str] = []
+        if st:
+            parts.append(f"state={st}")
+        if lim is not None:
+            parts.append(f"limit={lim}")
+        return ", ".join(parts) or ("近期列表" if zh else "recent")
+    if tool == "workflow.run":
+        fallback_name = "内联脚本" if zh else "inline"
+        name = args.get("name") or (
+            f"resume:{args['resume_id']}" if args.get("resume_id") else fallback_name
+        )
+        mode = f" [{args['mode']}]" if args.get("mode") else ""
+        return f"{name}{mode}"
+    if tool in ("workflow.status", "workflow.cancel"):
+        wid = args.get("workflow_id") or ""
+        return f"#{wid}" if wid else "-"
+    if tool == "skill.run":
+        name = str(args.get("name") or "-")
+        prompt = clean_prompt_preview(str(args.get("prompt") or ""), 65)
+        return f"{name}: {prompt}" if prompt else name
+    if tool in ("skill.list", "skills.list"):
+        return "全部技能" if zh else "all skills"
+    return _generic_summary(args)
+
+
+def _generic_summary(args: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for k, v in args.items():
+        if k in _META_KEYS:
+            continue
+        val_s = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+        parts.append(f"{k}={_clip(val_s, 40)}")
+        if len(parts) >= 3:
+            break
+    return " · ".join(parts) if parts else "-"
+
+
+def format_audit_entry(entry: dict[str, Any], lang: str = "zh") -> dict[str, Any]:
+    """Extract semantic action labels, chips, timestamps, and error headlines for one audit row."""
+    zh = lang != "en"
+    tool = str(entry.get("tool") or "?")
+    args = entry.get("args") if isinstance(entry.get("args"), dict) else {}
+    ok = entry.get("ok") is True
+    cat = categorize_tool(tool)
+
+    masked = False
+    secret_masked = False
+    display_args = args
+    if tool == "shell.exec":
+        cmd = str(args.get("cmd") or "")
+        cmd_local = str(entry.get("cmd_local") or "").strip()
+        if _REDACTED_CMD_RE.match(cmd.strip()):
+            if cmd_local:
+                secret_masked = True
+                cwd = f" @ {args['cwd']}" if args.get("cwd") else ""
+                summary = f"{_clip(cmd_local, 105)}{cwd}"
+                display_args = {**args, "cmd": cmd_local}
+            else:
+                masked = True
+                summary = (
+                    f"已脱敏命令 ({cmd.strip('<>')})"
+                    if zh
+                    else f"Redacted command ({cmd.strip('<>')})"
+                )
+        else:
+            cwd = f" @ {args['cwd']}" if args.get("cwd") else ""
+            summary = f"{_clip(cmd, 95)}{cwd}" if cmd else "-"
+    elif cat == "gui":
+        summary = _summarize_gui(tool, args, lang)
+    elif cat == "fs":
+        summary = _summarize_fs(tool, args, lang)
+    elif cat == "orch":
+        summary = _summarize_orch(tool, args, lang)
+    elif tool == "device.info":
+        summary = "采集本机状态与挂载" if zh else "host metrics & mounts"
+    else:
+        summary = _generic_summary(args)
+
+    chips: list[tuple[str, str, str]] = []
+    session = str(args.get("session") or "").strip()
+    if session:
+        chips.append(("session", f"session:{session}", session))
+    if args.get("window_id") is not None:
+        chips.append(("win", f"win #{args['window_id']}", ""))
+    if args.get("pid") is not None:
+        chips.append(("pid", f"pid {args['pid']}", ""))
+    if args.get("job_id"):
+        jid = str(args["job_id"])
+        chips.append(("job", f"#{jid}", jid))
+    snapshot_id = str(entry.get("snapshot_id") or "").strip()
+    if snapshot_id:
+        chips.append(("snapshot", snapshot_id, snapshot_id))
+    if masked:
+        chips.append(("masked", "已脱敏" if zh else "masked", ""))
+    elif secret_masked:
+        chips.append(("secret_masked", "本地·密钥脱敏" if zh else "local·redacted", ""))
+
+    time_str, hour, ts_epoch = _parse_ts(entry.get("ts"))
+    dur_label, dur_tone, dur_ms = format_duration_ms(entry.get("duration_ms"))
+
+    error_full = str(entry.get("error") or "")
+    first_line = error_full.splitlines()[0] if error_full else ""
+    error_headline = _clip(first_line, 160) if first_line else ""
+
+    raw_args_json = (
+        json.dumps(display_args, ensure_ascii=False, indent=2) if display_args else ""
+    )
+
+    collapse_key = ""
+    if ok and tool in _POLL_TOOLS:
+        ck_parts = [
+            tool,
+            session,
+            str(args.get("window_id") or ""),
+            str(args.get("job_id") or ""),
+            str(args.get("workflow_id") or ""),
+        ]
+        collapse_key = "|".join(ck_parts)
+
+    return {
+        "tool": tool,
+        "ok": ok,
+        "category": cat,
+        "category_label": category_label(cat, lang),
+        "action_label": _action_label(tool, lang),
+        "summary": _clip(summary, 130),
+        "chips": chips,
+        "session": session,
+        "snapshot_id": snapshot_id,
+        "job_id": str(args.get("job_id") or ""),
+        "workflow_id": str(args.get("workflow_id") or ""),
+        "bundle_id": str(args.get("bundle_id") or args.get("app") or ""),
+        "window_id": str(args["window_id"]) if args.get("window_id") is not None else "",
+        "pid": str(args["pid"]) if args.get("pid") is not None else "",
+        "rule": str(entry.get("rule") or ""),
+        "error_headline": error_headline,
+        "error_full": error_full,
+        "raw_args_json": raw_args_json,
+        "time_str": time_str,
+        "hour": hour,
+        "ts_epoch": ts_epoch,
+        "duration_label": dur_label,
+        "duration_tone": dur_tone,
+        "duration_ms": dur_ms,
+        "collapse_key": collapse_key,
+    }
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    idx = (len(sorted_vals) - 1) * pct
+    lo = math.floor(idx)
+    hi = math.ceil(idx)
+    if lo == hi:
+        return sorted_vals[lo]
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (idx - lo)
+
+
+def summarize_audit_day(
+    entries: list[dict[str, Any]],
+    lang: str = "zh",
+    formatted: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute hourly activity, category breakdown, top tools, latency percentiles, and fails."""
+    items = formatted if formatted is not None else [format_audit_entry(e, lang) for e in entries]
+    total = len(items)
+    failed = sum(1 for it in items if not it["ok"])
+    ok_rate = round((total - failed) / total * 100) if total else 100
+
+    hours = [{"hour": h, "total": 0, "ok": 0, "fail": 0} for h in range(24)]
+    cat_counts: Counter[str] = Counter()
+    tool_totals: Counter[str] = Counter()
+    tool_fails: Counter[str] = Counter()
+    session_counts: Counter[str] = Counter()
+    durations: list[float] = []
+    failure_samples: list[dict[str, str]] = []
+
+    for it in items:
+        h = it["hour"]
+        if isinstance(h, int) and 0 <= h < 24:
+            hours[h]["total"] += 1
+            if it["ok"]:
+                hours[h]["ok"] += 1
+            else:
+                hours[h]["fail"] += 1
+
+        cat_counts[it["category"]] += 1
+        tool_totals[it["tool"]] += 1
+        if not it["ok"]:
+            tool_fails[it["tool"]] += 1
+            if len(failure_samples) < 3:
+                failure_samples.append(
+                    {
+                        "time": it["time_str"],
+                        "tool": it["tool"],
+                        "rule": it["rule"],
+                        "headline": it["error_headline"] or it["summary"],
+                    }
+                )
+        if it["session"]:
+            session_counts[it["session"]] += 1
+        if it["duration_ms"] > 0:
+            durations.append(float(it["duration_ms"]))
+
+    durations.sort()
+    max_hour_total = max(1, max(h["total"] for h in hours))
+    top_tools = [
+        (name, cnt, tool_fails[name])
+        for name, cnt in sorted(tool_totals.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
+    ]
+    sessions = sorted(session_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
+
+    categories = {
+        "gui": cat_counts["gui"],
+        "shell": cat_counts["shell"],
+        "fs": cat_counts["fs"],
+        "fs_shell": cat_counts["fs"] + cat_counts["shell"],
+        "orch": cat_counts["orch"],
+        "device": cat_counts["device"],
+        "other": cat_counts["other"],
+    }
+
+    return {
+        "total": total,
+        "failed": failed,
+        "ok_rate": ok_rate,
+        "hours": hours,
+        "max_hour_total": max_hour_total,
+        "categories": categories,
+        "top_tools": top_tools,
+        "sessions": sessions,
+        "p50_ms": _percentile(durations, 0.50),
+        "p95_ms": _percentile(durations, 0.95),
+        "max_ms": durations[-1] if durations else 0.0,
+        "failure_samples": failure_samples,
+    }
+
+
+def clean_prompt_preview(prompt: str, max_chars: int = 160) -> str:
+    """Strip leading YAML frontmatter from skill-injected prompts into a 1-line preview."""
+    text = prompt.strip()
+    if not text:
+        return ""
+    prefix = ""
+    match = _FRONTMATTER_RE.match(text)
+    if match:
+        fm_body = match.group(1)
+        name_m = _FM_NAME_RE.search(fm_body)
+        if name_m:
+            prefix = f"[skill:{name_m.group(1).strip()}] "
+        rest = text[match.end() :].strip()
+        text = rest or fm_body
+    return _clip(f"{prefix}{text}", max_chars)
+
+
+def _domain_counts(dom_tools: list[dict[str, Any]]) -> tuple[int, int]:
+    ro = sum(1 for item in dom_tools if item.get("read_only"))
+    return ro, len(dom_tools) - ro
+
+
+def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list[dict[str, Any]]:
+    """Group exposed MCP tools & mounts into structured capability domain cards."""
+    zh = lang != "en"
+    tools = list(snapshot.get("tools") or [])
+    proto = snapshot.get("protocol") if isinstance(snapshot.get("protocol"), dict) else {}
+    mount_list = list(snapshot.get("mount_details") or snapshot.get("mounts") or [])
+    adapters = list(snapshot.get("adapters") or [])
+    profiles = list(snapshot.get("profiles") or [])
+    skills = list(snapshot.get("skills") or [])
+    jobs_max = int(snapshot.get("jobs_max") or 2)
+
+    mount_names = [str(m.get("name") or "") for m in mount_list if m.get("name")]
+    mount_prefixes = tuple(f"{n}." for n in mount_names)
+
+    sys_tools = [t for t in tools if str(t.get("name", "")).startswith(("device.", "shell."))]
+    fs_tools = [t for t in tools if str(t.get("name", "")).startswith("fs.")]
+    orch_tools = [
+        t
+        for t in tools
+        if str(t.get("name", "")).startswith(("job.", "workflow.", "skill.", "skills."))
+    ]
+
+    domains: list[dict[str, Any]] = []
+
+    # 1. System & Shell
+    sys_highlights: list[str] = []
+    if proto.get("rm_to_trash", True):
+        sys_highlights.append("rm → ~/.Trash")
+    deny_n = int(proto.get("deny_rules_count") or 0)
+    if deny_n:
+        sys_highlights.append(f"{deny_n} 条拒绝规则" if zh else f"{deny_n} deny rules")
+    shell_logged = proto.get(
+        "shell_commands_logged", snapshot.get("shell_commands_logged", False)
+    )
+    viewer_local = bool(proto.get("viewer_local", snapshot.get("viewer_local", True)))
+    if shell_logged:
+        shell_hl = "命令明文记录" if zh else "cmds logged"
+    elif viewer_local:
+        shell_hl = "本地仅密钥脱敏" if zh else "local: secrets redacted"
+    else:
+        shell_hl = "远端隐藏命令" if zh else "remote: cmds hidden"
+    sys_highlights.append(shell_hl)
+    ro, rw = _domain_counts(sys_tools)
+    domains.append(
+        {
+            "id": "sys",
+            "title": "系统与终端" if zh else "System & Shell",
+            "protocol": "Native MCP",
+            "backend": "本机 Host" if zh else "Local Host",
+            "status": "ready",
+            "tools": sys_tools,
+            "read_only_count": ro,
+            "write_count": rw,
+            "highlights": sys_highlights,
+        }
+    )
+
+    # 2. Local Filesystem
+    roots = [str(r) for r in (proto.get("roots") or [])]
+    fs_highlights: list[str] = []
+    if roots:
+        preview = ", ".join(roots[:2]) + (f" (+{len(roots) - 2})" if len(roots) > 2 else "")
+        fs_highlights.append(
+            f"{len(roots)} 个白名单根目录: {preview}"
+            if zh
+            else f"{len(roots)} roots: {preview}"
+        )
+    else:
+        fs_highlights.append("未配置 roots (仅限拒绝)" if zh else "No roots configured")
+    ro, rw = _domain_counts(fs_tools)
+    domains.append(
+        {
+            "id": "fs",
+            "title": "本地文件系统" if zh else "Local Filesystem",
+            "protocol": "Native MCP",
+            "backend": "Roots Guard",
+            "status": "ready" if roots else "limited",
+            "tools": fs_tools,
+            "read_only_count": ro,
+            "write_count": rw,
+            "highlights": fs_highlights,
+        }
+    )
+
+    # 3. Mounted MCP servers
+    for m in mount_list:
+        name = str(m.get("name") or "")
+        if not name:
+            continue
+        dom_tools = [t for t in tools if str(t.get("name", "")).startswith(f"{name}.")]
+        ro, rw = _domain_counts(dom_tools)
+        title = (
+            ("GUI 桌面操控 (gui)" if zh else "GUI Desktop Control (gui)")
+            if name == "gui"
+            else (f"挂载能力 ({name})" if zh else f"Mounted ({name})")
+        )
+        highlights: list[str] = []
+        if m.get("enabled") is False:
+            highlights.append("已禁用" if zh else "disabled")
+        if m.get("toolCount") is not None:
+            cnt = int(m["toolCount"])
+            total = int(m.get("totalToolCount") or cnt)
+            if total > cnt:
+                highlights.append(
+                    f"{total} 个挂载工具 ({cnt} 置顶)"
+                    if zh
+                    else f"{total} mounted tools ({cnt} pinned)"
+                )
+            else:
+                highlights.append(f"{cnt} 个挂载工具" if zh else f"{cnt} mounted tools")
+        domains.append(
+            {
+                "id": f"mount:{name}",
+                "title": title,
+                "protocol": str(m.get("transport") or "MCP stdio"),
+                "backend": str(m.get("command") or name),
+                "status": str(m.get("status") or "restarting"),
+                "tools": dom_tools,
+                "read_only_count": ro,
+                "write_count": rw,
+                "highlights": highlights,
+            }
+        )
+
+    # 4. Async Agents & Workflows
+    installed = [str(a["name"]) for a in adapters if a.get("installed")]
+    orch_highlights = [
+        f"{len(profiles)} Profile",
+        f"{len(skills)} Skill",
+        f"maxConcurrent={jobs_max}",
+    ]
+    ro, rw = _domain_counts(orch_tools)
+    domains.append(
+        {
+            "id": "orch",
+            "title": "异步 Agent 与编排" if zh else "Agents & Workflows",
+            "protocol": "Native MCP → CLI / SQLite",
+            "backend": " · ".join(installed) if installed else ("无可用 CLI" if zh else "no CLI"),
+            "status": "ready" if installed else "limited",
+            "tools": orch_tools,
+            "read_only_count": ro,
+            "write_count": rw,
+            "highlights": orch_highlights,
+        }
+    )
+
+    # Any custom uncategorized native tools (rare)
+    known_prefixes = ("device.", "shell.", "fs.", "job.", "workflow.", "skill.", "skills.")
+    extra_tools = [
+        t
+        for t in tools
+        if not str(t.get("name", "")).startswith(known_prefixes)
+        and not str(t.get("name", "")).startswith(mount_prefixes)
+    ]
+    if extra_tools:
+        ro, rw = _domain_counts(extra_tools)
+        domains.append(
+            {
+                "id": "extra",
+                "title": "其他工具" if zh else "Other Tools",
+                "protocol": "Native MCP",
+                "backend": "Gateway",
+                "status": "ready",
+                "tools": extra_tools,
+                "read_only_count": ro,
+                "write_count": rw,
+                "highlights": [],
+            }
+        )
+
+    return domains
+
+
+def _format_time_range(
+    start_epoch: float | None, last_epoch: float | None, day: str
+) -> tuple[str, bool]:
+    if not start_epoch and not last_epoch:
+        return "-", True
+    s_ep = start_epoch or last_epoch or 0.0
+    l_ep = last_epoch or start_epoch or 0.0
+    s_dt = datetime.fromtimestamp(s_ep).astimezone()
+    l_dt = datetime.fromtimestamp(l_ep).astimezone()
+    same_day = l_dt.strftime("%Y-%m-%d") == day
+    s_hm = s_dt.strftime("%H:%M")
+    l_hm = l_dt.strftime("%H:%M")
+    if same_day:
+        return (s_hm if s_hm == l_hm else f"{s_hm}–{l_hm}"), True
+    return f"{l_dt.strftime('%m-%d')} {l_hm}", False
+
+
+def _short_app_name(raw: str) -> str:
+    if not raw:
+        return ""
+    if "." in raw and "/" not in raw:
+        return raw.rsplit(".", 1)[-1]
+    return Path(raw).stem or raw
+
+
+def _summarize_audit_steps(
+    steps: list[dict[str, Any]], lang: str, *, include_app: bool = True
+) -> str:
+    apps: list[str] = []
+    seen_apps: set[str] = set()
+    actions: Counter[str] = Counter()
+    for st in steps:
+        actions[st["action_label"]] += 1
+        if include_app and st.get("bundle_id"):
+            app_name = _short_app_name(st["bundle_id"])
+            if app_name and app_name not in seen_apps:
+                seen_apps.add(app_name)
+                apps.append(app_name)
+    parts: list[str] = []
+    if apps:
+        parts.append(", ".join(apps[:2]))
+    for act, cnt in actions.most_common(3):
+        parts.append(f"{act}×{cnt}" if cnt > 1 else act)
+    return " · ".join(parts) if parts else ("-" if lang == "en" else "无操作")
+
+
+def _extract_context_chips(steps: list[dict[str, Any]]) -> list[str]:
+    chips: list[str] = []
+    seen: set[str] = set()
+    for st in steps:
+        if st.get("bundle_id"):
+            lbl = _short_app_name(st["bundle_id"])
+            if lbl and lbl not in seen:
+                seen.add(lbl)
+                chips.append(lbl)
+        if st.get("window_id"):
+            lbl = f"win #{st['window_id']}"
+            if lbl not in seen:
+                seen.add(lbl)
+                chips.append(lbl)
+        if st.get("pid"):
+            lbl = f"pid {st['pid']}"
+            if lbl not in seen:
+                seen.add(lbl)
+                chips.append(lbl)
+        if len(chips) >= 4:
+            break
+    return chips
+
+
+def build_sessions(
+    entries: list[dict[str, Any]],
+    jobs: list[dict[str, Any]],
+    workflows: list[dict[str, Any]],
+    *,
+    day: str,
+    lang: str = "zh",
+    now_epoch: float | None = None,
+) -> list[dict[str, Any]]:
+    """Aggregate audit calls, jobs (by lineage), and workflows into unified sessions."""
+    zh = lang != "en"
+    now = time.time() if now_epoch is None else now_epoch
+    formatted = [format_audit_entry(e, lang) for e in entries]
+
+    wf_ids = {str(w["id"]) for w in workflows}
+    job_map = {str(j["id"]): j for j in jobs}
+
+    # Resolve job parent chains safely with cycle guard
+    def _root_job_id(jid: str) -> str:
+        cur = jid
+        visited: set[str] = set()
+        while cur in job_map and cur not in visited:
+            visited.add(cur)
+            pid = str(job_map[cur].get("parent_job_id") or "")
+            if not pid or pid not in job_map:
+                break
+            cur = pid
+        return cur
+
+    job_chains: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for j in jobs:
+        job_chains[_root_job_id(str(j["id"]))].append(j)
+    for chain in job_chains.values():
+        chain.sort(key=lambda item: float(item.get("created_at") or 0.0))
+
+    wf_audits: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    job_audits: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    gui_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    direct_entries: list[dict[str, Any]] = []
+
+    for item in formatted:
+        wid = item["workflow_id"]
+        jid = item["job_id"]
+        if wid and wid in wf_ids:
+            wf_audits[wid].append(item)
+        elif jid and jid in job_map:
+            job_audits[_root_job_id(jid)].append(item)
+        elif item["session"]:
+            gui_groups[item["session"]].append(item)
+        else:
+            direct_entries.append(item)
+
+    sessions: list[dict[str, Any]] = []
+
+    # 1. Workflow sessions
+    for w in workflows:
+        wid = str(w["id"])
+        state = str(w.get("state") or "")
+        steps = w.get("steps") or []
+        non_ws = [s for s in steps if s.get("kind") != "workspace"]
+        done_n = sum(1 for s in non_ws if s.get("status") == "completed")
+        fail_n = sum(1 for s in non_ws if s.get("status") in ("failed", "cancelled"))
+        if state in ("failed", "cancelled") and fail_n == 0:
+            fail_n = 1
+        status = (
+            "active"
+            if state == "running"
+            else ("error" if state in ("failed", "cancelled") else "done")
+        )
+        created = float(w.get("created_at") or 0.0) or None
+        finished = float(w.get("finished_at") or 0.0) or None
+        last_ep = finished or created
+        audit_steps = sorted(wf_audits.get(wid, []), key=lambda x: x["ts_epoch"] or 0.0)
+        tr, same_day = _format_time_range(created, last_ep, day)
+        dur_ms = (
+            (finished - created) * 1000.0
+            if (created and finished and finished >= created)
+            else 0.0
+        )
+
+        last_st = non_ws[-1] if non_ws else None
+        spotlight_title = (
+            str(last_st.get("step_key") or "")
+            if last_st
+            else (w.get("name") or f"Workflow #{wid}")
+        )
+        spotlight_detail = str(
+            (last_st.get("error") or last_st.get("output_json") if last_st else None)
+            or w.get("error")
+            or w.get("result_json")
+            or ""
+        )
+        wf_ok_rate = (
+            round((len(non_ws) - fail_n) / len(non_ws) * 100)
+            if non_ws
+            else (0 if fail_n else 100)
+        )
+        sessions.append(
+            {
+                "id": f"wf:{wid}",
+                "raw_id": wid,
+                "kind": "workflow",
+                "kind_label": "工作流" if zh else "Workflow",
+                "title": str(w.get("name") or f"Workflow #{wid[:8]}"),
+                "status": status,
+                "status_raw": state,
+                "is_live": state == "running",
+                "summary": (
+                    f"{done_n}/{len(non_ws)} 步 · {w.get('mode', '')}"
+                    if zh
+                    else f"{done_n}/{len(non_ws)} steps · {w.get('mode', '')}"
+                ),
+                "step_count": len(non_ws),
+                "failed_count": fail_n,
+                "ok_rate": wf_ok_rate,
+                "start_epoch": created,
+                "last_epoch": last_ep,
+                "time_range": tr,
+                "same_day": same_day,
+                "total_duration_ms": dur_ms,
+                "context_chips": [str(w.get("mode") or "")],
+                "latest_step": {
+                    "time_str": _format_time_range(last_ep, last_ep, day)[0],
+                    "action_label": "工作流状态" if zh else "Workflow Step",
+                    "tool": "workflow.run",
+                    "summary": spotlight_title,
+                    "ok": status != "error",
+                    "error_headline": _clip(spotlight_detail, 140) if status == "error" else "",
+                    "result_snippet": _clip(spotlight_detail, 140) if status != "error" else "",
+                },
+                "workflow_data": w,
+                "audit_steps": audit_steps,
+                "steps": [],
+                "job_turns": [],
+            }
+        )
+
+    # 2. Agent Job sessions
+    for root_id, chain in job_chains.items():
+        latest = chain[-1]
+        state = str(latest.get("state") or "")
+        status = (
+            "active"
+            if state in ("running", "queued")
+            else ("error" if state in ("failed", "cancelled") else "done")
+        )
+        agent_lbl = (
+            f"profile:{latest['profile']}" if latest.get("profile") else str(latest["agent"])
+        )
+        title = f"{agent_lbl} · #{str(latest['id'])[:8]}"
+        audit_steps = sorted(job_audits.get(root_id, []), key=lambda x: x["ts_epoch"] or 0.0)
+        fail_n = sum(1 for t in chain if t.get("state") in ("failed", "cancelled")) + sum(
+            1 for a in audit_steps if not a["ok"]
+        )
+        total_steps = len(chain) + len(audit_steps)
+        start_ep = float(chain[0].get("created_at") or 0.0) or None
+        last_ep = (
+            float(
+                latest.get("finished_at")
+                or latest.get("started_at")
+                or latest.get("created_at")
+                or 0.0
+            )
+            or None
+        )
+        tr, same_day = _format_time_range(start_ep, last_ep, day)
+        dur_ms = 0.0
+        for turn in chain:
+            t0 = float(turn.get("started_at") or turn.get("created_at") or 0.0)
+            t1 = float(turn.get("finished_at") or 0.0)
+            if t0 and t1 >= t0:
+                dur_ms += (t1 - t0) * 1000.0
+
+        ctx: list[str] = [str(latest.get("mode") or "workspace_write")]
+        if latest.get("model"):
+            ctx.append(f"model:{latest['model']}")
+        if latest.get("branch"):
+            ctx.append(f"branch:{latest['branch']}")
+        if latest.get("session_id"):
+            ctx.append(f"sid:{latest['session_id']}")
+
+        latest_prompt = clean_prompt_preview(str(latest.get("prompt") or ""), 110)
+        latest_res = clean_prompt_preview(str(latest.get("result") or ""), 130)
+        latest_err = _clip(str(latest.get("error") or ""), 140)
+        job_ok_rate = (
+            round((total_steps - fail_n) / total_steps * 100) if total_steps else 100
+        )
+        sessions.append(
+            {
+                "id": f"job:{latest['id']}",
+                "raw_id": str(latest["id"]),
+                "all_job_ids": [str(t["id"]) for t in chain],
+                "kind": "job",
+                "kind_label": "Agent 会话" if zh else "Agent Job",
+                "title": title,
+                "status": status,
+                "status_raw": state,
+                "is_live": state in ("running", "queued"),
+                "summary": latest_prompt or "-",
+                "step_count": total_steps,
+                "failed_count": fail_n,
+                "ok_rate": job_ok_rate,
+                "start_epoch": start_ep,
+                "last_epoch": last_ep,
+                "time_range": tr,
+                "same_day": same_day,
+                "total_duration_ms": dur_ms,
+                "context_chips": ctx[:4],
+                "latest_step": {
+                    "time_str": _format_time_range(last_ep, last_ep, day)[0],
+                    "action_label": f"{agent_lbl} ({state})",
+                    "tool": f"job.{latest['agent']}",
+                    "summary": latest_prompt,
+                    "ok": status != "error",
+                    "error_headline": latest_err,
+                    "result_snippet": latest_res,
+                },
+                "job_turns": chain,
+                "audit_steps": audit_steps,
+                "steps": [],
+                "workflow_data": None,
+            }
+        )
+
+    # 3. GUI / Named tool sessions
+    for sname, raw_steps in gui_groups.items():
+        steps = sorted(raw_steps, key=lambda x: x["ts_epoch"] or 0.0)
+        fail_n = sum(1 for st in steps if not st["ok"])
+        start_ep = steps[0]["ts_epoch"]
+        last_ep = steps[-1]["ts_epoch"]
+        is_live = last_ep is not None and (now - last_ep) <= 180
+        status = "active" if is_live else ("error" if fail_n > 0 else "done")
+        tr, same_day = _format_time_range(start_ep, last_ep, day)
+        dur_ms = sum(float(st["duration_ms"] or 0.0) for st in steps)
+        latest = steps[-1]
+        sessions.append(
+            {
+                "id": f"gui:{sname}",
+                "raw_id": sname,
+                "kind": "gui_session",
+                "kind_label": "GUI 会话" if zh else "GUI Session",
+                "title": sname,
+                "status": status,
+                "status_raw": "live" if is_live else ("error" if fail_n else "idle"),
+                "is_live": is_live,
+                "summary": _summarize_audit_steps(steps, lang, include_app=True),
+                "step_count": len(steps),
+                "failed_count": fail_n,
+                "ok_rate": round((len(steps) - fail_n) / len(steps) * 100) if steps else 100,
+                "start_epoch": start_ep,
+                "last_epoch": last_ep,
+                "time_range": tr,
+                "same_day": same_day,
+                "total_duration_ms": dur_ms,
+                "context_chips": _extract_context_chips(steps),
+                "latest_step": {
+                    "time_str": latest["time_str"],
+                    "action_label": latest["action_label"],
+                    "tool": latest["tool"],
+                    "summary": latest["summary"],
+                    "ok": latest["ok"],
+                    "error_headline": latest["error_headline"],
+                    "result_snippet": "",
+                },
+                "steps": steps,
+                "job_turns": [],
+                "audit_steps": [],
+                "workflow_data": None,
+            }
+        )
+
+    # 4. Direct operation bursts (unscoped audit calls clustered by >= 5 min gap)
+    if direct_entries:
+        chrono = sorted(direct_entries, key=lambda x: x["ts_epoch"] or 0.0)
+        bursts: list[list[dict[str, Any]]] = [[chrono[0]]]
+        for item in chrono[1:]:
+            prev_ep = bursts[-1][-1]["ts_epoch"]
+            cur_ep = item["ts_epoch"]
+            if prev_ep is not None and cur_ep is not None and (cur_ep - prev_ep) >= 300:
+                bursts.append([item])
+            else:
+                bursts[-1].append(item)
+
+        for idx, b_steps in enumerate(bursts, start=1):
+            fail_n = sum(1 for st in b_steps if not st["ok"])
+            start_ep = b_steps[0]["ts_epoch"]
+            last_ep = b_steps[-1]["ts_epoch"]
+            is_live = last_ep is not None and (now - last_ep) <= 180
+            status = "active" if is_live else ("error" if fail_n > 0 else "done")
+            tr, same_day = _format_time_range(start_ep, last_ep, day)
+            start_hm = b_steps[0]["time_str"][:5] if b_steps[0]["time_str"] != "-" else f"#{idx}"
+            dur_ms = sum(float(st["duration_ms"] or 0.0) for st in b_steps)
+            latest = b_steps[-1]
+            sessions.append(
+                {
+                    "id": f"burst:{idx}",
+                    "raw_id": f"burst-{idx}",
+                    "kind": "direct_burst",
+                    "kind_label": "直连批次" if zh else "Direct Burst",
+                    "title": (f"直连操作 · {start_hm}" if zh else f"Direct Calls · {start_hm}"),
+                    "status": status,
+                    "status_raw": "live" if is_live else ("error" if fail_n else "idle"),
+                    "is_live": is_live,
+                    "summary": _summarize_audit_steps(b_steps, lang, include_app=False),
+                    "step_count": len(b_steps),
+                    "failed_count": fail_n,
+                    "ok_rate": round((len(b_steps) - fail_n) / len(b_steps) * 100),
+                    "start_epoch": start_ep,
+                    "last_epoch": last_ep,
+                    "time_range": tr,
+                    "same_day": same_day,
+                    "total_duration_ms": dur_ms,
+                    "context_chips": _extract_context_chips(b_steps),
+                    "latest_step": {
+                        "time_str": latest["time_str"],
+                        "action_label": latest["action_label"],
+                        "tool": latest["tool"],
+                        "summary": latest["summary"],
+                        "ok": latest["ok"],
+                        "error_headline": latest["error_headline"],
+                        "result_snippet": "",
+                    },
+                    "steps": b_steps,
+                    "job_turns": [],
+                    "audit_steps": [],
+                    "workflow_data": None,
+                }
+            )
+
+    sessions.sort(
+        key=lambda s: (1 if s["status"] == "active" else 0, s["last_epoch"] or 0.0),
+        reverse=True,
+    )
+    return sessions
+

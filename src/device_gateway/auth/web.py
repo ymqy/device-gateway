@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime
 from html import escape
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import anyio
 from mcp.server import MCPServer
@@ -26,9 +26,35 @@ _COOKIE_NAME = "dg_audit_sess"
 _LANG_COOKIE = "dg_lang"
 _COOKIE_TTL = 12 * 3600
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_PROXY_HEADERS = (
+    "cf-connecting-ip",
+    "x-forwarded-for",
+    "forwarded",
+    "x-real-ip",
+    "cf-ray",
+    "cf-visitor",
+)
 
-SnapshotFn = Callable[[str], Awaitable[dict[str, Any]]]
+SnapshotFn = Callable[..., Awaitable[dict[str, Any]]]
 ActionFn = Callable[[str, Any, str], Awaitable[tuple[str, str]]]
+
+
+def is_local_request(request: Request) -> bool:
+    """Fail-closed check that the HTTP request came directly from loopback without proxy hops."""
+    client_host = (request.client.host if request.client else "").strip().lower()
+    if client_host not in _LOOPBACK_HOSTS:
+        return False
+    if any(h in request.headers for h in _PROXY_HEADERS):
+        return False
+    if host_hdr := request.headers.get("host", "").strip():
+        try:
+            hostname = (urlparse(f"http://{host_hdr}").hostname or "").strip().lower()
+        except ValueError:
+            return False
+        if hostname not in _LOOPBACK_HOSTS:
+            return False
+    return True
 
 
 def _resolve_lang(request: Request) -> str:
@@ -251,7 +277,15 @@ def register_audit_route(
             return _maybe_set_lang_cookie(resp, request, lang)
 
         day = _safe_day(request.query_params.get("day"))
-        snapshot = await get_snapshot(day)
+        raw_limit = request.query_params.get("limit")
+        try:
+            audit_limit = max(50, min(5000, int(raw_limit))) if raw_limit else 500
+        except ValueError:
+            audit_limit = 500
+        try:
+            snapshot = await get_snapshot(day, is_local_request(request), audit_limit)
+        except TypeError:
+            snapshot = await get_snapshot(day, is_local_request(request))
         html = render_audit_dashboard(
             snapshot,
             day=day,

@@ -16,7 +16,7 @@ from mcp.server.subscriptions import InMemorySubscriptionBus, ToolsListChanged
 from mcp.types import ToolAnnotations
 from pydantic import ValidationError
 
-from ..core import json_tool_result
+from ..core import json_tool_result, normalize_tool_annotations, sanitize_tool_parameters
 from ..mounts.manager import MountManager
 
 
@@ -42,39 +42,7 @@ def _bind(fn: Callable[..., Any], *bound_args: Any) -> Callable[..., Any]:
     return bound
 
 
-def _sanitize_tool_parameters(schema: dict[str, Any]) -> dict[str, Any]:
-    """Simplify Pydantic `T | None` and free-form `object` schemas for Gemini compatibility."""
-    out = dict(schema)
-    props = out.get("properties")
-    if not isinstance(props, dict):
-        return out
-    required = set(out.get("required") or ())
-    cleaned: dict[str, Any] = {}
-    for name, raw_prop in props.items():
-        if not isinstance(raw_prop, dict):
-            cleaned[name] = raw_prop
-            continue
-        prop = dict(raw_prop)
-        any_of = prop.get("anyOf")
-        if name not in required and isinstance(any_of, list) and len(any_of) == 2:
-            non_null = [b for b in any_of if b != {"type": "null"} and isinstance(b, dict)]
-            if len(non_null) == 1 and {"type": "null"} in any_of:
-                merged = dict(non_null[0])
-                for meta_key in ("title", "description"):
-                    if meta_key in prop and meta_key not in merged:
-                        merged[meta_key] = prop[meta_key]
-                if prop.get("default") is not None and "default" not in merged:
-                    merged["default"] = prop["default"]
-                prop = merged
-        if (
-            prop.get("type") == "object"
-            and "properties" not in prop
-            and prop.get("additionalProperties") is True
-        ):
-            prop.pop("additionalProperties", None)
-        cleaned[name] = prop
-    out["properties"] = cleaned
-    return out
+_sanitize_tool_parameters = sanitize_tool_parameters
 
 
 class _OwnerTokenVerifier(TokenVerifier):
@@ -116,7 +84,7 @@ class GatewayMCPServer(MCPServer[None]):
             name=name,
             title=title,
             description=description,
-            annotations=annotations,
+            annotations=normalize_tool_annotations(annotations),
             structured_output=False,
         )
         if reg := self._tool_manager.get_tool(name):
