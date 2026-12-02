@@ -86,6 +86,21 @@ CREATE TABLE IF NOT EXISTS workflow_steps (
   updated_at REAL NOT NULL,
   PRIMARY KEY (run_id, step_key)
 );
+CREATE TABLE IF NOT EXISTS file_snapshots (
+  id TEXT PRIMARY KEY,
+  op TEXT NOT NULL,
+  path TEXT NOT NULL,
+  existed INTEGER NOT NULL,
+  blob_sha256 TEXT,
+  file_mode INTEGER,
+  size_bytes INTEGER,
+  trash_path TEXT,
+  job_id TEXT,
+  created_at REAL NOT NULL,
+  restored_at REAL
+);
+CREATE INDEX IF NOT EXISTS file_snapshots_path ON file_snapshots (path, created_at DESC);
+CREATE INDEX IF NOT EXISTS file_snapshots_created ON file_snapshots (created_at DESC);
 """
 
 _JOB_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -103,6 +118,7 @@ _JOB_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("extra_args", "TEXT"),
     ("error_kind", "TEXT"),
     ("hint", "TEXT"),
+    ("git_snapshot_ref", "TEXT"),
 )
 
 _JOB_INSERT_COLS = (
@@ -122,6 +138,7 @@ _JOB_INSERT_COLS = (
     "output_schema",
     "effort",
     "extra_args",
+    "git_snapshot_ref",
     "log_path",
     "created_at",
 )
@@ -367,6 +384,62 @@ class GatewayDB:
             self._purge_oauth_conn(conn, ts)
             return revoked
 
+    def oauth_summary(self, now: float | None = None) -> dict[str, Any]:
+        """Return read-only active token counts and registered client names (no secrets)."""
+        ts = time.time() if now is None else now
+        with self._tx() as conn:
+            active_access = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM oauth_records"
+                    " WHERE kind = 'access' AND (expires_at IS NULL OR expires_at >= ?)",
+                    (ts,),
+                ).fetchone()[0]
+            )
+            active_refresh = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM oauth_records"
+                    " WHERE kind = 'refresh' AND (expires_at IS NULL OR expires_at >= ?)",
+                    (ts,),
+                ).fetchone()[0]
+            )
+            active_cids = {
+                str(r["client_id"])
+                for r in conn.execute(
+                    "SELECT DISTINCT client_id FROM oauth_records"
+                    " WHERE kind IN ('access', 'refresh')"
+                    " AND (expires_at IS NULL OR expires_at >= ?)",
+                    (ts,),
+                ).fetchall()
+            }
+            client_rows = conn.execute(
+                "SELECT client_id, payload FROM oauth_records"
+                " WHERE kind = 'client' ORDER BY created_at DESC, rowid DESC"
+            ).fetchall()
+
+        active_names: list[str] = []
+        recent_names: list[str] = []
+        seen: set[str] = set()
+        for row in client_rows:
+            cid = str(row["client_id"])
+            name = ""
+            with contextlib.suppress(ValueError, TypeError):
+                payload = json.loads(row["payload"])
+                if isinstance(payload, dict):
+                    name = str(payload.get("client_name") or "").strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            if cid in active_cids:
+                active_names.append(name)
+            else:
+                recent_names.append(name)
+        clients = (active_names + recent_names)[:6]
+        return {
+            "active_access": active_access,
+            "active_refresh": active_refresh,
+            "clients": clients,
+        }
+
     # --- Jobs -----------------------------------------------------------------------
 
     def insert_job(self, job: dict[str, Any]) -> None:
@@ -480,3 +553,55 @@ class GatewayDB:
                 "   updated_at = excluded.updated_at",
                 (run_id, step_key, kind, status, job_id, output_json, error, now),
             )
+
+    # --- File snapshots -------------------------------------------------------------
+
+    def insert_snapshot(self, snap: dict[str, Any]) -> None:
+        cols = (
+            "id",
+            "op",
+            "path",
+            "existed",
+            "blob_sha256",
+            "file_mode",
+            "size_bytes",
+            "trash_path",
+            "job_id",
+            "created_at",
+        )
+        present = tuple(c for c in cols if c in snap)
+        with self._tx() as conn:
+            conn.execute(
+                f"INSERT INTO file_snapshots ({', '.join(present)})"  # noqa: S608
+                f" VALUES ({', '.join('?' * len(present))})",
+                tuple(snap[c] for c in present),
+            )
+
+    def get_snapshot(self, snapshot_id: str) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM file_snapshots WHERE id = ?", (snapshot_id,))
+
+    def latest_snapshot_for_path(self, path: str) -> dict[str, Any] | None:
+        return self._one(
+            "SELECT * FROM file_snapshots WHERE path = ? AND restored_at IS NULL"
+            " ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (path,),
+        )
+
+    def recent_snapshots(self, limit: int = 50) -> list[dict[str, Any]]:
+        return self._rows(
+            "SELECT * FROM file_snapshots ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (limit,),
+        )
+
+    def mark_snapshot_restored(self, snapshot_id: str, *, restored_at: float | None = None) -> None:
+        ts = time.time() if restored_at is None else restored_at
+        self._update_fields("file_snapshots", "id", snapshot_id, {"restored_at": ts})
+
+    def prune_snapshots(self, cutoff: float) -> set[str]:
+        """Delete snapshots older than `cutoff`; return blob hashes still referenced."""
+        with self._tx() as conn:
+            conn.execute("DELETE FROM file_snapshots WHERE created_at < ?", (cutoff,))
+            rows = conn.execute(
+                "SELECT DISTINCT blob_sha256 FROM file_snapshots WHERE blob_sha256 IS NOT NULL"
+            ).fetchall()
+        return {str(r["blob_sha256"]) for r in rows if r["blob_sha256"]}

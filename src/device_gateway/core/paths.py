@@ -80,6 +80,18 @@ def worktrees_dir() -> Path:
     return dg_home() / "worktrees"
 
 
+def snapshots_dir() -> Path:
+    return dg_home() / "snapshots"
+
+
+def snapshot_blobs_dir() -> Path:
+    return snapshots_dir() / "blobs"
+
+
+def snapshot_trash_dir() -> Path:
+    return snapshots_dir() / "trash"
+
+
 def ensure_dirs() -> None:
     for d in (
         dg_home(),
@@ -91,5 +103,8 @@ def ensure_dirs() -> None:
         agents_dir(),
         workflows_dir(),
         worktrees_dir(),
+        snapshots_dir(),
+        snapshot_blobs_dir(),
+        snapshot_trash_dir(),
     ):
         d.mkdir(parents=True, exist_ok=True)

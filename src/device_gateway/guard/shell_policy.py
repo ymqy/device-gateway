@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import secrets
 import shlex
 import shutil
+import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -161,6 +164,26 @@ def _targets_protected(args: list[str]) -> bool:
     return False
 
 
+def _targets_red_or_anchor(args: list[str]) -> bool:
+    for a in _non_flag_args(args):
+        if not a or (not a.startswith("/") and not a.startswith("~")):
+            continue
+        has_glob = any(c in a for c in "*?[")
+        p = Path(os.path.expanduser(a))
+        while any(c in p.name for c in "*?[") and p != p.parent:
+            p = p.parent
+        if any(c in str(p) for c in "*?["):
+            continue
+        if has_glob:
+            resolved = fs_guard.resolve_target_path(str(p), follow_leaf=False)
+            zone, _ = fs_guard.classify_path(resolved)
+            if zone in (fs_guard.Zone.SECRET, fs_guard.Zone.RED):
+                return True
+        elif fs_guard.check_delete_target(str(p), check_disk_state=False) is not None:
+            return True
+    return False
+
+
 Rule = tuple[str, Callable[[str, list[str]], bool], str, str]
 
 _DENY_TABLE: tuple[Rule, ...] = (
@@ -204,6 +227,18 @@ _DENY_TABLE: tuple[Rule, ...] = (
     ("protected path", lambda c, a: c in ("rm", "chmod", "chown") and _targets_protected(a),
      "mutating gateway state or credential directories (~/.ssh, ~/.cloudflared) is forbidden",
      "Keep operations outside credential and gateway state directories."),
+    ("hard delete", lambda c, _: c in ("unlink", "srm", "shred"),
+     "unlink/srm/shred permanently deletes files and bypasses the Trash shim",
+     "Use `rm <path>` so deleted items move safely to macOS Trash."),
+    ("find -delete", lambda c, a: c == "find" and "-delete" in a,
+     "find -delete permanently deletes files and bypasses the Trash shim",
+     "Use `find ... -print0 | xargs -0 rm` so deleted items move safely to macOS Trash."),
+    ("git reset --hard", lambda c, a: c == "git" and "reset" in a and "--hard" in a,
+     "git reset --hard permanently discards uncommitted changes",
+     "Use `git stash push -u` or `git switch` instead."),
+    ("rm red zone", lambda c, a: c == "rm" and _targets_red_or_anchor(a),
+     "deleting inside red zones, workspace anchors, or git repo roots is forbidden",
+     "Delete specific files/subdirs inside ~/Desktop, ~/Downloads, ~/dev, or /tmp instead."),
 )
 
 
@@ -279,6 +314,7 @@ def _filter_rm_args(args: list[str]) -> list[str]:
 def shell_env(policy: PolicyConfig) -> dict[str, str]:
     """Environment for spawned shells: `os.environ` copy + rm-shim PATH prepend."""
     env = os.environ.copy()
+    env["DG_RM_MAX_FILES"] = str(policy.maxRmBatchFiles)
     if policy.rewriteRmToTrash and shutil.which("trash") is not None:
         shim_dir = str(ensure_rm_shim().parent)
         env["PATH"] = f"{shim_dir}{os.pathsep}{env['PATH']}" if env.get("PATH") else shim_dir
@@ -300,35 +336,225 @@ def ensure_rm_shim() -> Path:
     return shim
 
 
+def _count_yellow_files(target: Path, limit: int) -> int:
+    if not os.path.lexists(target):
+        return 0
+    zone, _ = fs_guard.classify_path(target)
+    if zone == fs_guard.Zone.GREEN:
+        return 0
+    if target.is_symlink() or not target.is_dir():
+        return 1
+    count = 0
+    for _root, dirs, files in os.walk(target, followlinks=False):
+        dirs[:] = [d for d in dirs if d not in fs_guard.CACHE_DIR_NAMES]
+        count += len(files)
+        if count > limit:
+            return count
+    return count
+
+
+def _parse_rm_args(
+    argv: list[str],
+) -> tuple[bool, bool, bool, bool, bool, list[str], str | None]:
+    """Parse standard POSIX `rm` flags: `(force, recursive, dir_only, verbose, help, ops, err)`."""
+    force = recursive = dir_only = verbose = help_req = False
+    operands: list[str] = []
+    after_dd = False
+    for arg in argv:
+        if after_dd or arg == "-" or not arg.startswith("-"):
+            operands.append(arg)
+            continue
+        if arg == "--":
+            after_dd = True
+            continue
+        if arg.startswith("--"):
+            if arg == "--force":
+                force = True
+            elif arg == "--recursive":
+                recursive = True
+            elif arg == "--dir":
+                dir_only = True
+            elif arg == "--verbose":
+                verbose = True
+            elif arg == "--help":
+                help_req = True
+            else:
+                return (
+                    force,
+                    recursive,
+                    dir_only,
+                    verbose,
+                    help_req,
+                    operands,
+                    f"rm: illegal option {arg}",
+                )
+            continue
+        for ch in arg[1:]:
+            if ch == "f":
+                force = True
+            elif ch in ("r", "R"):
+                recursive = True
+            elif ch == "d":
+                dir_only = True
+            elif ch == "v":
+                verbose = True
+            elif ch == "h":
+                help_req = True
+            elif ch in ("i", "I", "P", "W"):
+                continue
+            else:
+                return (
+                    force,
+                    recursive,
+                    dir_only,
+                    verbose,
+                    help_req,
+                    operands,
+                    f"rm: illegal option -- {ch}",
+                )
+    return force, recursive, dir_only, verbose, help_req, operands, None
+
+
+def _move_to_vault(target: Path) -> Path:
+    vault = paths.snapshot_trash_dir()
+    vault.mkdir(parents=True, exist_ok=True)
+    dest = vault / f"{secrets.token_hex(4)}_{target.name}"
+    if target.is_symlink():
+        try:
+            os.rename(target, dest)
+        except OSError:
+            os.symlink(os.readlink(target), dest)
+            target.unlink()
+        return dest
+    shutil.move(str(target), str(dest))
+    return dest
+
+
+def _move_one_recoverable(
+    target: Path, *, trash_bin: str | None, trash_dir: Path, verbose: bool
+) -> Path | None:
+    if trash_bin:
+        before: set[str] = set()
+        with contextlib.suppress(OSError):
+            if trash_dir.is_dir():
+                before = set(os.listdir(trash_dir))
+        args = [trash_bin, *(["-v"] if verbose else []), str(target)]
+        res = subprocess.run(args, capture_output=not verbose, check=False)  # noqa: S603
+        if res.returncode == 0:
+            after: list[str] = []
+            with contextlib.suppress(OSError):
+                if trash_dir.is_dir():
+                    after = sorted(set(os.listdir(trash_dir)) - before)
+            match = next((n for n in after if n == target.name), None)
+            if match is None:
+                match = next((n for n in after if n.startswith(target.stem)), None)
+            cand = (trash_dir / match) if match else (trash_dir / target.name)
+            return cand if os.path.lexists(cand) else None
+
+    dest = _move_to_vault(target)
+    if verbose:
+        sys.stdout.write(f"{dest}\n")
+    return dest
+
+
+def _record_trashed_moves(moves: list[tuple[Path, Path | None]]) -> None:
+    if not moves or not paths.gateway_db().exists():
+        return
+    from ..core.db import GatewayDB
+    from .snapshots import SnapshotStore
+
+    with contextlib.suppress(Exception):
+        db = GatewayDB(paths.gateway_db())
+        try:
+            store = SnapshotStore(db)
+            for orig, dest in moves:
+                store.record_trash_move(orig, dest)
+        finally:
+            db.close()
+
+
 def rm_shim_main() -> None:
-    """Runtime `PATH`-prepended `rm` entrypoint: enforces deny table, runs `trash`."""
+    """Runtime POSIX `rm` adapter: enforces 4-zone & batch guards with dual-tier Trash recovery."""
+    force, recursive, dir_only, verbose, help_req, operands, flag_err = _parse_rm_args(sys.argv[1:])
+    if help_req:
+        sys.stdout.write("usage: rm [-f | -i] [-dPRrvW] file ...\n")
+        sys.exit(0)
+    if flag_err:
+        sys.stderr.write(f"{flag_err}\n")
+        sys.exit(2)
+    if not operands:
+        sys.exit(0 if force else 1)
+
+    cwd = Path.cwd()
+    validated: list[tuple[str, Path]] = []
+    for raw in operands:
+        if not raw:
+            continue
+        target = fs_guard.resolve_target_path(raw, base=cwd, follow_leaf=False)
+        if (
+            _is_root_path(raw)
+            or _is_root_path(str(target))
+            or fs_guard.is_protected_path(target) is not None
+        ):
+            sys.stderr.write("rm denied by policy on protected/root path\n")
+            sys.exit(1)
+        if violation := fs_guard.check_delete_target(raw, cwd=cwd, check_disk_state=True):
+            sys.stderr.write(f"rm denied ({violation[0]}): {violation[1]}\n")
+            sys.exit(1)
+        validated.append((raw, target))
+
+    exit_code = 0
+    to_move: list[Path] = []
+    for raw, target in validated:
+        if not os.path.lexists(target):
+            if not force:
+                sys.stderr.write(f"rm: {raw}: No such file or directory\n")
+                exit_code = 1
+            continue
+        if target.is_dir() and not target.is_symlink() and not recursive:
+            if dir_only:
+                if os.listdir(target):
+                    sys.stderr.write(f"rm: {raw}: Directory not empty\n")
+                    exit_code = 1
+                    continue
+            else:
+                sys.stderr.write(f"rm: {raw}: is a directory\n")
+                exit_code = 1
+                continue
+        to_move.append(target)
+
+    try:
+        max_files = max(1, int(os.environ.get("DG_RM_MAX_FILES", "20")))
+    except ValueError:
+        max_files = 20
+    total_files = 0
+    for target in to_move:
+        total_files += _count_yellow_files(target, max_files)
+        if total_files > max_files:
+            sys.stderr.write(
+                f"rm blocked (batch limit): targets > {max_files} non-cache files; "
+                "delete in smaller batches or raise policy.maxRmBatchFiles\n"
+            )
+            sys.exit(1)
+
+    if not to_move:
+        sys.exit(exit_code)
+
     shim_dir = str(paths.rm_shim_path().parent)
     search_path = os.pathsep.join(
         p for p in os.environ.get("PATH", "").split(os.pathsep) if p and p != shim_dir
     )
     trash_bin = shutil.which("trash", path=search_path)
-    if not trash_bin:
-        sys.stderr.write("rm blocked: trash CLI not found on PATH\n")
-        sys.exit(127)
-    args = sys.argv[1:]
-    for a in _non_flag_args(args):
-        if not a:
-            continue
-        resolved = Path(os.path.realpath(os.path.expanduser(a)))
-        if (
-            _is_root_path(a)
-            or _is_root_path(str(resolved))
-            or fs_guard.is_protected_path(resolved) is not None
-        ):
-            sys.stderr.write("rm denied by policy on protected/root path\n")
-            sys.exit(1)
-    if any(rule[1]("rm", args) for rule in _DENY_TABLE):
-        sys.stderr.write("rm denied by policy on protected/root path\n")
-        sys.exit(1)
-    clean = _filter_rm_args(args)
-    if not clean:
-        sys.exit(0)
-    os.execv(trash_bin, [trash_bin, *clean])
+    trash_dir = Path.home() / ".Trash"
+
+    moves: list[tuple[Path, Path | None]] = []
+    for target in to_move:
+        dest = _move_one_recoverable(
+            target, trash_bin=trash_bin, trash_dir=trash_dir, verbose=verbose
+        )
+        moves.append((target, dest))
+    _record_trashed_moves(moves)
+    sys.exit(exit_code)
 
 
 def evaluate(

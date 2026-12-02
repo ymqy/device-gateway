@@ -21,6 +21,7 @@ DEFAULT_AGENT_TEMPLATES: dict[str, str] = {
     "claude": "claude -p {prompt}",
 }
 DEFAULT_SKILLS_DIRS: tuple[str, ...] = ("~/.agents/skills",)
+DEFAULT_RULES_FILES: tuple[str, ...] = ("~/.agents/AGENTS.md",)
 DEFAULT_GUI_TOOLS: tuple[str, ...] = (
     "list_apps",
     "list_windows",
@@ -90,6 +91,8 @@ class PolicyConfig(BaseModel):
     model_config = _CFG
     deny: list[str] = Field(default_factory=list)
     rewriteRmToTrash: bool = True
+    maxRmBatchFiles: int = Field(default=20, ge=1, le=5000)
+    snapshotRetentionDays: int = Field(default=30, ge=1, le=365)
 
 
 class Config(BaseModel):
@@ -103,6 +106,7 @@ class Config(BaseModel):
     roots: list[str] = Field(default_factory=list)
     agents: dict[str, str] = Field(default_factory=dict)
     skillsDirs: list[str] = Field(default_factory=list)
+    rulesFiles: list[str] = Field(default_factory=list)
     mounts: dict[str, MountConfig] = Field(default_factory=dict)
     jobs: JobsConfig = Field(default_factory=JobsConfig)
     policy: PolicyConfig = Field(default_factory=PolicyConfig)
@@ -151,6 +155,9 @@ class Config(BaseModel):
     def resolved_skills_dirs(self) -> list[str]:
         return [os.path.expanduser(d) for d in (self.skillsDirs or DEFAULT_SKILLS_DIRS)]
 
+    def resolved_rules_files(self) -> list[str]:
+        return [os.path.expanduser(p) for p in (self.rulesFiles or DEFAULT_RULES_FILES)]
+
 
 def default_init_config(path_secret: str) -> dict[str, Any]:
     cfg = Config()
@@ -164,6 +171,7 @@ def default_init_config(path_secret: str) -> dict[str, Any]:
         "roots": list(cfg.roots),
         "agents": dict(DEFAULT_AGENT_TEMPLATES),
         "skillsDirs": list(DEFAULT_SKILLS_DIRS),
+        "rulesFiles": list(DEFAULT_RULES_FILES),
         "jobs": {"maxConcurrent": cfg.jobs.maxConcurrent},
         "mounts": {
             "gui": {
