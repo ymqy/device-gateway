@@ -30,6 +30,7 @@ _WRAPPER_C = """\
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -48,6 +49,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: DeviceGateway <executable> [args...]\\n");
         return 2;
     }
+    int arg_off = 1;
+    if (strcmp(argv[1], "--exec-wait") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "usage: DeviceGateway --exec-wait <executable> [args...]\\n");
+            return 2;
+        }
+        arg_off = 2;
+    }
     struct sigaction sa;
     sa.sa_handler = forward_sig;
     sigemptyset(&sa.sa_mask);
@@ -57,7 +66,7 @@ int main(int argc, char **argv) {
     sigaction(SIGHUP, &sa, NULL);
 
     pid_t child = -1;
-    int rc = posix_spawn(&child, argv[1], NULL, NULL, &argv[1], environ);
+    int rc = posix_spawn(&child, argv[arg_off], NULL, NULL, &argv[arg_off], environ);
     if (rc != 0) {
         errno = rc;
         perror("posix_spawn");
@@ -171,6 +180,11 @@ def _register_launch_services(bundle: Path, *, unregister: bool = False) -> None
         )
 
 
+def _has_menubar_bundle(bundle: Path | None = None) -> bool:
+    target = bundle or app_bundle_path()
+    return (target / "Contents" / "Resources" / "gateway" / "pyproject.toml").is_file()
+
+
 def ensure_app_bundle() -> Path:
     """Create or reuse ~/Applications/DeviceGateway.app with a stable ad-hoc signature."""
     bundle = app_bundle_path()
@@ -178,10 +192,38 @@ def ensure_app_bundle() -> Path:
     info_path = contents / "Info.plist"
     exe_path = contents / "MacOS" / APP_NAME
     stamp_path = contents / "Resources" / "build.sha256"
+    codesign = _tool_path("codesign")
+
+    # Preserve an existing valid Swift Menu Bar DeviceGateway.app bundle untouched.
+    if exe_path.is_file() and info_path.is_file() and _has_menubar_bundle(bundle):
+        verify = subprocess.run(  # noqa: S603
+            [codesign, "--verify", "--deep", "--strict", str(bundle)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if verify.returncode == 0:
+            _register_launch_services(bundle)
+            return bundle
+
+    build_script = repo_root() / "scripts" / "build-app.sh"
+    if not str(bundle).startswith(_TMP_PREFIXES) and build_script.is_file():
+        built = subprocess.run(  # noqa: S603
+            [str(build_script), "--bundle-out", str(bundle), "--no-dmg", "--no-install"],
+            text=True,
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        if built.returncode == 0:
+            _register_launch_services(bundle)
+            return bundle
+        detail = (built.stderr or built.stdout).strip()
+        raise LaunchdError(f"failed to build {APP_NAME}.app via build-app.sh: {detail}")
 
     info_bytes = plistlib.dumps(render_app_info_plist(), fmt=plistlib.FMT_XML)
     stamp = hashlib.sha256(info_bytes + b"\0" + _WRAPPER_C.encode("utf-8")).hexdigest()
-    codesign = _tool_path("codesign")
 
     if (
         exe_path.is_file()
@@ -234,19 +276,25 @@ def ensure_app_bundle() -> Path:
 
 
 def render_plist(port: int | None = None) -> dict[str, Any]:
-    args = [
-        str(app_executable_path()),
-        dg_path(),
-        "serve",
-        *(["--port", str(port)] if port is not None else []),
-    ]
+    if _has_menubar_bundle():
+        args = [
+            str(app_executable_path()),
+            *(["--port", str(port)] if port is not None else []),
+        ]
+    else:
+        args = [
+            str(app_executable_path()),
+            dg_path(),
+            "serve",
+            *(["--port", str(port)] if port is not None else []),
+        ]
     return {
         "Label": LABEL,
         "AssociatedBundleIdentifiers": [LABEL],
         "ProgramArguments": args,
         "WorkingDirectory": str(repo_root()),
         "RunAtLoad": True,
-        "KeepAlive": True,
+        "KeepAlive": {"SuccessfulExit": False},
         "ThrottleInterval": THROTTLE_INTERVAL,
         "StandardOutPath": str(logs_dir() / "dg-server.out.log"),
         "StandardErrorPath": str(logs_dir() / "dg-server.err.log"),
