@@ -43,10 +43,10 @@ uv run pytest -q && uv run ruff check
 | :--- | :--- | :--- |
 | `device.info` | Device name, macOS version, uptime, disk, mount statuses, installed skills | read-only |
 | `shell.exec` | Policy-gated bash command (default 60s timeout; `rm` routed via PATH shim to macOS Trash with Red/Yellow/Green zones & batch limit; hard-delete bypasses denied) | destructiveHint |
-| `fs.read` | Read UTF-8 file (full-disk read-only when `roots` is empty; `offset < 0` tails from EOF; credential/keychain dirs always off-limits) | read-only |
-| `fs.write` / `fs.edit` | Write/append file with automatic SHA-256 pre-write snapshot; `fs.edit` surgically replaces unique `old_text` → `new_text` | destructiveHint |
+| `fs.read` | Read UTF-8 file(s) (full-disk read-only when `roots` is empty; `offset < 0` tails from EOF, `start_line`/`end_line` slices lines, `paths` batch-reads; credential/keychain dirs always off-limits) | read-only |
+| `fs.write` / `fs.edit` | Write/append file with automatic SHA-256 pre-write snapshot; `fs.edit` surgically replaces unique `old_text` → `new_text` with indentation-adaptive fallback | destructiveHint |
 | `fs.undo` | Restore a file or trashed item to its pre-change snapshot (new files move to Trash) | non-destructive |
-| `fs.list` / `fs.search` | Directory listing; ripgrep/grep regex search excluding credential dirs | read-only |
+| `fs.list` / `fs.search` | Directory listing (optional `depth` recursive tree skipping `.git`/cache/credential dirs); ripgrep/grep regex search excluding credential dirs | read-only |
 | `mount.tools` / `mount.call` | Inspect all mounted MCP tools (including unpinned/advanced tools) & call any mounted tool over the shared backend | `tools`=read-only, `call`=destructive |
 | `job.start` | Start async job (`agent="shell"` policy-gated shell, `codex`/`opencode`/`claude`, profile, or template; `mode`, `model`, `effort` model-native passthrough, `worktree`, `resume_job_id`, `request_id`, `output_schema`; auto-pins Git `refs/dg-snapshots/<job_id>`) | destructiveHint |
 | `job.wait` | Wait (≤ 45s) for 1..16 jobs and return `{result, session_id, branch}` | read-only |

@@ -20,9 +20,12 @@ from ..guard import fs_guard
 from ..guard.snapshots import SnapshotStore
 
 MAX_READ_BYTES = 262144
+MAX_BATCH_FILES = 20
 MAX_LIST_ENTRIES = 2000
+MAX_TREE_DEPTH = 4
 SEARCH_TIMEOUT = 30
 _RG_CANDIDATES = ("/opt/homebrew/bin/rg", "/usr/local/bin/rg")
+_SKIP_TREE_DIRS = fs_guard.CACHE_DIR_NAMES | {".git"}
 
 
 def _err(error: str, hint: str = "") -> dict[str, Any]:
@@ -50,8 +53,66 @@ def _resolve_existing_file(
     return resolved, None
 
 
-def fs_read(
-    cfg: Config, path: str, max_bytes: int = MAX_READ_BYTES, offset: int = 0
+def _read_lines_slice(
+    resolved: Path, size: int, cap: int, start_line: int | None, end_line: int | None
+) -> dict[str, Any]:
+    try:
+        s_line = 1 if start_line is None else int(start_line)
+    except (TypeError, ValueError):
+        return _err(f"start_line must be an integer, got {start_line!r}")
+    if s_line < 1:
+        return _err(f"start_line must be >= 1, got {s_line}")
+
+    e_line: int | None = None
+    if end_line is not None:
+        try:
+            e_line = int(end_line)
+        except (TypeError, ValueError):
+            return _err(f"end_line must be an integer, got {end_line!r}")
+        if e_line < s_line:
+            return _err(f"end_line ({e_line}) must be >= start_line ({s_line})")
+
+    buf = bytearray()
+    total_lines = 0
+    actual_end = s_line - 1
+    truncated = False
+    with resolved.open("rb") as fh:
+        for total_lines, raw_line in enumerate(fh, start=1):
+            if total_lines < s_line or (e_line is not None and total_lines > e_line):
+                continue
+            if truncated:
+                continue
+            rem = cap - len(buf)
+            if len(raw_line) > rem:
+                buf.extend(raw_line[:rem])
+                actual_end = total_lines
+                truncated = True
+            else:
+                buf.extend(raw_line)
+                actual_end = total_lines
+
+    if actual_end < s_line:
+        actual_end = min(total_lines, e_line) if e_line is not None else total_lines
+    return {
+        "ok": True,
+        "path": str(resolved),
+        "start_line": s_line,
+        "end_line": actual_end,
+        "total_lines": total_lines,
+        "content": bytes(buf).decode("utf-8", "replace"),
+        "size_bytes": size,
+        "truncated": truncated,
+    }
+
+
+def _read_single(
+    cfg: Config,
+    path: str,
+    *,
+    cap: int,
+    offset: int,
+    start_line: int | None,
+    end_line: int | None,
 ) -> dict[str, Any]:
     resolved, err = _resolve_existing_file(cfg, path, write=False)
     if resolved is None:
@@ -60,8 +121,13 @@ def fs_read(
         off = int(offset)
     except (TypeError, ValueError):
         return _err(f"offset must be an integer, got {offset!r}")
-    cap = max(1, min(int(max_bytes), 4 * MAX_READ_BYTES))
+
     size = resolved.stat().st_size
+    if start_line is not None or end_line is not None:
+        if off != 0:
+            return _err("cannot combine non-zero `offset` with `start_line`/`end_line`")
+        return _read_lines_slice(resolved, size, cap, start_line, end_line)
+
     start = max(0, size + off) if off < 0 else off
     with resolved.open("rb") as fh:
         if start > 0:
@@ -76,6 +142,63 @@ def fs_read(
         "size_bytes": effective_size,
         "truncated": len(chunk) > cap or (start + cap < effective_size),
     }
+
+
+def fs_read(
+    cfg: Config,
+    path: str = "",
+    max_bytes: int = MAX_READ_BYTES,
+    offset: int = 0,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    paths: list[str] | None = None,
+) -> dict[str, Any]:
+    try:
+        cap = max(1, min(int(max_bytes), 4 * MAX_READ_BYTES))
+    except (TypeError, ValueError):
+        return _err(f"max_bytes must be an integer, got {max_bytes!r}")
+
+    if paths is not None:
+        if isinstance(path, str) and path.strip():
+            return _err("pass either `path` or `paths`, not both")
+        if not isinstance(paths, list) or not paths:
+            return _err("paths must be a non-empty list of file paths")
+        if len(paths) > MAX_BATCH_FILES:
+            return _err(f"paths exceeds max batch size ({MAX_BATCH_FILES})")
+        files: list[dict[str, Any]] = []
+        remaining = cap
+        any_truncated = False
+        for item in paths:
+            raw_p = str(item) if item is not None else ""
+            if remaining <= 0:
+                files.append({"path": raw_p, "ok": False, "error": "batch max_bytes exhausted"})
+                any_truncated = True
+                continue
+            res = _read_single(
+                cfg,
+                raw_p,
+                cap=remaining,
+                offset=offset,
+                start_line=start_line,
+                end_line=end_line,
+            )
+            if res.get("ok"):
+                remaining -= len(str(res.get("content", "")).encode("utf-8"))
+                if res.get("truncated"):
+                    any_truncated = True
+                files.append(res)
+            else:
+                files.append({"path": raw_p, **res})
+        return {
+            "ok": True,
+            "files": files,
+            "count": len(files),
+            "truncated": any_truncated,
+        }
+
+    return _read_single(
+        cfg, path, cap=cap, offset=offset, start_line=start_line, end_line=end_line
+    )
 
 
 def fs_write(
@@ -109,6 +232,60 @@ def fs_write(
     return out
 
 
+def _dedent_spaces(lines: list[str]) -> tuple[list[str], int] | None:
+    trimmed = [ln.rstrip(" \t\r\n") for ln in lines]
+    non_empty = [ln for ln in trimmed if ln.strip()]
+    if not non_empty:
+        return None
+    for ln in non_empty:
+        lead_len = len(ln) - len(ln.lstrip(" \t"))
+        if "\t" in ln[:lead_len]:
+            return None
+    base = min(len(ln) - len(ln.lstrip(" ")) for ln in non_empty)
+    return [ln[base:] if ln.strip() else "" for ln in trimmed], base
+
+
+def _fuzzy_reindent_match(text: str, old_text: str, new_text: str) -> tuple[str | None, int]:
+    """Locate unique indentation/trailing-space-normalized block and realign `new_text`."""
+    old_parsed = _dedent_spaces(old_text.splitlines())
+    if old_parsed is None:
+        return None, 0
+    old_norm, old_base = old_parsed
+    src_lines = text.splitlines(keepends=True)
+    n = len(old_norm)
+    if n == 0 or n > len(src_lines):
+        return None, 0
+
+    hits: list[tuple[int, int]] = []
+    for i in range(len(src_lines) - n + 1):
+        win_parsed = _dedent_spaces(src_lines[i : i + n])
+        if win_parsed is not None and win_parsed[0] == old_norm:
+            hits.append((i, win_parsed[1]))
+
+    if len(hits) != 1:
+        return None, len(hits)
+
+    idx, win_base = hits[0]
+    delta = win_base - old_base
+    nl = "\r\n" if src_lines[idx].endswith("\r\n") else "\n"
+    end_has_nl = src_lines[idx + n - 1].endswith(("\n", "\r"))
+    new_lines = new_text.splitlines()
+    reindented: list[str] = []
+    for k, raw_ln in enumerate(new_lines):
+        r = raw_ln.rstrip(" \t\r\n")
+        line_nl = nl if (k < len(new_lines) - 1 or end_has_nl) else ""
+        if not r.strip():
+            reindented.append(line_nl)
+        elif delta >= 0:
+            reindented.append((" " * delta) + r + line_nl)
+        else:
+            lead = len(r) - len(r.lstrip(" "))
+            reindented.append(r[min(-delta, lead) :] + line_nl)
+
+    updated = "".join(src_lines[:idx]) + "".join(reindented) + "".join(src_lines[idx + n :])
+    return updated, 1
+
+
 def fs_edit(
     cfg: Config,
     path: str,
@@ -127,12 +304,11 @@ def fs_edit(
     if resolved is None:
         return err or _err("path denied")
     try:
-        text = resolved.read_text(encoding="utf-8")
+        text = resolved.read_bytes().decode("utf-8")
     except UnicodeDecodeError:
         return _err(f"file is not valid UTF-8: {resolved}")
+
     count = text.count(old_text)
-    if count == 0:
-        return _err("old_text not found in file", "read the file and pass a verbatim snippet")
     if count > 1 and not replace_all:
         return {
             "ok": False,
@@ -142,17 +318,45 @@ def fs_edit(
             "matches": count,
             "hint": "include surrounding lines so old_text matches uniquely",
         }
+
+    match_mode: str | None = None
+    if count >= 1:
+        updated = (
+            text.replace(old_text, new_text) if replace_all else text.replace(old_text, new_text, 1)
+        )
+        replacements = count if replace_all else 1
+    elif not replace_all:
+        fuzzy_updated, fuzzy_hits = _fuzzy_reindent_match(text, old_text, new_text)
+        if fuzzy_hits > 1:
+            return {
+                "ok": False,
+                "error": (
+                    f"old_text matched {fuzzy_hits} times after indentation normalization; "
+                    "provide more context"
+                ),
+                "matches": fuzzy_hits,
+                "hint": "include surrounding lines so old_text matches uniquely",
+            }
+        if fuzzy_updated is None:
+            return _err("old_text not found in file", "read the file and pass a verbatim snippet")
+        if fuzzy_updated == text:
+            return _err("old_text and new_text must differ")
+        updated = fuzzy_updated
+        replacements = 1
+        match_mode = "fuzzy_indent"
+    else:
+        return _err("old_text not found in file", "read the file and pass a verbatim snippet")
+
     sid = snapshots.capture_before_write(resolved, op="fs.edit") if snapshots is not None else None
-    updated = (
-        text.replace(old_text, new_text) if replace_all else text.replace(old_text, new_text, 1)
-    )
     atomic_write(resolved, updated)
     out: dict[str, Any] = {
         "ok": True,
         "path": str(resolved),
-        "replacements": count if replace_all else 1,
+        "replacements": replacements,
         "bytes_written": len(updated.encode("utf-8")),
     }
+    if match_mode is not None:
+        out["match_mode"] = match_mode
     if sid is not None:
         out["snapshot_id"] = sid
     return out
@@ -169,7 +373,26 @@ def fs_undo(
     return snapshots.restore(snapshot_id=snapshot_id, path=path)
 
 
-def fs_list(cfg: Config, path: str, limit: int = MAX_LIST_ENTRIES) -> dict[str, Any]:
+def _entry_record(entry: os.DirEntry[str], name: str) -> dict[str, Any]:
+    st = entry.stat(follow_symlinks=False)
+    kind = (
+        "dir"
+        if entry.is_dir(follow_symlinks=False)
+        else "file"
+        if entry.is_file(follow_symlinks=False)
+        else "other"
+    )
+    return {
+        "name": name,
+        "type": kind,
+        "size_bytes": st.st_size if kind == "file" else None,
+        "mtime": datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec="seconds"),
+    }
+
+
+def fs_list(
+    cfg: Config, path: str, limit: int = MAX_LIST_ENTRIES, depth: int = 1
+) -> dict[str, Any]:
     resolved, err = fs_guard.resolve_fs_path(cfg, path, write=False)
     if resolved is None:
         return err or _err("path denied")
@@ -177,31 +400,63 @@ def fs_list(cfg: Config, path: str, limit: int = MAX_LIST_ENTRIES) -> dict[str, 
         return _err(f"path does not exist: {resolved}", "check the path")
     if not resolved.is_dir():
         return _err(f"path is not a directory: {resolved}", "use fs.read")
-    cap = max(1, min(int(limit), MAX_LIST_ENTRIES))
-    with os.scandir(resolved) as it:
-        all_entries = sorted(it, key=lambda item: item.name)
-    truncated = len(all_entries) > cap
-    entries: list[dict[str, Any]] = []
-    for e in all_entries[:cap]:
-        st = e.stat(follow_symlinks=False)
-        kind = (
-            "dir"
-            if e.is_dir(follow_symlinks=False)
-            else "file"
-            if e.is_file(follow_symlinks=False)
-            else "other"
-        )
-        entries.append(
-            {
-                "name": e.name,
-                "type": kind,
-                "size_bytes": st.st_size if kind == "file" else None,
-                "mtime": (
-                    datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec="seconds")
-                ),
-            }
-        )
-    return {"ok": True, "path": str(resolved), "entries": entries, "truncated": truncated}
+    try:
+        cap = max(1, min(int(limit), MAX_LIST_ENTRIES))
+    except (TypeError, ValueError):
+        return _err(f"limit must be an integer, got {limit!r}")
+    try:
+        max_depth = int(depth)
+    except (TypeError, ValueError):
+        return _err(f"depth must be an integer, got {depth!r}")
+    if not 1 <= max_depth <= MAX_TREE_DEPTH:
+        return _err(f"depth must be within [1, {MAX_TREE_DEPTH}], got {max_depth}")
+
+    if max_depth == 1:
+        with os.scandir(resolved) as it:
+            all_entries = sorted(it, key=lambda item: item.name)
+        truncated = len(all_entries) > cap
+        entries = [_entry_record(e, e.name) for e in all_entries[:cap]]
+        return {"ok": True, "path": str(resolved), "entries": entries, "truncated": truncated}
+
+    entries = []
+    truncated = False
+
+    def _walk(cur_dir: Path, rel_prefix: str, cur_depth: int) -> None:
+        nonlocal truncated
+        try:
+            with os.scandir(cur_dir) as it:
+                children = sorted(it, key=lambda item: item.name)
+        except OSError:
+            return
+        for e in children:
+            if e.name == ".DS_Store" or e.name in _SKIP_TREE_DIRS:
+                continue
+            if not e.is_symlink():
+                real_child = Path(os.path.realpath(e.path))
+                if fs_guard.is_protected_path(real_child, allow_read_job_logs=True) is not None:
+                    continue
+            if len(entries) >= cap:
+                truncated = True
+                return
+            rel_name = f"{rel_prefix}/{e.name}" if rel_prefix else e.name
+            try:
+                rec = _entry_record(e, rel_name)
+            except OSError:
+                continue
+            entries.append(rec)
+            if rec["type"] == "dir" and cur_depth < max_depth:
+                _walk(Path(e.path), rel_name, cur_depth + 1)
+                if truncated:
+                    return
+
+    _walk(resolved, "", 1)
+    return {
+        "ok": True,
+        "path": str(resolved),
+        "depth": max_depth,
+        "entries": entries,
+        "truncated": truncated,
+    }
 
 
 def fs_search(cfg: Config, query: str, path: str = "", limit: int = 200) -> dict[str, Any]:
@@ -341,9 +596,9 @@ def register(server: Any, cfg: Config, *, snapshots: SnapshotStore | None = None
         annotations=ro,
         error_hint=hint,
         description=(
-            f"Read a UTF-8 file (default max_bytes={MAX_READ_BYTES}; "
-            "negative `offset` reads backwards from EOF like `tail`). "
-            "Returns {ok, path, offset, content, size_bytes, truncated}."
+            f"Read UTF-8 file(s) (default max_bytes={MAX_READ_BYTES}; negative `offset` tails "
+            "from EOF; `start_line`/`end_line` slices 1-indexed lines; `paths` batch-reads up to "
+            f"{MAX_BATCH_FILES} files)."
         ),
     )
     server.register_tool(
@@ -368,9 +623,9 @@ def register(server: Any, cfg: Config, *, snapshots: SnapshotStore | None = None
         annotations=rw,
         error_hint=hint,
         description=(
-            "Surgically replace exact `old_text` with `new_text` (captures reversible pre-edit "
-            "snapshot; fails if missing or ambiguous unless `replace_all=true`). "
-            "Returns {ok, path, replacements, bytes_written, snapshot_id?}."
+            "Surgically replace unique `old_text` with `new_text` (exact match first, then "
+            "indentation-adaptive fallback; captures reversible pre-edit snapshot; fails if "
+            "missing or ambiguous unless `replace_all=true`)."
         ),
     )
     server.register_tool(
@@ -394,8 +649,8 @@ def register(server: Any, cfg: Config, *, snapshots: SnapshotStore | None = None
         annotations=ro,
         error_hint=hint,
         description=(
-            f"List directory entries inside allowed roots (up to {MAX_LIST_ENTRIES}): "
-            "{ok, path, entries: [{name, type, size_bytes, mtime}], truncated}."
+            f"List directory entries inside allowed roots (up to {MAX_LIST_ENTRIES}; optional "
+            f"`depth` 1..{MAX_TREE_DEPTH} walks tree skipping `.git`/cache/credential dirs)."
         ),
     )
     server.register_tool(

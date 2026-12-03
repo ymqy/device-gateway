@@ -63,10 +63,10 @@ HTTPS MCP 端点控制一台 Mac：shell、文件、GUI（cua-driver）、本机
 | :--- | :--- | :--- |
 | `device.info` | 设备名/系统/uptime/磁盘/挂载状态/已装全局 Skills | 只读 |
 | `shell.exec` | 同步执行（默认 60s 超时，`rm` 经红/黄/绿分区与批量熔断后进 `~/.Trash`，拦截物理硬删） | `destructiveHint=true` |
-| `fs.read` | 读取文件（`roots` 为空时全盘只读；支持负 `offset` 从 EOF 倒读；密钥目录始终禁止） | 只读 |
-| `fs.write` / `fs.edit` | 写/追加文件并自动拍摄 SHA-256 写前快照；`fs.edit` 精确唯一文本块替换 | `destructiveHint=true` |
+| `fs.read` | 读取文件（`roots` 为空时全盘只读；支持负 `offset` 从 EOF 倒读、`start_line`/`end_line` 行号切片与 `paths` 批量只读；密钥目录始终禁止） | 只读 |
+| `fs.write` / `fs.edit` | 写/追加文件并自动拍摄 SHA-256 写前快照；`fs.edit` 精确唯一替换优先，未命中时回退行尾空白剥离与相对缩进自适应对齐唯一匹配 | `destructiveHint=true` |
 | `fs.undo` | 按 `snapshot_id` 或 `path` 一键还原写改或从废纸篓恢复（新建文件移入 `~/.Trash`） | 非破坏性 |
-| `fs.list` / `fs.search` | 目录列表 / `rg`（或 `grep`）内容搜索 | 只读 |
+| `fs.list` / `fs.search` | 目录列表（支持 `depth` 递归树并自动跳过 `.git`/构建缓存/密钥目录） / `rg`（或 `grep`）内容搜索 | 只读 |
 | `mount.tools` / `mount.call` | 查询与穿透调用所有已挂载 MCP 的全量工具（含未置顶的 48+ GUI 工具） | `tools` 只读，`call` 破坏性 |
 | `job.start` | 启动异步 CLI/Profile 作业（`agent="shell"` 内置策略门控 shell；支持 `mode`、`model`、`effort`、`worktree`、`resume_job_id`、`request_id`、`output_schema`；写作业前自动打 Git `refs/dg-snapshots/<job_id>`） | `destructiveHint=true` |
 | `job.wait` | 批量阻塞等待 1–16 个 `job_ids` 合流返回干净 `result`/`session_id`/`branch`（≤ 45s） | 只读 |

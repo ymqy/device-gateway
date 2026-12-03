@@ -272,12 +272,25 @@ def _summarize_fs(tool: str, args: dict[str, Any], lang: str) -> str:
         q = str(args.get("query") or "")
         return f'"{_clip(q, 40)}" in {path}' if path else f'"{_clip(q, 50)}"'
     if tool == "fs.read":
+        batch = args.get("paths")
+        if isinstance(batch, list) and batch:
+            first = Path(str(batch[0])).name or str(batch[0])
+            unit = "个文件" if zh else ("file" if len(batch) == 1 else "files")
+            return f"{len(batch)} {unit} ({first}{'…' if len(batch) > 1 else ''})"
         extra: list[str] = []
+        s_ln, e_ln = args.get("start_line"), args.get("end_line")
+        if s_ln is not None or e_ln is not None:
+            extra.append(f"L{s_ln or 1}-{e_ln or 'EOF'}")
         if args.get("offset") is not None:
             extra.append(f"offset={args['offset']}")
         if args.get("limit") is not None:
             extra.append(f"limit={args['limit']}")
         return f"{path} ({', '.join(extra)})" if extra else (path or "-")
+    if tool == "fs.list":
+        depth = args.get("depth")
+        if isinstance(depth, int) and depth > 1:
+            return f"{path} (depth={depth})" if path else f"depth={depth}"
+        return path or "-"
     if tool == "fs.edit":
         suffix = (" (全部替换)" if zh else " (replace_all)") if args.get("replace_all") else ""
         return f"{path}{suffix}" if path else "-"
