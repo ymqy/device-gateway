@@ -716,3 +716,213 @@ def test_progress_claude_blocks_preserve_order(dg_home, tmp_path):
         cfg, {"agent": "claude", "log_path": str(log)}, max_items=10
     )
     assert prog == ["tool: Read", "msg: reading"], prog
+
+
+# --- Enhancement 4: `--` end-of-options contract for native CLIs & skill.run ---------
+
+@pytest.mark.parametrize("prompt", ["---\nname: demo\n---\nBody", "--help inspect"])
+def test_native_cli_end_of_options_separator_contract(dg_home, prompt):
+    from device_gateway.orchestration import adapters
+
+    cfg = Config()
+    for raw_bad in ("--", "-v -- --tail"):
+        toks, err = adapters.parse_profile_args(raw_bad)
+        assert toks == () and err is not None and "'--'" in err
+
+    # 1. codex (normal + session_id resume)
+    row_codex = {
+        "id": "job-cx",
+        "agent": "codex",
+        "prompt": prompt,
+        "mode": "read_only",
+        "model": "gpt-5",
+        "effort": "high",
+        "extra_args": ["--fast"],
+        "output_schema": '{"type":"object"}',
+    }
+    argv_cx = shlex.split(adapters.build_agent_command(cfg, row_codex)[0])
+    dd_cx = argv_cx.index("--")
+    assert argv_cx.count("--") == 1
+    assert argv_cx.index("--fast") < dd_cx
+    assert argv_cx[dd_cx:] == ["--", prompt]
+
+    argv_cx_res = shlex.split(
+        adapters.build_agent_command(cfg, row_codex, session_id="-sid-dash")[0]
+    )
+    dd_cx_res = argv_cx_res.index("--")
+    assert argv_cx_res.count("--") == 1
+    assert argv_cx_res.index("--fast") < dd_cx_res
+    assert argv_cx_res[dd_cx_res:] == ["--", "-sid-dash", prompt]
+
+    # 2. opencode (normal + session_id resume)
+    row_oc = {
+        "id": "job-oc",
+        "agent": "opencode",
+        "prompt": prompt,
+        "mode": "read_only",
+        "model": "anthropic/claude-sonnet-4-5",
+        "effort": "high",
+        "extra_args": ["--thinking"],
+        "output_schema": None,
+    }
+    argv_oc = shlex.split(adapters.build_agent_command(cfg, row_oc)[0])
+    dd_oc = argv_oc.index("--")
+    assert argv_oc.count("--") == 1
+    assert argv_oc.index("--thinking") < dd_oc
+    assert argv_oc[dd_oc:] == ["--", prompt]
+
+    argv_oc_res = shlex.split(
+        adapters.build_agent_command(cfg, row_oc, session_id="oc-sid-1")[0]
+    )
+    dd_oc_res = argv_oc_res.index("--")
+    assert argv_oc_res.count("--") == 1
+    assert argv_oc_res.index("oc-sid-1") < dd_oc_res
+    assert argv_oc_res.index("--thinking") < dd_oc_res
+    assert argv_oc_res[dd_oc_res:] == ["--", prompt]
+
+    # 3. claude (normal + session_id resume)
+    row_cl = {
+        "id": "job-cl",
+        "agent": "claude",
+        "prompt": prompt,
+        "mode": "read_only",
+        "model": "claude-sonnet-4-5",
+        "effort": "high",
+        "extra_args": ["--bare"],
+        "output_schema": None,
+    }
+    argv_cl = shlex.split(adapters.build_agent_command(cfg, row_cl)[0])
+    dd_cl = argv_cl.index("--")
+    assert argv_cl.count("--") == 1
+    assert argv_cl.index("--bare") < dd_cl
+    assert argv_cl[dd_cl:] == ["--", prompt]
+
+    argv_cl_res = shlex.split(
+        adapters.build_agent_command(cfg, row_cl, session_id="cl-sid-1")[0]
+    )
+    dd_cl_res = argv_cl_res.index("--")
+    assert argv_cl_res.count("--") == 1
+    assert argv_cl_res.index("cl-sid-1") < dd_cl_res
+    assert argv_cl_res.index("--bare") < dd_cl_res
+    assert argv_cl_res[dd_cl_res:] == ["--", prompt]
+
+
+@pytest.mark.parametrize("cli", ["opencode", "codex"])
+def test_run_skill_frontmatter_with_strict_flag_parsing_native_cli(
+    dg_home, tmp_path, monkeypatch, cli
+):
+    from device_gateway.orchestration import profiles
+
+    skill_md = (
+        "---\n"
+        "name: demo\n"
+        "description: Demo frontmatter skill\n"
+        "---\n\n"
+        "# Demo Skill Body\n"
+        "Execute strict check."
+    )
+    skills_dir = tmp_path / "skills"
+    (skills_dir / "demo").mkdir(parents=True)
+    (skills_dir / "demo" / "SKILL.md").write_text(skill_md, encoding="utf-8")
+
+    captured_prompt = tmp_path / f"{cli}_prompt.txt"
+    fake_bin = tmp_path / "strict_bin"
+
+    if cli == "opencode":
+        strict_body = f"""
+import json, pathlib, sys
+
+args = sys.argv[1:]
+if not args or args[0] != "run":
+    sys.stderr.write("expected subcommand 'run'\\n")
+    sys.exit(2)
+i = 1
+pos = []
+while i < len(args):
+    tok = args[i]
+    if tok == "--":
+        pos.extend(args[i + 1 :])
+        break
+    if tok in ("--format", "-s", "--session", "-m", "--model", "--agent"):
+        i += 2
+        continue
+    if tok in ("--thinking", "--fork", "-c", "--continue"):
+        i += 1
+        continue
+    if tok.startswith("-"):
+        sys.stderr.write(f"ERROR: Unrecognized flag: {{tok}}\\n")
+        sys.exit(1)
+    pos.append(tok)
+    i += 1
+
+if len(pos) != 1:
+    sys.stderr.write(f"expected 1 positional message, got {{len(pos)}}\\n")
+    sys.exit(2)
+pathlib.Path({str(captured_prompt)!r}).write_text(pos[0], encoding="utf-8")
+print(json.dumps({{"type": "step", "sessionID": "oc-strict-1"}}))
+print(json.dumps({{"type": "text", "part": {{"text": "SKILL_OK:" + pos[0].splitlines()[0]}}}}))
+"""
+    else:
+        strict_body = f"""
+import json, pathlib, sys
+
+args = sys.argv[1:]
+if not args or args[0] != "exec":
+    sys.stderr.write("expected subcommand 'exec'\\n")
+    sys.exit(2)
+i = 1
+if i < len(args) and args[i] == "resume":
+    i += 1
+out_file = None
+pos = []
+while i < len(args):
+    tok = args[i]
+    if tok == "--":
+        pos.extend(args[i + 1 :])
+        break
+    if tok == "-o":
+        out_file = args[i + 1]
+        i += 2
+        continue
+    if tok in ("-s", "-m", "-c", "--output-schema"):
+        i += 2
+        continue
+    if tok in ("--skip-git-repo-check", "--json"):
+        i += 1
+        continue
+    if tok.startswith("-"):
+        sys.stderr.write(f"error: unexpected argument '{{tok}}' found\\n")
+        sys.exit(1)
+    pos.append(tok)
+    i += 1
+
+if len(pos) != 1 or not out_file:
+    sys.stderr.write(f"bad codex invocation: pos={{len(pos)}} out={{out_file}}\\n")
+    sys.exit(2)
+pathlib.Path({str(captured_prompt)!r}).write_text(pos[0], encoding="utf-8")
+print(json.dumps({{"type": "thread.started", "thread_id": "cx-strict-1"}}))
+pathlib.Path(out_file).write_text("SKILL_OK:" + pos[0].splitlines()[0], encoding="utf-8")
+"""
+
+    _install_fake_bin(fake_bin, cli, strict_body)
+    # Isolate PATH so `_default_agent()` deterministically picks the fake CLI under test
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}/usr/bin:/bin")
+
+    cfg = Config(skillsDirs=[str(skills_dir)])
+    m = JobManager(cfg)
+    try:
+        started = profiles.run_skill(cfg, m, "demo", args="--check-flag target")
+        assert started["ok"] and started["agent"] == cli and started["skill"] == "demo"
+        waited = m.wait([started["job_id"]], timeout=10)
+        assert waited["all_done"]
+        job = waited["jobs"][0]
+        assert job["state"] == "done" and job["exit_code"] == 0
+        assert job["result"] == "SKILL_OK:---"
+
+        received = captured_prompt.read_text(encoding="utf-8")
+        assert received.startswith("---\nname: demo\n")
+        assert "# Demo Skill Body" in received
+        assert received.endswith("## User request\n--check-flag target")
+    finally:
+        m.close()
+

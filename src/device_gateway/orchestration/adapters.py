@@ -34,6 +34,7 @@ EFFORT_SUGGESTIONS: tuple[str, ...] = (
 )
 _DISALLOWED_PROFILE_EXACT = frozenset(
     {
+        "--",
         "-s",
         "-o",
         "--output-last-message",
@@ -191,6 +192,7 @@ def build_agent_command(
                 argv.extend(["--output-schema", str(schema_path)])
             if extra_args:
                 argv.extend(extra_args)
+            argv.append("--")
             if session_id:
                 argv.append(session_id)
             argv.append(prompt)
@@ -209,7 +211,7 @@ def build_agent_command(
                 argv.extend(["--agent", "plan"])
             if extra_args:
                 argv.extend(extra_args)
-            argv.append(prompt)
+            argv.extend(["--", prompt])
             env = {"DG_EFFORT": str(effort)} if effort else {}
             return shlex.join(argv), env
 
@@ -224,7 +226,7 @@ def build_agent_command(
                 argv.extend(["--effort", str(effort)])
             if extra_args:
                 argv.extend(extra_args)
-            argv.append(prompt)
+            argv.extend(["--", prompt])
             return shlex.join(argv), {}
 
     tmpl = cfg.resolved_agents()[agent]
