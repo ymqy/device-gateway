@@ -1063,7 +1063,8 @@ final class DeviceGatewayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             btn.title = liveConnected ? "DG" : "DG · 离线"
         }
-        btn.toolTip = liveConnected ? "DeviceGateway · 运行中" : "DeviceGateway · 未连接"
+        // Avoid macOS 27.2 MenuBarAgent stuck NSStatusItem tooltip bug (FB25538547).
+        btn.toolTip = nil
     }
 
     private func formatUptime(_ seconds: Int) -> String {
