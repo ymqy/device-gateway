@@ -8,3 +8,7 @@ dist/
 *.egg-info/
 uv.lock.bak
 .DS_Store
+*.token
+*.plist
+!deploy/*.plist.template
+docs/*.local.md

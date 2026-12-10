@@ -116,7 +116,9 @@ async def test_jobs_wait_skills_workflows_and_restart_survival(dg_home: Path, tm
             sk_read = await call_tool_json(session, "skill.list", {"name": "example-skill-test"})
             assert sk_read["ok"] and "MARKER-SKILL-BODY" in sk_read["skill"]["content"]
 
-            sk = await call_tool_json(session, "skill.run", {"name": "example-skill-test", "args": "go"})
+            sk = await call_tool_json(
+                session, "skill.run", {"name": "example-skill-test", "args": "go"}
+            )
             w_sk = await call_tool_json(
                 session, "job.wait", {"job_ids": [sk["job_id"]], "timeout": 15}
             )

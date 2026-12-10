@@ -41,7 +41,10 @@ def _sample_snapshot(entries: list[dict], *, audit_total: int | None = None) -> 
                 "agent": "opencode",
                 "state": "done",
                 "mode": "read_only",
-                "prompt": "---\nname: example-skill\ndescription: >-\n  Index project\n---\nBuild index now",
+                "prompt": (
+                    "---\nname: example-skill\ndescription: >-\n"
+                    "  Index project\n---\nBuild index now"
+                ),
                 "result": "Index completed successfully",
                 "created_at": 1796097123.0,
                 "started_at": 1796097123.5,

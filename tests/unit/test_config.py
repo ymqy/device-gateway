@@ -102,7 +102,7 @@ def test_explicit_public_base_url_wins_over_port():
         ({"publicBaseUrl": "https://x/"}, "trailing slash"),
         ({"publicBaseUrl": "https://x?a=1"}, "query"),
         ({"deviceName": "  "}, "must not be empty"),
-        ({"roots": "~"}, "must be an array"),
+        ({"roots": "~/dev"}, "must be an array"),
         ({"agents": {"a": 1}}, "must be a string"),
         ({"mounts": []}, "'mounts' must be an object"),
         ({"mounts": {"gui": []}}, "'mounts.gui' must be an object"),

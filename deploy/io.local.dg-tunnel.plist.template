@@ -6,7 +6,7 @@
   用法（新设备接入）：
     1. 替换占位符：
        - {{CLOUDFLARED_PATH}} : `which cloudflared`（常见 /opt/homebrew/bin/cloudflared）
-       - {{HOME}}             : 当前用户主目录（如 ~）
+       - {{HOME}}             : 当前用户主目录绝对路径（即 ~ 展开后的路径，launchd plist 不自动展开 ~）
        - {{DG_HOME}}          : 数据目录（默认 {{HOME}}/.device-gateway）
        - {{TUNNEL_TOKEN}}     : ~/.cloudflared/<隧道名>.token 的内容
     2. 存为 ~/Library/LaunchAgents/io.local.dg-tunnel.plist

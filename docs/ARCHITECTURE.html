@@ -54,7 +54,7 @@
 <body><div class="wrap">
 
 <h1>DeviceGateway — 架构 · 域名 · 链路</h1>
-<div class="sub">把这台 Mac 变成一个 Gemini 应用 · 2026-12-01 · 与 docs/DEPLOYMENT.md 同步</div>
+<div class="sub">把这台 Mac 变成一个 Gemini 应用 · 与 docs/DEPLOYMENT.md 同步</div>
 
 <!-- ================= 1 架构 ================= -->
 <h2>① 架构总览（一台设备内部）</h2>
@@ -85,12 +85,12 @@
 <div class="panel">
   <div class="flow" style="justify-content:flex-start">
     <div class="box" style="flex:0 0 100%"><b>example.com <span class="tag">Cloudflare zone</span></b>
-      <small>统一前缀 <code>cyber-</code> 写进主机名，二级域名，无 Worker / 无中转 / 无三级</small></div>
+      <small>统一前缀 <code>&lt;device&gt;-</code> 写进主机名，二级域名，无 Worker / 无中转 / 无三级</small></div>
   </div>
   <table>
     <tr><th>设备</th><th>域名（=隧道=连接器，一一对应）</th><th>Gemini 连接器名</th><th>状态</th></tr>
-    <tr><td>这台 MacBook Pro</td><td><code>my-mac.example.com</code></td><td>My Mac</td><td class="ok">已上线</td></tr>
-    <tr><td>未来 Mac mini</td><td><code>my-mac-2.example.com</code></td><td>My Mac 2</td><td class="warn">照抄清单接入</td></tr>
+    <tr><td>主力开发机</td><td><code>my-mac.example.com</code></td><td>My Mac</td><td class="ok">示例 1</td></tr>
+    <tr><td>备用主机</td><td><code>my-mac-2.example.com</code></td><td>My Mac 2</td><td class="warn">示例 2</td></tr>
     <tr><td>…</td><td><code>&lt;device&gt;.example.com</code></td><td>My &lt;设备&gt;</td><td class="warn">—</td></tr>
   </table>
   <div class="legend">
@@ -138,14 +138,14 @@
   <div class="flow">
     <div class="box g"><b>gui.get_desktop_state</b><small>screenshot_out_file=<br>~/.device-gateway/shots/x.png</small></div>
     <div class="arrow">→</div>
-    <div class="box g"><b>网关回文本</b><small>公网链接 https://my-mac…/&lt;secret&gt;/shots/x.png</small></div>
+    <div class="box g"><b>网关回文本</b><small>公网链接 https://my-mac.example.com/&lt;secret&gt;/shots/x.png</small></div>
     <div class="arrow">→</div>
-    <div class="box b"><b>两种消费方式</b><small>人：点开即看<br>Gemini：抓取读图（待 bot 规则验证）</small></div>
+    <div class="box b"><b>两种消费方式</b><small>人：点开即看<br>Gemini：抓取读图（依赖子域规则）</small></div>
   </div>
   <table>
     <tr><th>通道</th><th>原理</th><th>状态</th></tr>
     <tr><td>MCP 直接回图（ImageContent）</td><td>协议本意</td><td class="bad">Cloud MCP 桥丢弃图片块（平台缺陷，对话/任务模式一致）</td></tr>
-    <tr><td>shots HTTP 链接</td><td>能力 URL，免认证</td><td class="warn">人可看 PASS；Gemini 抓取在 trycloudflare 域被 403，换自有域名 + 调低 bot 防护后待决定性用例验证</td></tr>
+    <tr><td>shots HTTP 链接</td><td>能力 URL，免认证</td><td class="warn">人可看 PASS；Gemini 抓取在 trycloudflare 域被 403，换自有域名 + 调低 bot 防护后待验证</td></tr>
     <tr><td>OCR 文本旁路</td><td>截图落盘 → dg-ocr（Apple Vision）→ 纯文本回传</td><td class="ok">盲测 PASS（备用兜底，二进制已按需移除，源码在 tools/）</td></tr>
   </table>
 </div>
@@ -155,8 +155,8 @@
 <div class="panel">
   <table>
     <tr><th>要做什么</th><th>怎么做</th></tr>
-    <tr><td>看服务状态</td><td><code>uv run dg status</code> · <code>launchctl print gui/1000/io.local.devicegateway</code>（隧道同理 <code>…dg-tunnel</code>）</td></tr>
-    <tr><td>改配置后重启</td><td><code>launchctl kickstart -k gui/1000/io.local.devicegateway</code></td></tr>
+    <tr><td>看服务状态</td><td><code>uv run dg status</code> · <code>launchctl print gui/$(id -u)/io.local.devicegateway</code>（隧道同理 <code>…dg-tunnel</code>）</td></tr>
+    <tr><td>改配置后重启</td><td><code>launchctl kickstart -k gui/$(id -u)/io.local.devicegateway</code></td></tr>
     <tr><td>公网自检</td><td><code>curl https://my-mac.example.com/healthz</code> → 530 = 隧道没连上；200 = 全通</td></tr>
     <tr><td>查谁调了什么</td><td><code>~/.device-gateway/audit/$(date +%F).jsonl</code></td></tr>
     <tr><td>新设备接入</td><td>建隧道 → route dns → config.yml + plist → publicBaseUrl → Gemini 添加（DEPLOYMENT.md §2）</td></tr>
