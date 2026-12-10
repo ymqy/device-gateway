@@ -13,6 +13,19 @@ Streamable HTTP endpoint.
 - 部署运维：[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 - 冒烟用例：[docs/SMOKE.md](docs/SMOKE.md)
 
+## Downloads & Auto-Build
+
+每次推送到 `main` 分支（或手动触发 `Build & Release` 工作流）时，GitHub Actions（`macos-15`）会自动执行 `ruff check` + `pytest` 并构建打包最新产物，覆盖更新至滚动 [`latest` Release](https://github.com/ymqy/device-gateway/releases/tag/latest)，下载链接固定不变：
+
+- **DMG 安装镜像（arm64）**：`https://github.com/ymqy/device-gateway/releases/download/latest/DeviceGateway-arm64.dmg`
+- **App 压缩包（arm64）**：`https://github.com/ymqy/device-gateway/releases/download/latest/DeviceGateway-arm64.app.zip`
+- **SHA256 校验文件**：`https://github.com/ymqy/device-gateway/releases/download/latest/SHA256SUMS.txt`
+
+> 提示：CI 产物使用 ad-hoc 签名。首次从浏览器下载后若 macOS Gatekeeper 提示“已损坏”或无法打开，可执行一次清除隔离属性：
+> ```sh
+> xattr -dr com.apple.quarantine /Applications/DeviceGateway.app
+> ```
+
 ## Quickstart (dev)
 
 ```bash

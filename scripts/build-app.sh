@@ -5,13 +5,26 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="DeviceGateway"
 BUNDLE_ID="io.local.devicegateway"
 BUNDLE_OUT="${ROOT}/dist/${APP_NAME}.app"
+DMG_OUT=""
+ZIP_OUT=""
 INSTALL_APP=1
 BUILD_DMG=1
+WRITE_DEV_HINT=1
+BUILD_NUMBER="${BUILD_NUMBER:-1}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --bundle-out)
       BUNDLE_OUT="$2"
+      shift 2
+      ;;
+    --dmg-out)
+      DMG_OUT="$2"
+      BUILD_DMG=1
+      shift 2
+      ;;
+    --zip-out)
+      ZIP_OUT="$2"
       shift 2
       ;;
     --no-install)
@@ -22,9 +35,13 @@ while [[ $# -gt 0 ]]; do
       BUILD_DMG=0
       shift
       ;;
+    --no-dev-hint)
+      WRITE_DEV_HINT=0
+      shift
+      ;;
     -h|--help)
       cat <<'EOF'
-Usage: scripts/build-app.sh [--bundle-out PATH] [--no-install] [--no-dmg]
+Usage: scripts/build-app.sh [--bundle-out PATH] [--dmg-out PATH] [--zip-out PATH] [--no-install] [--no-dmg] [--no-dev-hint]
 EOF
       exit 0
       ;;
@@ -72,7 +89,9 @@ cp "${ROOT}/pyproject.toml" "${GW_DIR}/pyproject.toml"
 cp "${ROOT}/uv.lock" "${GW_DIR}/uv.lock"
 cp "${ROOT}/README.md" "${GW_DIR}/README.md"
 cp "${ICNS}" "${RES_DIR}/AppIcon.icns"
-printf '%s\n' "${ROOT}" > "${RES_DIR}/dev-repo-hint.txt"
+if [[ "${WRITE_DEV_HINT}" -eq 1 ]]; then
+  printf '%s\n' "${ROOT}" > "${RES_DIR}/dev-repo-hint.txt"
+fi
 
 /usr/bin/python3 - "${ROOT}/src/device_gateway" "${GW_DIR}/src/device_gateway" <<'PY'
 import pathlib, shutil, sys
@@ -122,7 +141,7 @@ cat > "${CONTENTS}/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key>
   <string>${VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>${BUILD_NUMBER}</string>
   <key>LSMultipleInstancesProhibited</key>
   <true/>
   <key>LSMinimumSystemVersion</key>
@@ -168,18 +187,41 @@ if [[ "${INSTALL_APP}" -eq 1 ]]; then
   echo "inst: ${APP_DEST} ($(du -sh "${APP_DEST}" | awk '{print $1}'))"
 fi
 
+if [[ -n "${ZIP_OUT}" ]]; then
+  mkdir -p "$(dirname "${ZIP_OUT}")"
+  rm -f "${ZIP_OUT}"
+  /usr/bin/ditto -c -k --sequesterRsrc --keepParent "${BUNDLE_OUT}" "${ZIP_OUT}"
+  echo "zip:  ${ZIP_OUT} ($(ls -lh "${ZIP_OUT}" | awk '{print $5}'))"
+fi
+
 if [[ "${BUILD_DMG}" -eq 1 ]]; then
-  mkdir -p "${HOME}/Downloads"
-  DMG_OUT="${HOME}/Downloads/${APP_NAME}-${VERSION}-arm64.dmg"
+  if [[ -z "${DMG_OUT}" ]]; then
+    DMG_OUT="${HOME}/Downloads/${APP_NAME}-${VERSION}-arm64.dmg"
+  fi
+  mkdir -p "$(dirname "${DMG_OUT}")"
   DMG_STAGE="${WORK_TMP}/dmg-stage"
   mkdir -p "${DMG_STAGE}"
   /usr/bin/ditto "${BUNDLE_OUT}" "${DMG_STAGE}/${APP_NAME}.app"
   ln -s /Applications "${DMG_STAGE}/Applications"
-  /usr/bin/hdiutil create \
-    -volname "${APP_NAME}" \
-    -srcfolder "${DMG_STAGE}" \
-    -ov \
-    -format UDZO \
-    "${DMG_OUT}" >/dev/null
+  rm -f "${DMG_OUT}"
+  HDIUTIL_OK=0
+  for attempt in 1 2 3; do
+    if /usr/bin/hdiutil create \
+      -volname "${APP_NAME}" \
+      -srcfolder "${DMG_STAGE}" \
+      -ov \
+      -format UDZO \
+      "${DMG_OUT}" >/dev/null; then
+      HDIUTIL_OK=1
+      break
+    fi
+    echo "hdiutil create failed on attempt ${attempt}; retrying..." >&2
+    rm -f "${DMG_OUT}"
+    sleep 2
+  done
+  if [[ "${HDIUTIL_OK}" -ne 1 ]]; then
+    echo "hdiutil create failed after 3 attempts" >&2
+    exit 1
+  fi
   echo "dmg:  ${DMG_OUT} ($(ls -lh "${DMG_OUT}" | awk '{print $5}'))"
 fi
