@@ -66,7 +66,7 @@ docs/                          # DESIGN.md / REQUIREMENTS.md / DEPLOYMENT.md / S
 
 ```bash
 cd ~/device-gateway
-uv sync --offline
+uv sync
 uv run dg init --dev
 DG_HOME=.dev uv run dg serve --port 7788
 curl -s http://127.0.0.1:7788/healthz

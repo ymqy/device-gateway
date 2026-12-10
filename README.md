@@ -13,23 +13,27 @@ Streamable HTTP endpoint.
 - 部署运维：[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 - 冒烟用例：[docs/SMOKE.md](docs/SMOKE.md)
 
-## Downloads & Auto-Build
+## Downloads & Quickstart
 
-每次推送到 `main` 分支（或手动触发 `Build & Release` 工作流）时，GitHub Actions（`macos-15`）会自动执行 `ruff check` + `pytest` 并构建打包最新产物，覆盖更新至滚动 [`latest` Release](https://github.com/ymqy/device-gateway/releases/tag/latest)，下载链接固定不变：
+### Option A — Prebuilt macOS App (arm64, recommended)
 
-- **DMG 安装镜像（arm64）**：`https://github.com/ymqy/device-gateway/releases/download/latest/DeviceGateway-arm64.dmg`
-- **App 压缩包（arm64）**：`https://github.com/ymqy/device-gateway/releases/download/latest/DeviceGateway-arm64.app.zip`
-- **SHA256 校验文件**：`https://github.com/ymqy/device-gateway/releases/download/latest/SHA256SUMS.txt`
+Every push to `main` (or manual `Build & Release` dispatch) runs `ruff check` + `pytest` on `macos-15` and updates the rolling [`latest` Release](https://github.com/ymqy/device-gateway/releases/tag/latest) with fixed download URLs:
 
-> 提示：CI 产物使用 ad-hoc 签名。首次从浏览器下载后若 macOS Gatekeeper 提示“已损坏”或无法打开，可执行一次清除隔离属性：
-> ```sh
-> xattr -dr com.apple.quarantine /Applications/DeviceGateway.app
-> ```
+- **DMG Installer (arm64)**: `https://github.com/ymqy/device-gateway/releases/download/latest/DeviceGateway-arm64.dmg`
+- **App Archive (arm64)**: `https://github.com/ymqy/device-gateway/releases/download/latest/DeviceGateway-arm64.app.zip`
+- **SHA256 Checksums**: `https://github.com/ymqy/device-gateway/releases/download/latest/SHA256SUMS.txt`
 
-## Quickstart (dev)
+1. Install [`uv`](https://docs.astral.sh/uv/) on your Mac (`brew install uv`), download `.dmg` (or `.app.zip`), and drag `DeviceGateway.app` into `/Applications`.
+2. Since CI builds are ad-hoc signed, clear the macOS Gatekeeper quarantine attribute once before opening:
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/DeviceGateway.app
+   ```
+3. Launch `DeviceGateway.app`. In **Bundled Mode**, it automatically creates an isolated runtime under `~/.device-gateway/runtime` via `uv`, generates initial `config.jsonc` and Owner password, and provides a native Menu Bar controller (see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) to expose `127.0.0.1:7788` via Cloudflare named tunnel).
+
+### Option B — Run from source (dev)
 
 ```bash
-uv sync --offline
+uv sync
 uv run dg init --dev          # creates .dev/{config.jsonc,config.schema.json,auth.json} + prints Owner password
 DG_HOME=.dev uv run dg serve --port 7788
 curl -s http://127.0.0.1:7788/healthz
@@ -76,3 +80,13 @@ uv run pytest -q && uv run ruff check
 `cli/` · `server/` → `tools/` · `mounts/` · `orchestration/` → `guard/` · `auth/` → `core/`.
 All state lives under `DG_HOME` (default `~/.device-gateway/`): `config.jsonc`, `auth.json` (`scrypt`),
 `gateway.db` (SQLite WAL), `audit/`, `snapshots/`, `jobs/logs/`, `shots/`, `libexec/`, `agents/`, `workflows/`, `worktrees/`.
+
+## Security Notice
+
+- Always set a strong **Owner password** (`dg set-password`) and a high-entropy random `pathSecret` before exposing the gateway over a tunnel.
+- Never commit or share anything under `~/.device-gateway/` (`auth.json`, `gateway.db`, `config.jsonc`, `audit/`).
+- Shell/filesystem guardrails and snapshots are defense-in-depth; exposing a workstation via an MCP endpoint carries inherent operational risk and is at the user's own discretion.
+
+## License
+
+[MIT License](LICENSE) — Copyright (c) 2026 ymqy
