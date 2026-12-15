@@ -37,13 +37,13 @@
 | M2-5 | `skill.list()`：扫 `skillsDirs[]`（如 `~/.agents/skills`），解析 SKILL.md frontmatter 的 name/description | 真实目录冒烟 |
 | M2-6 | `skill.run(name, args?, cwd?)` = job.start + 注入 SKILL.md 全文为 prompt 前缀 | — |
 
-## M3 — 挂载机制（cua-driver 接入）
+## M3 — 挂载机制（LCU 接入）
 
 | ID | 需求 | 验收标准 |
 |---|---|---|
 | M3-1 | mount manager：按 `mounts{}` 配置 spawn stdio MCP client，**启动时长驻、共享单会话**；崩溃自动重启（指数退避，上限 60s） | kill 子进程后自动恢复 |
 | M3-2 | 工具展开：`<prefix>.<tool>` 合并进网关工具面；`tools[]` 白名单过滤（空=全部）；注解透传 | 白名单外工具不可见 |
-| M3-3 | 内置默认挂载 `gui` = cua-driver，默认白名单 ~12 个核心工具（list_windows/get_window_state/click/type/keys/scroll/screenshot/launch_app/run_steps/open_url/set_value/press_key，以实际 tools/list 为准） | 网关启动后 tools/list 含 gui.* |
+| M3-3 | 内置默认挂载 `gui` = LCU（`lcu mcp`），暴露 `gui.js` 与 `gui.js_reset`（5 分钟空闲自动重置） | 网关启动后 tools/list 含 `gui.js` / `gui.js_reset` |
 | M3-4 | 挂载 server 离线/重启中：其工具返回结构化错误而非 500 | — |
 | M3-5 | `device.info` 反映挂载状态（connected/restarting/failed） | — |
 

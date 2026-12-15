@@ -5,7 +5,7 @@
 ## 1. 目标
 
 让 Gemini（网页版与 macOS 桌面客户端的 Connectors → Custom → Cloud MCP）通过一个
-HTTPS MCP 端点控制一台 Mac：shell、文件、GUI（cua-driver）、本机编码 agent
+HTTPS MCP 端点控制一台 Mac：shell、文件、GUI（LCU / `lcu mcp`）、本机编码 agent
 （codex / opencode / claude + Markdown Profile 与 L4 确定性工作流）、Skill、以及声
 明式挂载的任意本地 MCP server。
 
@@ -53,11 +53,11 @@ HTTPS MCP 端点控制一台 Mac：shell、文件、GUI（cua-driver）、本机
 | 层 / 通道 | 持久形态 | 不可退化为无状态 CLI / `shell.exec` 的原因 |
 | :--- | :--- | :--- |
 | **网关 ⇄ Gemini（`/<secret>/mcp`）** | **无状态 HTTP 传输**：Streamable HTTP（`stateless_http=True`） | 不签发/不校验内存态 `Mcp-Session-Id`；Bearer 按请求查 `gateway.db`，长驻对话闲置、多节点切换与网关重启均不会触发 `404` 断连 |
-| **网关 ⇄ `mounts.*`** | **进程内存持久**：长驻 stdio 共享单会话 | 保护挂载 server 内存态与隐式会话（如 `cua-driver` 快照句柄），并保留独立 Schema 与只读注解（避免退化成 `shell.exec` 的破坏性确认弹窗） |
+| **网关 ⇄ `mounts.*`** | **进程内存持久**：长驻 stdio 共享单会话 | 保护挂载 server 内存态与隐式会话（如 `lcu mcp` 的 `cua_repl` JS 运行时），支持空闲自动重置（`idleResetSeconds` + `resetTool`），并保留独立 Schema 与注解 |
 | **网关 ⇄ `job.*` / `workflow.*`** | **存储状态机持久**：`gateway.db` + 独立进程组 + 检查点 | 绕开云端工具调用超时、支持网关重启恢复与断流续跑（`resume`）、集中控制 `maxConcurrent`、提供只读轮询与结构化审计 |
 | **网关 ⇄ `shell.exec` / `fs.*`** | **无状态即时调用**：单次请求闭环 | 同步过 `guard/`（`shell_policy` 拒绝表/`rm→trash` 与 `fs_guard` 路径黑名单） |
 
-## 4. 工具面（精简置顶 21 个原生 + 12 个置顶 `gui.*` = 33，全量通过 `mount.call` 穿透）
+## 4. 工具面（精简置顶 21 个原生 + 2 个置顶 LCU `gui.*` = 23，全量通过 `mount.call` 穿透）
 
 | 工具 | 说明 | 关键注解 |
 | :--- | :--- | :--- |
@@ -67,7 +67,7 @@ HTTPS MCP 端点控制一台 Mac：shell、文件、GUI（cua-driver）、本机
 | `fs.write` / `fs.edit` | 写/追加文件并自动拍摄 SHA-256 写前快照；`fs.edit` 精确唯一替换优先，未命中时回退行尾空白剥离与相对缩进自适应对齐唯一匹配 | `destructiveHint=true` |
 | `fs.undo` | 按 `snapshot_id` 或 `path` 一键还原写改或从废纸篓恢复（新建文件移入 `~/.Trash`） | 非破坏性 |
 | `fs.list` / `fs.search` | 目录列表（支持 `depth` 递归树并自动跳过 `.git`/构建缓存/密钥目录） / `rg`（或 `grep`）内容搜索 | 只读 |
-| `mount.tools` / `mount.call` | 查询与穿透调用所有已挂载 MCP 的全量工具（含未置顶的 48+ GUI 工具） | `tools` 只读，`call` 破坏性 |
+| `mount.tools` / `mount.call` | 查询与穿透调用所有已挂载 MCP 的全量工具（支持非置顶或自定义挂载的动态工具） | `tools` 只读，`call` 破坏性 |
 | `job.start` | 启动异步 CLI/Profile 作业（`agent="shell"` 内置策略门控 shell；支持 `mode`、`model`、`effort`、`worktree`、`resume_job_id`、`request_id`、`output_schema`；写作业前自动打 Git `refs/dg-snapshots/<job_id>`） | `destructiveHint=true` |
 | `job.wait` | 批量阻塞等待 1–16 个 `job_ids` 合流返回干净 `result`/`session_id`/`branch`（≤ 45s） | 只读 |
 | `job.status` / `job.output` | 增量轮询进度 + 结构化结果；`job.status` 含脱敏 `progress` + `error_kind`/`hint`；按 cursor 拉全量 `.log` | 只读 |
@@ -76,9 +76,9 @@ HTTPS MCP 端点控制一台 Mac：shell、文件、GUI（cua-driver）、本机
 | `workflow.run` | 在 AST 沙箱运行多 Agent 工作流（`script`/`name`、`mode`、`resume_id`、`wait_seconds`） | `destructiveHint=true` |
 | `workflow.status` | 查询工作流步骤与事件（可 `wait_seconds`），不传 `workflow_id` 时列最近 runs | 只读 |
 | `workflow.cancel` | 取消运行中工作流及关联子作业 | `destructiveHint=true` |
-| `gui.*` | 挂载 `cua-driver` 置顶快捷子集（12 个；其余工具通过 `mount.tools`/`mount.call` 调用） | 按源/覆写注解 |
+| `gui.*` | 挂载 LCU（`lcu mcp`）：`gui.js`（`cua_repl` JS 运行时）+ `gui.js_reset`（空闲 5 分钟自动重置；应用级授权由 `lcu apps allow` / Touch ID 控制） | 按源注解（免逐步确认弹窗） |
 
-挂载工具命名：`<mount_prefix>.<original_tool>`，如 `gui.list_windows`。
+挂载工具命名：`<mount_prefix>.<original_tool>`，如 `gui.js`、`gui.js_reset`。
 
 ## 5. 关键流程
 
@@ -130,7 +130,9 @@ HTTPS MCP 端点控制一台 Mac：shell、文件、GUI（cua-driver）、本机
   留扁平只读截图链接）、`/<secret>/approve` 与 `/<secret>/audit`。
 - **`GET/POST /<secret>/audit`**：复用 Owner `scrypt` 认证、CSRF 与按 IP 限流，
   签发 HMAC `HttpOnly; SameSite=Strict` 会话 Cookie，服务端一屏渲染挂载状态、
-  最近 Workflows、Jobs 输出与当日审计时间线（标红拒绝项）。
+  最近 Workflows、Jobs 输出、当日审计时间线（标红拒绝项）以及**目录权限在线管理
+  与路径试测**（`gateway.db` 的 `path_rules` 表，最长前缀匹配，热生效并覆盖 `fs.*` /
+  `rm` / `job.*` / `workflow.*` 边界）。
 
 ## 6. 安全分层（红/黄/绿分区 + 可逆时光机）
 

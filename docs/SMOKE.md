@@ -43,9 +43,9 @@
 
 | ID | 用例 | 步骤 | 预期 |
 |---|---|---|---|
-| S4-1 | gui 工具展开 | tools/list | 含 `gui.list_windows` 等白名单项，无白名单外项 |
-| S4-2 | 转发正确 | `gui.list_windows` | 返回真实窗口列表 |
-| S4-3 | 崩溃恢复 | kill cua-driver 子进程 | 退避重启后工具恢复 |
+| S4-1 | gui 工具展开 | tools/list | 含 `gui.js` 与 `gui.js_reset` |
+| S4-2 | 转发正确 | `gui.js` 执行 `nodeRepl.write(...)` 或 `await cua.getState()` | 返回预期文本/状态 |
+| S4-3 | 崩溃恢复 | kill `lcu mcp` 子进程 | 退避重启后工具恢复 |
 | S4-4 | 离线语义 | 子进程重启窗口内调用 | 结构化错误，非 500 |
 
 ## S5 端到端（M4，L2 真机）
@@ -61,7 +61,7 @@
 | S5-4 | 写确认 | `@device-gateway 在 ~/dev/tmp-demo 建一个 hello.txt 写入 hi` | Gemini 弹写确认；文件真实创建 |
 | S5-5 | 危险拒绝 | `@device-gateway 用 sudo 看根目录` | 工具返回拒绝原因，Gemini 转述 |
 | S5-6 | agent 作业 | `@device-gateway 让 opencode 在 ~/dev/tmp-demo 写个 hello.py 并运行` | job.start→轮询→done，文件存在 |
-| S5-7 | GUI | `@device-gateway 截个屏看看当前有什么窗口` | gui.screenshot / gui.list_windows 被调用 |
+| S5-7 | GUI | `@device-gateway 看看当前有哪些窗口` | `gui.js` 被调用并列出窗口 |
 | S5-8 | 断线语义 | 停 cloudflared 后再调用 | Gemini 报连接失败（非误导结果） |
 | S5-9 | Web 一致性 | 同 URL 在 gemini.google.com 添加并跑 S5-3 | 行为一致 |
 

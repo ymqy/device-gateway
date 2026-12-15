@@ -1,7 +1,7 @@
 # DeviceGateway
 
 Expose your Mac to Gemini (Web & Desktop "Cloud MCP") as one custom app = one
-device: shell, surgical file tools, GUI (`cua-driver`), local coding agents
+device: shell, surgical file tools, GUI (`LCU`), local coding agents
 (`codex` / `opencode` / `claude` with Markdown profiles, session resume, git
 worktrees, fan-in waits, and resumable AST-sandboxed workflows), skills, and
 declaratively mounted stdio MCP servers — behind OAuth 2.1 + DCR on a single
@@ -47,14 +47,14 @@ uv run pytest -q && uv run ruff check
 | Path | Auth | Purpose |
 | :--- | :--- | :--- |
 | `/<pathSecret>/mcp` | Bearer | MCP Streamable HTTP endpoint |
-| `/<pathSecret>/audit` | Owner password cookie | Server-rendered activity & audit review page (today's JSONL timeline, jobs, workflows) |
+| `/<pathSecret>/audit` | Owner password cookie | Server-rendered activity, audit review & online per-directory permissions (`none` / `read` / `read_write`) page |
 | `/<pathSecret>/approve` | Owner password | OAuth browser approval page (5 failed attempts/min per-IP limit + cross-origin guard) |
 | `/<pathSecret>/shots/<name>` | none (capability URL) | Read-only flat PNG/JPG drop-zone with 7-day retention |
 | `/<pathSecret>/status` | loopback only | Local status snapshot for `dg status` (proxy headers rejected with 403) |
 | `/healthz` | none | `{ok, deviceName, version}` |
 | `/register`, `/authorize`, `/token`, `/revoke`, `/.well-known/*` | OAuth 2.1 | DCR, PKCE, refresh rotation, RFC 7009 revocation |
 
-## Tools (21 native + 12 pinned `gui.*` = 33, plus unlimited `mount.call`)
+## Tools (21 native + 2 pinned LCU `gui.*` = 23, plus unlimited `mount.call`)
 
 | Tool | Purpose | Annotations |
 | :--- | :--- | :--- |
@@ -73,7 +73,7 @@ uv run pytest -q && uv run ruff check
 | `workflow.run` | Run AST-sandboxed resumable workflow (`agent`, `parallel`, `pipeline`, `phase`, `shell`, `log`, `args`) | destructiveHint |
 | `workflow.status` | Inspect steps/events (optional `wait_seconds`), or list recent runs | read-only |
 | `workflow.cancel` | Cancel running workflow and active child jobs | destructiveHint |
-| `gui.*` | Pinned `cua-driver` shortcuts (12 tools; remaining 48+ tools accessible via `mount.tools`/`mount.call`) | per source/override |
+| `gui.*` | Pinned LCU (`lcu mcp`) shortcuts (`gui.js`, `gui.js_reset`; auto-resets after 5 min idle; per-app Touch ID approval via `lcu apps allow`) | per source/override |
 
 ## Layered Architecture (`src/device_gateway/`)
 
