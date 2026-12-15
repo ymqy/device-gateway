@@ -213,10 +213,10 @@ async def test_builtin_shell_job_and_tool_count_e2e(dg_home: Path, tmp_path: Pat
         async with mcp_session(gw) as session:
             tools = (await session.list_tools()).tools
             names = {t.name for t in tools}
-            # 21 native (+ 12 pinned gui.* = 33 when mounted)
+            # 21 native (+ 2 pinned LCU gui.* = 23 when mounted)
             native = [t for t in tools if not t.name.startswith("gui.")]
             assert len(native) == 21, len(native)
-            assert len(tools) in (21, 33), len(tools)
+            assert len(tools) in (21, 23), len(tools)
             assert {"shell.exec", "job.start", "fs.undo", "mount.tools", "mount.call"} <= names
             for t in native:
                 dumped = json.dumps(t.input_schema)

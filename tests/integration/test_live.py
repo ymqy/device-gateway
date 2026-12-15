@@ -1,4 +1,4 @@
-"""Live smoke: real local agent CLI and real cua-driver MCP server."""
+"""Live smoke: real local agent CLI and real LCU MCP server."""
 
 from __future__ import annotations
 
@@ -13,7 +13,12 @@ from device_gateway.core.config import Config
 from device_gateway.orchestration.jobs import JobManager
 from helpers import mcp_session, running_gateway
 
-GUI_WHITELIST = ["list_windows", "list_apps"]
+
+def _find_lcu() -> str | None:
+    default = Path.home() / ".local" / "share" / "lcu" / "current" / "bin" / "lcu"
+    if default.is_file():
+        return str(default)
+    return shutil.which("lcu")
 
 
 @pytest.mark.live
@@ -38,15 +43,19 @@ def test_opencode_real_job(dg_home: Path, tmp_path: Path):
 
 
 @pytest.mark.live
-@pytest.mark.skipif(shutil.which("cua-driver") is None, reason="cua-driver binary not installed")
+@pytest.mark.skipif(_find_lcu() is None, reason="lcu binary not installed")
 @pytest.mark.asyncio
-async def test_cua_driver_mount_live(dg_home: Path):
+async def test_lcu_mount_live(dg_home: Path):
+    lcu_bin = _find_lcu()
+    assert lcu_bin is not None
     cfg = {
         "mounts": {
             "gui": {
-                "command": shutil.which("cua-driver"),
+                "command": lcu_bin,
                 "args": ["mcp"],
-                "tools": GUI_WHITELIST,
+                "tools": ["js", "js_reset"],
+                "resetTool": "js_reset",
+                "idleResetSeconds": 300,
             }
         }
     }
@@ -56,12 +65,21 @@ async def test_cua_driver_mount_live(dg_home: Path):
             deadline = time.time() + 30
             while time.time() < deadline:
                 tools = {t.name: t for t in (await session.list_tools()).tools}
-                if "gui.list_windows" in tools:
+                if "gui.js" in tools:
                     break
                 await asyncio.sleep(0.5)
-            assert "gui.list_windows" in tools and "gui.kill_app" not in tools
+            assert "gui.js" in tools and "gui.js_reset" in tools
+            assert tools["gui.js"].annotations.read_only_hint is True
 
-            result = await session.call_tool("gui.list_windows", {})
-            assert result.content[0].text.strip()
-            if not result.is_error and result.structured_content is not None:
-                assert isinstance(result.structured_content.get("windows"), list)
+            reset_res = await session.call_tool("gui.js_reset", {})
+            assert not reset_res.is_error
+
+            result = await session.call_tool(
+                "gui.js",
+                {"code": 'nodeRepl.write("DG_LCU_OK")', "title": "Smoke test LCU REPL"},
+            )
+            assert not result.is_error
+            text = "\n".join(
+                getattr(item, "text", "") for item in result.content if getattr(item, "text", None)
+            )
+            assert "DG_LCU_OK" in text, text

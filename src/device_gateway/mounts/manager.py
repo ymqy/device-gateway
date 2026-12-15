@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -49,6 +51,8 @@ class _Mount:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     dead: asyncio.Event = field(default_factory=asyncio.Event)
     initial_done: asyncio.Event = field(default_factory=asyncio.Event)
+    dirty: bool = False
+    last_used_at: float | None = None
 
 
 class MountManager:
@@ -110,11 +114,12 @@ class MountManager:
 
     @staticmethod
     def _stdio_params(mount: _Mount) -> StdioServerParameters:
+        cmd = os.path.expanduser(mount.cfg.command)
         if sys.platform == "darwin" and mount.cfg.disclaim:
             command = sys.executable
-            args = ["-m", "device_gateway.mounts.disclaim", mount.cfg.command, *mount.cfg.args]
+            args = ["-m", "device_gateway.mounts.disclaim", cmd, *mount.cfg.args]
         else:
-            command = mount.cfg.command
+            command = cmd
             args = list(mount.cfg.args)
         return StdioServerParameters(command=command, args=args, env=dict(mount.cfg.env) or None)
 
@@ -128,6 +133,8 @@ class MountManager:
                     await self._sync_tools(mount, session)
                     mount.session = session
                     mount.dead.clear()
+                    mount.dirty = False
+                    mount.last_used_at = None
                     mount.ever_connected = True
                     mount.status = STATUS_CONNECTED
                     mount.last_error = None
@@ -191,12 +198,15 @@ class MountManager:
         pinned_map: dict[str, str] = {}
         all_tools: list[types.Tool] = []
         all_map: dict[str, str] = {}
+        note = mount.cfg.descriptionNote.strip()
         for t in result.tools:
             gw_name = f"{mount.prefix}.{t.name}"
+            base_desc = f"[mounted from {mount.prefix}]\n{t.description or ''}".strip()
+            desc = f"{base_desc}\n\n[gateway note] {note}" if note else base_desc
             wrapped = types.Tool(
                 name=gw_name,
                 title=t.title,
-                description=f"[mounted from {mount.prefix}]\n{t.description or ''}".strip(),
+                description=desc,
                 input_schema=sanitize_tool_parameters(dict(t.input_schema or {"type": "object"})),
                 output_schema=dict(t.output_schema) if t.output_schema is not None else None,
                 annotations=self._effective_annotations(mount, t.name, t.annotations),
@@ -306,7 +316,28 @@ class MountManager:
             if (session := mount.session) is None:
                 return self._unavailable(mount)
             try:
-                return await session.call_tool(original, arguments)
+                reset_tool = mount.cfg.resetTool.strip()
+                idle_s = mount.cfg.idleResetSeconds
+                if (
+                    reset_tool
+                    and idle_s > 0
+                    and original != reset_tool
+                    and mount.dirty
+                    and mount.last_used_at is not None
+                    and (time.monotonic() - mount.last_used_at) >= idle_s
+                    and reset_tool in mount.all_tool_map.values()
+                ):
+                    log.info("mount %s idle >= %ss; running %s", mount.prefix, idle_s, reset_tool)
+                    await session.call_tool(reset_tool, {})
+                    mount.dirty = False
+                result = await session.call_tool(original, arguments)
+                if reset_tool and original == reset_tool:
+                    mount.dirty = False
+                    mount.last_used_at = None
+                else:
+                    mount.dirty = True
+                    mount.last_used_at = time.monotonic()
+                return result
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

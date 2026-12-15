@@ -61,6 +61,8 @@ _ACTION_LABELS: dict[str, tuple[str, str]] = {
     "skill.list": ("技能列表", "List Skills"),
     "skills.list": ("技能列表", "List Skills"),
     "skill.run": ("运行技能", "Run Skill"),
+    "gui.js": ("GUI 脚本", "GUI Script"),
+    "gui.js_reset": ("重置 GUI 会话", "Reset GUI"),
     "gui.launch_app": ("启动应用", "Launch App"),
     "gui.kill_app": ("结束应用", "Kill App"),
     "gui.list_apps": ("应用列表", "List Apps"),
@@ -196,6 +198,20 @@ def _summarize_step(step: Any) -> str:
 
 def _summarize_gui(tool: str, args: dict[str, Any], lang: str) -> str:
     zh = lang != "en"
+    if tool == "gui.js":
+        title = str(args.get("title") or "").strip()
+        if title:
+            return _clip(title, 80)
+        code = str(args.get("code") or "")
+        for raw_line in code.splitlines():
+            line = raw_line.strip()
+            if line and not line.startswith("//"):
+                return _clip(line, 80)
+        return "执行脚本" if zh else "run JS"
+
+    if tool == "gui.js_reset":
+        return "清空 REPL 会话" if zh else "reset REPL session"
+
     if tool in ("gui.launch_app", "gui.kill_app"):
         target = args.get("bundle_id") or args.get("app") or args.get("name") or ""
         urls = args.get("urls")

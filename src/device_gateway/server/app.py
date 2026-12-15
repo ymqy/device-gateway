@@ -52,16 +52,16 @@ _INSTRUCTIONS = (
     "`skill.list(name=...)` BEFORE specialized tasks (browser, virtual screens, iOS, Jev closed "
     "loops) to read the full SKILL.md read-only; use `job.start`/`job.wait`/`workflow.run` for "
     "async coding/agent work (write jobs auto-pin Git refs/dg-snapshots/<job_id>). Tools named "
-    "<prefix>.<tool> (e.g. gui.*) are pinned shortcuts for mounted MCP servers sharing one "
-    "persistent backend — use `mount.tools` and `mount.call` to inspect and call ANY mounted "
-    "tool beyond the pinned shortcuts (e.g. gui.run_script, gui.hotkey, gui.invoke_menu, "
-    "gui.verify_state). For `gui.*` multi-step work, pick ONE short unique `session` label per "
-    "task/conversation and pass that exact same `session` on every `gui.*` call that accepts it "
-    "(do not rename mid-task or omit `session` once chosen, so `element_token` snapshots stay "
-    "valid and isolated across concurrent clients); prefer `gui.run_steps` with `observe:{}` to "
-    "batch actions and `since:\"latest\"` on `gui.get_window_state` re-reads. For screenshot "
-    "links, write screenshot_out_file=~/.device-gateway/shots/<name>.png and reference "
-    "<same-origin>/shots/<name>.png."
+    "<prefix>.<tool> (e.g. gui.js, gui.js_reset) are pinned shortcuts for mounted MCP servers "
+    "sharing one persistent backend — use `mount.tools` and `mount.call` to inspect and call ANY "
+    "mounted tool beyond the pinned shortcuts. For GUI control (`gui.js` / `gui.js_reset` via "
+    "LCU): the gateway auto-resets the shared `cua_repl` JS state after 5 min idle; call "
+    "`gui.js_reset` first when starting a fresh task immediately or encountering stale bindings, "
+    "then run a single bootstrap expression (`await cua.getState()` or `let app = await "
+    'cua.getApp("...")`) to load the API documentation. If LCU reports that an app requires '
+    "approval (`lcu apps allow <App>`), inform the user (requires Touch ID on the Mac) instead "
+    "of retrying in a loop. For screenshot links viewable in chat, save images under "
+    "~/.device-gateway/shots/<name>.png and reference <same-origin>/shots/<name>.png."
 )
 
 

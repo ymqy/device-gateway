@@ -141,6 +141,39 @@ def test_format_audit_entry_semantic_shapes_zh_and_en():
     assert launch["action_label"] == "Launch App"
     assert "com.apple.TextEdit" in launch["summary"] and "a.txt" in launch["summary"]
 
+    lcu_js = format_audit_entry(
+        {
+            "ts": "2026-12-09T21:00:00+08:00",
+            "tool": "gui.js",
+            "args": {"title": "Inspect TextEdit", "code": "await cua.getState()"},
+            "ok": True,
+            "duration_ms": 120.0,
+        },
+        lang="zh",
+    )
+    assert lcu_js["category"] == "gui"
+    assert lcu_js["action_label"] == "GUI 脚本"
+    assert lcu_js["summary"] == "Inspect TextEdit"
+
+    lcu_code_only = format_audit_entry(
+        {
+            "ts": "2026-12-09T21:00:01+08:00",
+            "tool": "gui.js",
+            "args": {"code": "// comment\nawait cua.getState()"},
+            "ok": True,
+        },
+        lang="en",
+    )
+    assert lcu_code_only["action_label"] == "GUI Script"
+    assert lcu_code_only["summary"] == "await cua.getState()"
+
+    lcu_reset = format_audit_entry(
+        {"ts": "2026-12-09T21:00:02+08:00", "tool": "gui.js_reset", "args": {}, "ok": True},
+        lang="zh",
+    )
+    assert lcu_reset["action_label"] == "重置 GUI 会话"
+    assert lcu_reset["summary"] == "清空 REPL 会话"
+
     sh_masked = format_audit_entry(
         {"ts": "2026-12-02T14:50:17+08:00", "tool": "shell.exec", "args": {"cmd": "<8 words>"}},
         lang="zh",

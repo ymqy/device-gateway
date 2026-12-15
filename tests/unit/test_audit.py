@@ -12,6 +12,7 @@ import pytest
 from device_gateway.server.audit import (
     AuditMiddleware,
     AuditWriter,
+    inspect_tool_result,
     project_audit_entries,
     read_audit_day,
     read_audit_entries,
@@ -48,6 +49,26 @@ def test_summarize_args_and_truncation():
         "job_id": "j1",
         "cursor": 42,
     }
+    js_sum = summarize_args(
+        "gui.js",
+        {"title": "Type key", "code": 'await app.type("API_KEY=sk-abcdefghijklmnop")'},
+        shell_full=False,
+    )
+    assert "sk-abcdefghijklmnop" not in js_sum["code"]
+    assert "API_KEY=***" in js_sum["code"]
+
+
+def test_inspect_tool_result_scans_mixed_image_and_text_content():
+    mixed_err = {
+        "isError": True,
+        "content": [
+            {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+            {"type": "text", "text": "Computer Use was not approved for Safari"},
+        ],
+    }
+    ok, err, rule = inspect_tool_result(mixed_err)
+    assert ok is False and rule is None
+    assert "Computer Use was not approved for Safari" in (err or "")
 
 
 async def test_middleware_records_wire_dict_and_ok_false_and_reader(dg_home):

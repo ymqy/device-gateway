@@ -85,6 +85,8 @@ def summarize_args(tool: str, args: dict[str, Any], shell_full: bool) -> dict[st
                 if shell_full
                 else f"<{len(str(v).split())} words>"
             )
+        elif tool == "gui.js" and k == "code":
+            summary[k] = redact_command_secrets(str(v), max_chars=240)
         elif isinstance(v, str) and len(v) > _MAX_VALUE_CHARS:
             summary[k] = v[:_MAX_VALUE_CHARS] + f"... ({len(v)} chars)"
         else:
@@ -92,37 +94,47 @@ def summarize_args(tool: str, args: dict[str, Any], shell_full: bool) -> dict[st
     return summary
 
 
-def _extract_snapshot_id(result: Any) -> str | None:
+def _iter_text_blocks(result: Any) -> list[str]:
     content = _get(result, "content") or ()
-    text = _get(content[0], "text") if content else None
-    if isinstance(text, str) and text.lstrip().startswith("{"):
-        with contextlib.suppress(ValueError):
-            obj = json.loads(text)
-            if isinstance(obj, dict) and isinstance(obj.get("snapshot_id"), str):
-                return str(obj["snapshot_id"])
+    texts: list[str] = []
+    for item in content:
+        txt = _get(item, "text")
+        if isinstance(txt, str) and txt.strip():
+            texts.append(txt)
+    return texts
+
+
+def _extract_snapshot_id(result: Any) -> str | None:
+    for text in _iter_text_blocks(result):
+        if text.lstrip().startswith("{"):
+            with contextlib.suppress(ValueError):
+                obj = json.loads(text)
+                if isinstance(obj, dict) and isinstance(obj.get("snapshot_id"), str):
+                    return str(obj["snapshot_id"])
     return None
 
 
 def inspect_tool_result(result: Any) -> tuple[bool, str | None, str | None]:
     """Return `(ok, error, rule)` from serialized wire dicts or CallToolResult objects."""
     is_err = bool(_get(result, "isError", "is_error"))
-    content = _get(result, "content") or ()
-    text = _get(content[0], "text") if content else None
+    texts = _iter_text_blocks(result)
 
     parsed: dict[str, Any] | None = None
-    if isinstance(text, str) and text.lstrip().startswith("{"):
-        with contextlib.suppress(ValueError):
-            obj = json.loads(text)
-            if isinstance(obj, dict):
-                parsed = obj
+    for text in texts:
+        if text.lstrip().startswith("{"):
+            with contextlib.suppress(ValueError):
+                obj = json.loads(text)
+                if isinstance(obj, dict):
+                    parsed = obj
+                    break
 
     if is_err or (parsed is not None and parsed.get("ok") is False):
         if parsed is not None:
             err = str(parsed["error"])[:200] if parsed.get("error") else None
             rule = parsed["rule"] if isinstance(parsed.get("rule"), str) else None
             return False, err, rule
-        err = text.strip()[:200] if isinstance(text, str) and text.strip() else None
-        return False, err, None
+        first_text = texts[0].strip()[:200] if texts else None
+        return False, first_text, None
     return True, None, None
 
 

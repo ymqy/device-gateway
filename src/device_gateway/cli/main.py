@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -217,6 +218,56 @@ def status(timeout: float) -> None:
         click.echo(f"  {m['name']:<12} {m['status']} ({detail})")
 
 
+def _doctor_check_lcu(cmd: str, prefix: str, report: Any) -> None:
+    try:
+        st = subprocess.run(  # noqa: S603
+            [cmd, "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except OSError as exc:
+        report("FAIL", f"mount.{prefix}", f"{cmd} failed: {exc}")
+        return
+    if st.returncode != 0:
+        detail = (st.stderr or st.stdout).strip() or f"exit {st.returncode}"
+        report("FAIL", f"mount.{prefix}", f"{cmd} status failed: {detail}")
+        return
+    try:
+        status_obj = json.loads(st.stdout)
+    except ValueError:
+        report("FAIL", f"mount.{prefix}", f"{cmd} status returned invalid JSON")
+        return
+
+    ver = str(status_obj.get("lcu_version") or "?")
+    app_info = status_obj.get("app") if isinstance(status_obj.get("app"), dict) else {}
+    app_path = str(app_info.get("path") or "")
+    app_ver = str(app_info.get("version") or "?")
+    if not app_path or not Path(app_path).exists():
+        report("FAIL", f"mount.{prefix}", f"LCU v{ver} missing ChatGPT.app at {app_path or '?'}")
+        return
+
+    apps_summary = ""
+    try:
+        ap = subprocess.run(  # noqa: S603
+            [cmd, "apps", "list", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if ap.returncode == 0:
+            apps_obj = json.loads(ap.stdout)
+            apps_list = apps_obj.get("apps") if isinstance(apps_obj, dict) else None
+            if isinstance(apps_list, list):
+                apps_summary = f", {len(apps_list)} approved apps"
+    except (OSError, ValueError):
+        pass
+
+    report("OK", f"mount.{prefix}", f"{cmd} (v{ver}, ChatGPT {app_ver}{apps_summary})")
+
+
 @main.command()
 def doctor() -> None:
     """Verify config, credentials, external CLIs (trash, mounts, agents), and gateway health."""
@@ -258,8 +309,18 @@ def doctor() -> None:
             if not m.enabled:
                 report("OK", f"mount.{prefix}", "disabled")
             else:
-                cmd = shutil.which(m.command)
-                report("OK" if cmd else "FAIL", f"mount.{prefix}", cmd or f"not found: {m.command}")
+                expanded = os.path.expanduser(m.command)
+                cmd = shutil.which(expanded) or (
+                    expanded
+                    if os.path.isfile(expanded) and os.access(expanded, os.X_OK)
+                    else None
+                )
+                if not cmd:
+                    report("FAIL", f"mount.{prefix}", f"not found: {m.command}")
+                elif Path(cmd).name == "lcu":
+                    _doctor_check_lcu(cmd, prefix, report)
+                else:
+                    report("OK", f"mount.{prefix}", cmd)
         agents = [
             n
             for n, tmpl in sorted(cfg.resolved_agents().items())

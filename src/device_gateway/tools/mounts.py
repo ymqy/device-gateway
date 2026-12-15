@@ -35,7 +35,7 @@ def register(server: Any, mounts: MountManager) -> None:
         error_hint="call mount.tools() to list all mounted tools, or pass `tool` for full schema.",
         description=(
             "List all mounted MCP tools (including unpinned/advanced tools beyond the top-level "
-            "shortcuts) or fetch the full schema for a specific `tool` (e.g. `gui.run_script`)."
+            "shortcuts) or fetch the full schema for a specific `tool` (e.g. `gui.js`)."
         ),
     )
     server.register_tool(
@@ -46,7 +46,7 @@ def register(server: Any, mounts: MountManager) -> None:
         annotations=ToolAnnotations(
             read_only_hint=False, destructive_hint=True, open_world_hint=False
         ),
-        error_hint="pass `tool` (e.g. `gui.run_script`) and `arguments` object.",
+        error_hint="pass `tool` (e.g. `gui.js`) and `arguments` object.",
         description=(
             "Invoke any tool on a mounted MCP server (pinned or unpinned) over the shared "
             "long-lived session. Check schema first with `mount.tools(tool=...)`."

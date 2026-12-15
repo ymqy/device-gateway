@@ -23,7 +23,13 @@ FULL = """
   "agents": {"opencode": "opencode run {prompt}"},
   "skillsDirs": ["~/.agents/skills"],
   "mounts": {
-    "gui": {"command": "cua-driver"},
+    "gui": {
+      "command": "~/.local/share/lcu/current/bin/lcu",
+      "args": ["mcp"],
+      "resetTool": "js_reset",
+      "idleResetSeconds": 300,
+      "descriptionNote": "shared REPL"
+    },
     "extra": {
       "command": "some-mcp", "args": ["serve", "--x"], "env": {"K": "V"},
       "tools": ["t1", "t2"], "readOnlyTools": ["t1"], "destructiveTools": ["t2"],
@@ -62,10 +68,19 @@ def test_full_file(dg_home):
     assert cfg.roots == ["~/dev"]
     assert cfg.agents["opencode"] == "opencode run {prompt}"
     assert cfg.skillsDirs == ["~/.agents/skills"]
-    assert cfg.mounts["gui"].command == "cua-driver"
-    assert cfg.mounts["gui"].args == [] and cfg.mounts["gui"].tools == []
+    assert cfg.mounts["gui"].command == "~/.local/share/lcu/current/bin/lcu"
+    assert cfg.mounts["gui"].args == ["mcp"] and cfg.mounts["gui"].tools == []
+    assert cfg.mounts["gui"].resetTool == "js_reset"
+    assert cfg.mounts["gui"].idleResetSeconds == 300
+    assert cfg.mounts["gui"].descriptionNote == "shared REPL"
     assert cfg.mounts["gui"].enabled is True and cfg.mounts["gui"].disclaim is True
     assert cfg.mounts["gui"].env == {}
+    init_gui = default_init_config("s3cr3t")["mounts"]["gui"]
+    assert init_gui["command"].endswith("/bin/lcu")
+    assert init_gui["args"] == ["mcp"]
+    assert init_gui["tools"] == ["js", "js_reset"]
+    assert init_gui["resetTool"] == "js_reset"
+    assert init_gui["idleResetSeconds"] == 300
     extra = cfg.mounts["extra"]
     assert extra.command == "some-mcp" and extra.args == ["serve", "--x"]
     assert extra.env == {"K": "V"} and extra.tools == ["t1", "t2"] and extra.enabled is False
@@ -125,6 +140,11 @@ def test_explicit_public_base_url_wins_over_port():
         ),
         ({"mounts": {"gui": {"command": "x", "enabled": "yes"}}}, "must be a boolean"),
         ({"mounts": {"gui": {"command": "x", "disclaim": "yes"}}}, "must be a boolean"),
+        (
+            {"mounts": {"gui": {"command": "x", "idleResetSeconds": 60}}},
+            "idleResetSeconds requires resetTool",
+        ),
+        ({"mounts": {"gui": {"command": "x", "idleResetSeconds": -1}}}, "out of range"),
         ({"mounts": {"bad prefix": {"command": "x"}}}, "mount prefix"),
         ({"policy": {"nope": 1}}, "unknown policy keys"),
         ({"logging": {"shellCommands": "yes"}}, "must be a boolean"),

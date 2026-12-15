@@ -22,19 +22,11 @@ DEFAULT_AGENT_TEMPLATES: dict[str, str] = {
 }
 DEFAULT_SKILLS_DIRS: tuple[str, ...] = ("~/.agents/skills",)
 DEFAULT_RULES_FILES: tuple[str, ...] = ("~/.agents/AGENTS.md",)
-DEFAULT_GUI_TOOLS: tuple[str, ...] = (
-    "list_apps",
-    "list_windows",
-    "launch_app",
-    "get_window_state",
-    "get_desktop_state",
-    "click",
-    "type_text",
-    "press_key",
-    "scroll",
-    "set_value",
-    "run_steps",
-    "kill_app",
+DEFAULT_GUI_TOOLS: tuple[str, ...] = ("js", "js_reset")
+DEFAULT_GUI_COMMAND = "~/.local/share/lcu/current/bin/lcu"
+DEFAULT_GUI_DESCRIPTION_NOTE = (
+    "Shared persistent REPL across chats: auto-resets after 5 min idle; "
+    "call gui.js_reset first if starting a fresh task immediately or hitting stale bindings."
 )
 _CFG = ConfigDict(extra="forbid", strict=True, populate_by_name=True)
 
@@ -61,6 +53,9 @@ class MountConfig(BaseModel):
     tools: list[str] = Field(default_factory=list)
     readOnlyTools: list[str] = Field(default_factory=list)
     destructiveTools: list[str] = Field(default_factory=list)
+    resetTool: str = ""
+    idleResetSeconds: int = Field(default=0, ge=0, le=86400)
+    descriptionNote: str = ""
     enabled: bool = True
     disclaim: bool = True
 
@@ -84,6 +79,8 @@ class MountConfig(BaseModel):
     def _check_annotation_overlap(self) -> MountConfig:
         if overlap := sorted(set(self.readOnlyTools) & set(self.destructiveTools)):
             raise ValueError(f"readOnlyTools and destructiveTools overlap: {overlap}")
+        if self.idleResetSeconds > 0 and not self.resetTool.strip():
+            raise ValueError("idleResetSeconds requires resetTool")
         return self
 
 
@@ -175,9 +172,12 @@ def default_init_config(path_secret: str) -> dict[str, Any]:
         "jobs": {"maxConcurrent": cfg.jobs.maxConcurrent},
         "mounts": {
             "gui": {
-                "command": "cua-driver",
+                "command": DEFAULT_GUI_COMMAND,
                 "args": ["mcp"],
                 "tools": list(DEFAULT_GUI_TOOLS),
+                "resetTool": "js_reset",
+                "idleResetSeconds": 300,
+                "descriptionNote": DEFAULT_GUI_DESCRIPTION_NOTE,
             }
         },
         "policy": cfg.policy.model_dump(),

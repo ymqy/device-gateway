@@ -13,8 +13,9 @@ POSIX_SPAWN_SETEXEC = 0x0040
 
 
 def resolve_mount_executable(command: str) -> str:
-    """Resolve PATH lookup and follow symlinks that target a macOS `.app` bundle."""
-    found = shutil.which(command) or command
+    """Resolve `~`, PATH lookup, and follow symlinks that target a macOS `.app` bundle."""
+    expanded = os.path.expanduser(command)
+    found = shutil.which(expanded) or expanded
     if not os.path.exists(found):
         return found
     real = os.path.realpath(found)

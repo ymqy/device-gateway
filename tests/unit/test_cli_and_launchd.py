@@ -53,7 +53,10 @@ def test_init_creates_dirs_schema_and_scrypt_idempotently(dg_home, tmp_path, mon
         assert (dg_home / d).is_dir()
     cfg = load_config()
     assert re.fullmatch(r"[A-Za-z0-9_-]{4,64}", cfg.pathSecret)
-    assert cfg.mounts["gui"].command == "cua-driver"
+    assert cfg.mounts["gui"].command.endswith("/bin/lcu")
+    assert cfg.mounts["gui"].args == ["mcp"]
+    assert cfg.mounts["gui"].resetTool == "js_reset"
+    assert cfg.mounts["gui"].idleResetSeconds == 300
     auth_data = json.loads((dg_home / "auth.json").read_text(encoding="utf-8"))
     pw = re.search(r"Owner password:\s+(\S+)", res.output).group(1)
     assert verify_password(auth_data, pw)
