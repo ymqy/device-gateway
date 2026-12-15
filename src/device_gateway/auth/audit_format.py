@@ -49,6 +49,8 @@ _ACTION_LABELS: dict[str, tuple[str, str]] = {
     "fs.edit": ("编辑文件", "Edit File"),
     "fs.list": ("列出目录", "List Dir"),
     "fs.search": ("搜索文件", "Search Files"),
+    "console.path_rule_set": ("设置目录权限", "Set Path Rule"),
+    "console.path_rule_delete": ("删除目录权限", "Delete Path Rule"),
     "job.start": ("启动作业", "Start Job"),
     "job.status": ("查询作业", "Job Status"),
     "job.output": ("读取输出", "Job Output"),
@@ -100,7 +102,7 @@ def categorize_tool(tool: str) -> str:
         return "gui"
     if low.startswith(("job.", "workflow.", "skill.", "skills.")):
         return "orch"
-    if low.startswith("fs."):
+    if low.startswith(("fs.", "console.path_rule")):
         return "fs"
     if low.startswith("shell."):
         return "shell"
@@ -660,7 +662,17 @@ def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list
 
     # 2. Local Filesystem
     roots = [str(r) for r in (proto.get("roots") or [])]
+    path_rules = list(snapshot.get("path_rules") or [])
     fs_highlights: list[str] = []
+    if path_rules:
+        rw_n = sum(1 for r in path_rules if r.get("access") == "read_write")
+        ro_n = sum(1 for r in path_rules if r.get("access") == "read")
+        no_n = sum(1 for r in path_rules if r.get("access") == "none")
+        fs_highlights.append(
+            f"{len(path_rules)} 条目录规则 ({rw_n} 读写 · {ro_n} 只读 · {no_n} 禁止)"
+            if zh
+            else f"{len(path_rules)} path rules ({rw_n} rw · {ro_n} ro · {no_n} none)"
+        )
     if roots:
         preview = ", ".join(roots[:2]) + (f" (+{len(roots) - 2})" if len(roots) > 2 else "")
         fs_highlights.append(
@@ -668,7 +680,7 @@ def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list
             if zh
             else f"{len(roots)} roots: {preview}"
         )
-    else:
+    elif not path_rules:
         fs_highlights.append("未配置 roots (仅限拒绝)" if zh else "No roots configured")
     ro, rw = _domain_counts(fs_tools)
     domains.append(
@@ -676,8 +688,8 @@ def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list
             "id": "fs",
             "title": "本地文件系统" if zh else "Local Filesystem",
             "protocol": "Native MCP",
-            "backend": "Roots Guard",
-            "status": "ready" if roots else "limited",
+            "backend": "ACL + Roots Guard" if path_rules else "Roots Guard",
+            "status": "ready" if (roots or path_rules) else "limited",
             "tools": fs_tools,
             "read_only_count": ro,
             "write_count": rw,

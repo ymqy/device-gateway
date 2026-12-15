@@ -589,8 +589,11 @@ _DASHBOARD_JS = """
   document.querySelectorAll('[data-view]').forEach((b) => {
     b.addEventListener('click', () => setView(b.getAttribute('data-view') || 'sessions'));
   });
+  const urlView = new URLSearchParams(location.search).get('view');
   const savedView = localStorage.getItem(viewKey);
-  if (savedView && document.querySelector(`[data-view="${savedView}"]`)) {
+  if (urlView && document.querySelector(`[data-view="${urlView}"]`)) {
+    setView(urlView);
+  } else if (savedView && document.querySelector(`[data-view="${savedView}"]`)) {
     setView(savedView);
   } else {
     setView('sessions');
@@ -1150,6 +1153,78 @@ _DASHBOARD_JS = """
     const l = document.getElementById('launcher');
     if (l) { l.open = true; l.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
   });
+
+  const permForm = document.getElementById('perm-check-form');
+  const permInput = document.getElementById('perm-check-input');
+  const permOut = document.getElementById('perm-check-out');
+  if (permForm && permInput && permOut) {
+    const addBadge = (parent, label, ok) => {
+      const span = document.createElement('span');
+      span.className = `pill ${ok ? 'ok' : 'bad'}`;
+      span.textContent = label;
+      parent.appendChild(span);
+    };
+    permForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const raw = (permInput.value || '').trim();
+      if (!raw) return;
+      permOut.classList.remove('hide');
+      permOut.textContent = isZh ? '正在检测...' : 'Checking...';
+      try {
+        const url = `${location.pathname}/check-path?path=${encodeURIComponent(raw)}`;
+        const resp = await fetch(url, { credentials: 'same-origin' });
+        const data = await resp.json();
+        permOut.textContent = '';
+        if (!resp.ok || !data.ok) {
+          const errDiv = document.createElement('div');
+          errDiv.className = 'err-inline';
+          errDiv.textContent = data.error || `HTTP ${resp.status}`;
+          permOut.appendChild(errDiv);
+          return;
+        }
+        const top = document.createElement('div');
+        top.className = 'act-head';
+        top.style.gap = '8px';
+        const codeEl = document.createElement('code');
+        codeEl.textContent = data.resolved;
+        top.appendChild(codeEl);
+        const zonePill = document.createElement('span');
+        zonePill.className = 'pill info';
+        zonePill.textContent = `${isZh ? '基准区' : 'Zone'}: ${data.zone} (${data.zone_detail})`;
+        top.appendChild(zonePill);
+        if (data.matched_rule) {
+          const rPill = document.createElement('span');
+          rPill.className = 'pill acc';
+          const mLbl = isZh ? '命中规则' : 'Matched';
+          rPill.textContent = `${mLbl}: ${data.matched_rule.path} = ${data.matched_rule.access}`;
+          top.appendChild(rPill);
+        }
+        permOut.appendChild(top);
+
+        const row = document.createElement('div');
+        row.className = 'meta-pills';
+        row.style.marginTop = '8px';
+        const allowTxt = isZh ? '允许' : 'Allow';
+        const denyTxt = isZh ? '拒绝' : 'Deny';
+        addBadge(row, `${isZh ? '读' : 'Read'}: ${data.read ? allowTxt : denyTxt}`, data.read);
+        addBadge(row, `${isZh ? '写' : 'Write'}: ${data.write ? allowTxt : denyTxt}`, data.write);
+        const delLbl = isZh ? '删(rm)' : 'Delete';
+        addBadge(row, `${delLbl}: ${data.delete ? allowTxt : denyTxt}`, data.delete);
+        permOut.appendChild(row);
+
+        const reasons = [data.read_reason, data.write_reason, data.delete_reason].filter(Boolean);
+        if (reasons.length) {
+          const detail = document.createElement('div');
+          detail.className = 'muted xs';
+          detail.style.marginTop = '6px';
+          detail.textContent = reasons.join(' · ');
+          permOut.appendChild(detail);
+        }
+      } catch (err) {
+        permOut.textContent = String(err);
+      }
+    });
+  }
 })();
 """
 
@@ -1281,6 +1356,44 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "view_audit": ("审计时间线", "Audit Timeline"),
     "view_jobs": ("近期作业", "Recent Jobs"),
     "view_workflows": ("近期工作流", "Recent Workflows"),
+    "view_permissions": ("目录权限", "Permissions"),
+    "perm_title": (
+        "目录读写权限管理（最长路径优先 · 保存即热生效）",
+        "Directory Permissions (Longest-Prefix · Hot Reload)",
+    ),
+    "perm_scope_note": (
+        "强拦截范围：fs.read/write/edit/list/search、rm 废纸篓守卫、"
+        "以及 job/workflow 的工作目录与读写模式。"
+        "注意：~/.ssh、~/.aws、~/.device-gateway 等密钥目录永久锁死不可放开；"
+        "shell.exec 任意命令与 gui.js 桌面操作不经由本层拦截。",
+        "Enforced across fs.* tools, rm trash guard, and job/workflow cwd+mode checks. "
+        "Secret dirs (~/.ssh, ~/.device-gateway, etc.) are permanently locked. "
+        "Arbitrary shell.exec commands and gui.js desktop actions are outside this guard.",
+    ),
+    "perm_add_btn": ("保存规则", "Save Rule"),
+    "perm_path_ph": (
+        "输入目录路径，例如 ~/dev/my-project 或 ~/Documents",
+        "Directory path, e.g. ~/dev/my-project",
+    ),
+    "perm_note_ph": ("备注（可选）", "Note (optional)"),
+    "perm_none": ("禁止", "Deny (none)"),
+    "perm_read": ("只读", "Read-only"),
+    "perm_rw": ("读写", "Read & Write"),
+    "perm_del": ("删除", "Delete"),
+    "perm_empty": (
+        "尚未配置自定义目录规则，当前按 config.roots 与默认四区策略"
+        "（~/.ssh 等密钥禁止，~/dev 等可写，~/Documents 等只读）运行。",
+        "No custom directory rules yet. Falling back to config.roots and default 4-zone policy.",
+    ),
+    "perm_sim_title": (
+        "路径权限试测（验证最长前缀命中与读/写/删实际结果）",
+        "Path Access Simulator",
+    ),
+    "perm_sim_ph": (
+        "输入任意文件或目录路径测试，如 ~/Documents/secret.txt",
+        "Test any path, e.g. ~/Documents/secret.txt",
+    ),
+    "perm_sim_btn": ("试测", "Check"),
     "stack_drawer_p": ("展开 L1–L4 编排栈与全部", "Inspect L1–L4 Stack & All"),
     "stack_drawer_s": ("个工具详情", "Tools"),
     "sess_search_ph": (
@@ -2940,6 +3053,126 @@ def _render_session_explorer(
     )
 
 
+def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -> str:
+    zh = lang != "en"
+    rules = list(snapshot.get("path_rules") or [])
+    suggested = [str(p) for p in (snapshot.get("suggested_paths") or [])]
+    proto = snapshot.get("protocol") or {}
+    roots = [str(r) for r in (proto.get("roots") or [])]
+
+    datalist_opts = "".join(f"<option value='{_esc(p)}'>" for p in suggested)
+    unset_lbl = "未设置（按四区基线）" if zh else "unset (4-zone baseline)"
+    baseline = f"{'当前' if zh else 'Active'} config.roots: " + (
+        ", ".join(roots) if roots else unset_lbl
+    )
+
+    add_form = (
+        f"<form method='post' action='?day={_esc(day)}' class='row' "
+        "style='gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap'>"
+        "<input type='hidden' name='action' value='upsert_path_rule'>"
+        "<input type='hidden' name='view' value='permissions'>"
+        "<input type='text' name='path' list='dg-suggested-paths' required "
+        f"placeholder='{_esc(t(lang, 'perm_path_ph'))}' "
+        "style='flex:2;min-width:240px'>"
+        f"<datalist id='dg-suggested-paths'>{datalist_opts}</datalist>"
+        "<select name='access' style='min-width:120px'>"
+        f"<option value='read_write'>{_esc(t(lang, 'perm_rw'))}</option>"
+        f"<option value='read'>{_esc(t(lang, 'perm_read'))}</option>"
+        f"<option value='none'>{_esc(t(lang, 'perm_none'))}</option>"
+        "</select>"
+        "<input type='text' name='note' maxlength='200' "
+        f"placeholder='{_esc(t(lang, 'perm_note_ph'))}' style='flex:1;min-width:140px'>"
+        f"<button type='submit' class='btn btn-primary'>{_esc(t(lang, 'perm_add_btn'))}</button>"
+        "</form>"
+    )
+
+    def _access_pill(acc: str) -> str:
+        if acc == "read_write":
+            return _pill(t(lang, "perm_rw"), "ok")
+        if acc == "read":
+            return _pill(t(lang, "perm_read"), "warn")
+        return _pill(t(lang, "perm_none"), "bad")
+
+    def _switch_btn(path_val: str, target_acc: str, label: str, cur_acc: str) -> str:
+        if target_acc == cur_acc:
+            return ""
+        return (
+            f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
+            "<input type='hidden' name='action' value='upsert_path_rule'>"
+            "<input type='hidden' name='view' value='permissions'>"
+            f"<input type='hidden' name='path' value='{_esc(path_val)}'>"
+            f"<input type='hidden' name='access' value='{_esc(target_acc)}'>"
+            f"<button type='submit' class='btn btn-sm'>{_esc(label)}</button></form>"
+        )
+
+    rows_html: list[str] = []
+    for r in rules:
+        p = str(r.get("path") or "")
+        acc = str(r.get("access") or "none")
+        note = str(r.get("note") or "")
+        missing_badge = (
+            "" if r.get("exists", True) else f" {_pill('不存在' if zh else 'missing', 'warn')}"
+        )
+        zone_badge = _pill(str(r.get("zone") or ""), "pill-muted")
+        actions = "".join(
+            [
+                _switch_btn(p, "read_write", t(lang, "perm_rw"), acc),
+                _switch_btn(p, "read", t(lang, "perm_read"), acc),
+                _switch_btn(p, "none", t(lang, "perm_none"), acc),
+                f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
+                "<input type='hidden' name='action' value='delete_path_rule'>"
+                "<input type='hidden' name='view' value='permissions'>"
+                f"<input type='hidden' name='path' value='{_esc(p)}'>"
+                f"<button type='submit' class='btn btn-danger btn-sm'>"
+                f"{_esc(t(lang, 'perm_del'))}</button></form>",
+            ]
+        )
+        rows_html.append(
+            "<tr>"
+            f"<td><code class='mono'>{_esc(p)}</code>{missing_badge} {zone_badge}</td>"
+            f"<td>{_access_pill(acc)}</td>"
+            f"<td class='muted xs'>{_esc(note or '-')}</td>"
+            f"<td><div class='row' style='gap:6px;flex-wrap:wrap'>{actions}</div></td>"
+            "</tr>"
+        )
+
+    table_html = (
+        "<table><thead><tr>"
+        f"<th>{'目录路径' if zh else 'Directory Path'}</th>"
+        f"<th>{'权限' if zh else 'Access'}</th>"
+        f"<th>{'备注' if zh else 'Note'}</th>"
+        f"<th>{'快捷切换' if zh else 'Actions'}</th>"
+        f"</tr></thead><tbody>{''.join(rows_html)}</tbody></table>"
+        if rows_html
+        else f"<div class='muted xs' style='padding:10px 0'>{_esc(t(lang, 'perm_empty'))}</div>"
+    )
+
+    sim_html = (
+        "<div class='telem-card' style='margin-top:14px'>"
+        f"<div class='telem-head'><strong>{_esc(t(lang, 'perm_sim_title'))}</strong></div>"
+        "<form id='perm-check-form' class='row' style='gap:8px;align-items:center'>"
+        f"<input type='text' id='perm-check-input' placeholder='{_esc(t(lang, 'perm_sim_ph'))}' "
+        "style='flex:1;min-width:240px'>"
+        f"<button type='submit' class='btn'>{_esc(t(lang, 'perm_sim_btn'))}</button>"
+        "</form>"
+        "<div id='perm-check-out' class='hide' style='margin-top:10px'></div>"
+        "</div>"
+    )
+
+    return (
+        "<div class='panel'>"
+        "<div class='telem-head' style='margin-bottom:8px'>"
+        f"<strong>{_esc(t(lang, 'perm_title'))}</strong>"
+        f"<span class='muted xs'>{_esc(baseline)}</span>"
+        "</div>"
+        f"<div class='muted xs' style='margin-bottom:12px'>{_esc(t(lang, 'perm_scope_note'))}</div>"
+        f"{add_form}"
+        f"{table_html}"
+        f"{sim_html}"
+        "</div>"
+    )
+
+
 def _render_sessions_layer(snapshot: dict[str, Any], day: str, lang: str) -> str:
     entries = snapshot["audit_entries"]
     jobs = snapshot["jobs"]
@@ -2997,6 +3230,11 @@ def _render_sessions_layer(snapshot: dict[str, Any], day: str, lang: str) -> str
         f"<div data-view-panel='workflows' class='hide'>"
         f"{_render_workflows_section(workflows, day, lang)}</div>"
     )
+    rules_n = len(snapshot.get("path_rules") or [])
+    perms_html = (
+        f"<div data-view-panel='permissions' class='hide'>"
+        f"{_render_permissions_section(snapshot, day, lang)}</div>"
+    )
 
     view_tabs = (
         "<div class='view-tabs' role='tablist'>"
@@ -3010,6 +3248,9 @@ def _render_sessions_layer(snapshot: dict[str, Any], day: str, lang: str) -> str
         "<button type='button' role='tab' aria-selected='false' class='tab' "
         "data-view='workflows'>"
         f"{_esc(t(lang, 'view_workflows'))} ({len(workflows)})</button>"
+        "<button type='button' role='tab' aria-selected='false' class='tab' "
+        "data-view='permissions'>"
+        f"{_esc(t(lang, 'view_permissions'))} ({rules_n})</button>"
         "</div>"
     )
 
@@ -3021,7 +3262,7 @@ def _render_sessions_layer(snapshot: dict[str, Any], day: str, lang: str) -> str
         f"<span class='muted xs'>{_esc(tz_lbl)}</span>"
         "</div>"
         f"{_render_date_nav(day, snapshot['available_days'], lang)}</div>"
-        f"{explorer_html}{audit_html}{jobs_html}{wfs_html}</section>"
+        f"{explorer_html}{audit_html}{jobs_html}{wfs_html}{perms_html}</section>"
     )
 
 

@@ -524,10 +524,18 @@ class WorkflowManager:
             eff_cwd = prev.get("cwd")
             eff_mode = prev["mode"]
             eff_args = json.loads(prev["args_json"])
+            if eff_cwd:
+                _, cwd_err = fs_guard.resolve_workdir(
+                    self._cfg, eff_cwd, write=(eff_mode == "workspace_write")
+                )
+                if cwd_err is not None:
+                    return cwd_err
         else:
             if mode not in jobs.VALID_MODES:
                 return {"ok": False, "error": f"mode must be one of {sorted(jobs.VALID_MODES)}"}
-            eff_cwd, cwd_err = fs_guard.resolve_workdir(self._cfg, cwd)
+            eff_cwd, cwd_err = fs_guard.resolve_workdir(
+                self._cfg, cwd, write=(mode == "workspace_write")
+            )
             if cwd_err is not None:
                 return cwd_err
             if script and name:

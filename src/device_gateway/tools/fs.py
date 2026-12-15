@@ -418,6 +418,7 @@ def fs_list(
         entries = [_entry_record(e, e.name) for e in all_entries[:cap]]
         return {"ok": True, "path": str(resolved), "entries": entries, "truncated": truncated}
 
+    rules = fs_guard.load_path_rules()
     entries = []
     truncated = False
 
@@ -431,10 +432,14 @@ def fs_list(
         for e in children:
             if e.name == ".DS_Store" or e.name in _SKIP_TREE_DIRS:
                 continue
-            if not e.is_symlink():
-                real_child = Path(os.path.realpath(e.path))
-                if fs_guard.is_protected_path(real_child, allow_read_job_logs=True) is not None:
-                    continue
+            real_child = Path(os.path.realpath(e.path))
+            if (
+                not e.is_symlink()
+                and fs_guard.is_protected_path(real_child, allow_read_job_logs=True) is not None
+            ):
+                continue
+            if fs_guard.is_denied_by_rule(real_child, rules):
+                continue
             if len(entries) >= cap:
                 truncated = True
                 return
@@ -470,8 +475,9 @@ def fs_search(cfg: Config, query: str, path: str = "", limit: int = 200) -> dict
         return _err(f"search path is not a directory: {resolved}", "give a directory")
     cap = max(1, min(int(limit), 1000))
 
+    rules = fs_guard.load_path_rules()
     rg = _rg_binary()
-    excludes = fs_guard.search_exclude_args(resolved, use_rg=rg is not None)
+    excludes = fs_guard.search_exclude_args(resolved, use_rg=rg is not None, rules=rules)
     argv = (
         [
             rg,
@@ -513,7 +519,9 @@ def fs_search(cfg: Config, query: str, path: str = "", limit: int = 200) -> dict
                 parts = line.split(":", 2)
                 if len(parts) == 3 and parts[1].isdigit():
                     real = Path(os.path.realpath(parts[0]))
-                    if fs_guard.is_protected_path(real, allow_read_job_logs=True):
+                    if fs_guard.is_protected_path(real, allow_read_job_logs=True) or (
+                        fs_guard.is_denied_by_rule(real, rules)
+                    ):
                         continue
                     item = {"file": parts[0], "line": int(parts[1]), "text": parts[2]}
                 else:

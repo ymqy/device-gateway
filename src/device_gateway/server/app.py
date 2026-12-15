@@ -31,6 +31,7 @@ from ..auth.web import is_local_request, register_approval_route, register_audit
 from ..core import paths
 from ..core.config import Config
 from ..core.db import GatewayDB
+from ..guard import fs_guard
 from ..guard.shell_policy import ensure_rm_shim
 from ..guard.snapshots import SnapshotStore
 from ..mounts.manager import MountManager
@@ -87,6 +88,36 @@ def _tail_text(path_str: str, max_bytes: int = 2000) -> str:
             return fh.read().decode("utf-8", "replace")
     except OSError:
         return ""
+
+
+def _suggested_paths() -> list[str]:
+    home = Path.home()
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def _add(p: Path) -> None:
+        if not p.is_dir():
+            return
+        real = str(Path(os.path.realpath(p)))
+        if real in seen:
+            return
+        zone, _ = fs_guard.classify_path(Path(real))
+        if zone == fs_guard.Zone.SECRET:
+            return
+        seen.add(real)
+        out.append(real)
+
+    for name in ("dev", "Desktop", "Downloads", "Documents", "Projects", "work"):
+        _add(home / name)
+    dev_dir = home / "dev"
+    if dev_dir.is_dir():
+        with contextlib.suppress(OSError):
+            for child in sorted(dev_dir.iterdir()):
+                if child.is_dir() and not child.name.startswith("."):
+                    _add(child)
+                    if len(out) >= 30:
+                        break
+    return out
 
 
 def _epoch_local_day(ts: object) -> str:
@@ -245,6 +276,21 @@ def _build_sync_snapshot(
         if snapshots is not None
         else []
     )
+    path_rules: list[dict[str, object]] = []
+    for r in job_manager._db.list_path_rules():
+        rp = Path(str(r["path"]))
+        zone, _ = fs_guard.classify_path(rp)
+        path_rules.append(
+            {
+                "path": r["path"],
+                "access": r["access"],
+                "note": r.get("note") or "",
+                "updated_at": r.get("updated_at"),
+                "exists": os.path.lexists(rp),
+                "is_dir": rp.is_dir(),
+                "zone": zone.value,
+            }
+        )
     return {
         "version": __version__,
         "device": dev,
@@ -266,6 +312,8 @@ def _build_sync_snapshot(
         "audit_entries": audit_entries,
         "audit_total": audit_total,
         "restored_snapshots": restored_snaps,
+        "path_rules": path_rules,
+        "suggested_paths": _suggested_paths(),
         "shell_commands_logged": cfg.logging.shellCommands,
         "viewer_local": is_local,
         "available_days": avail_days,
@@ -279,6 +327,7 @@ async def _handle_console_action(
     workflow_manager: workflows.WorkflowManager,
     lang: str = "zh",
     snapshots: SnapshotStore | None = None,
+    audit_writer: AuditWriter | None = None,
 ) -> tuple[str, str]:
     zh = lang != "en"
     get_f = form.get  # type: ignore[attr-defined]
@@ -359,6 +408,68 @@ async def _handle_console_action(
             return f"{lbl} {sid} -> {res.get('path')}", ""
         return "", str(res.get("error") or ("还原失败" if zh else "snapshot restore failed"))
 
+    if action == "upsert_path_rule":
+        raw_path = str(get_f("path") or "").strip()
+        access = str(get_f("access") or "").strip()
+        note = str(get_f("note") or "").strip()
+        rule, err = fs_guard.validate_path_rule(raw_path, access, note)
+        if rule is None:
+            if audit_writer is not None:
+                await anyio.to_thread.run_sync(
+                    audit_writer.record,
+                    {
+                        "ts": local_now().isoformat(timespec="milliseconds"),
+                        "tool": "console.path_rule_set",
+                        "args": {"path": raw_path, "access": access, "note": note},
+                        "ok": False,
+                        "error": err or "invalid path rule",
+                        "duration_ms": 0.0,
+                    },
+                )
+            return "", err or ("目录规则无效。" if zh else "Invalid path rule.")
+        await anyio.to_thread.run_sync(
+            lambda: job_manager._db.upsert_path_rule(rule.path, rule.access.value, rule.note)
+        )
+        if audit_writer is not None:
+            await anyio.to_thread.run_sync(
+                audit_writer.record,
+                {
+                    "ts": local_now().isoformat(timespec="milliseconds"),
+                    "tool": "console.path_rule_set",
+                    "args": {"path": rule.path, "access": rule.access.value, "note": rule.note},
+                    "ok": True,
+                    "duration_ms": 0.0,
+                },
+            )
+        lbl = "已保存目录权限" if zh else "Saved directory rule"
+        return f"{lbl}: {rule.path} ({rule.access.value})", ""
+
+    if action == "delete_path_rule":
+        raw_path = str(get_f("path") or "").strip()
+        if not raw_path:
+            return "", "缺少目录路径。" if zh else "Missing path."
+        deleted = await anyio.to_thread.run_sync(job_manager._db.delete_path_rule, raw_path)
+        if not deleted:
+            norm = str(fs_guard.resolve_target_path(raw_path, base=Path.home(), follow_leaf=True))
+            if norm != raw_path:
+                deleted = await anyio.to_thread.run_sync(job_manager._db.delete_path_rule, norm)
+        if audit_writer is not None:
+            await anyio.to_thread.run_sync(
+                audit_writer.record,
+                {
+                    "ts": local_now().isoformat(timespec="milliseconds"),
+                    "tool": "console.path_rule_delete",
+                    "args": {"path": raw_path},
+                    "ok": deleted,
+                    "duration_ms": 0.0,
+                    **({} if deleted else {"error": "rule not found"}),
+                },
+            )
+        if deleted:
+            lbl = "已删除目录规则" if zh else "Deleted directory rule"
+            return f"{lbl}: {raw_path}", ""
+        return "", f"{'未找到规则' if zh else 'Rule not found'}: {raw_path}"
+
     return "", f"{'未知操作' if zh else 'Unknown console action'}: {action}"
 
 
@@ -370,6 +481,7 @@ def _register_http_routes(
     workflow_manager: workflows.WorkflowManager,
     provider: OAuthProvider | None,
     snapshots: SnapshotStore | None = None,
+    audit_writer: AuditWriter | None = None,
 ) -> None:
     started_at = time.monotonic()
     last_sweep = -60.0
@@ -446,10 +558,27 @@ def _register_http_routes(
 
     async def on_action(action: str, form: object, lang: str) -> tuple[str, str]:
         return await _handle_console_action(
-            action, form, job_manager, workflow_manager, lang, snapshots=snapshots
+            action,
+            form,
+            job_manager,
+            workflow_manager,
+            lang,
+            snapshots=snapshots,
+            audit_writer=audit_writer,
         )
 
-    register_audit_route(server, cfg, provider, cfg.pathSecret, get_snapshot, on_action)
+    async def check_path(raw_path: str) -> dict[str, object]:
+        return await anyio.to_thread.run_sync(fs_guard.evaluate_path_access, cfg, raw_path)
+
+    register_audit_route(
+        server,
+        cfg,
+        provider,
+        cfg.pathSecret,
+        get_snapshot,
+        on_action,
+        check_path=check_path,
+    )
 
 
 def _replace_revoke_route(app: Starlette, provider: OAuthProvider) -> None:
@@ -521,6 +650,7 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
             job_manager.close()
             db.close()
 
+    audit_writer = AuditWriter(paths.audit_dir())
     server = GatewayMCPServer(
         mounts=mounts,
         name=cfg.resolved_device_name(),
@@ -528,9 +658,7 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
         instructions=profiles.build_gateway_instructions(cfg, _INSTRUCTIONS),
         auth=auth_settings,
         auth_server_provider=provider,
-        middleware=[
-            AuditMiddleware(AuditWriter(paths.audit_dir()), shell_full=cfg.logging.shellCommands)
-        ],
+        middleware=[AuditMiddleware(audit_writer, shell_full=cfg.logging.shellCommands)],
         lifespan=lifespan,
     )
     mounts.attach(server.notify_tools_changed)
@@ -543,7 +671,16 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
     profiles.register(server, cfg, job_manager)
     workflow_manager = workflows.register(server, cfg, db, job_manager)
 
-    _register_http_routes(server, cfg, mounts, job_manager, workflow_manager, provider, snapshots)
+    _register_http_routes(
+        server,
+        cfg,
+        mounts,
+        job_manager,
+        workflow_manager,
+        provider,
+        snapshots,
+        audit_writer=audit_writer,
+    )
 
     app = server.streamable_http_app(
         streamable_http_path=mcp_path,

@@ -16,7 +16,7 @@ from urllib.parse import urlencode, urlparse
 import anyio
 from mcp.server import MCPServer
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from ..core.config import Config
 from .dashboard import render_audit_dashboard, render_login_card
@@ -192,6 +192,7 @@ def register_audit_route(
     path_secret: str,
     get_snapshot: SnapshotFn,
     on_action: ActionFn,
+    check_path: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
 ) -> None:
     """Register GET/POST /<pathSecret>/audit protected by the Owner password session cookie."""
     fallback_key = secrets.token_bytes(32)
@@ -266,6 +267,8 @@ def register_audit_route(
                 err = _msg(lang, "会话已过期，请重新解锁。", "Session expired. Unlock again.")
                 return HTMLResponse(login_page(lang, err), status_code=401)
             flash_ok, flash_err = await on_action(action, form, lang)
+            if view := str(form.get("view") or "").strip():
+                q["view"] = view
             if flash_ok:
                 q["msg"] = flash_ok
             if flash_err:
@@ -296,3 +299,13 @@ def register_audit_route(
         )
         resp = HTMLResponse(html, headers={"Cache-Control": "no-store"})
         return _maybe_set_lang_cookie(resp, request, lang)
+
+    @server.custom_route(f"{audit_path}/check-path", methods=["GET"])
+    async def audit_check_path(request: Request) -> Response:
+        if not _is_authenticated(request):
+            return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+        if check_path is None:
+            return JSONResponse({"ok": False, "error": "unavailable"}, status_code=501)
+        raw = str(request.query_params.get("path") or "")
+        res = await check_path(raw)
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})

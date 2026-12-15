@@ -298,7 +298,7 @@ class JobManager:
         else:
             workdir, cwd_err = fs_guard.resolve_workdir(self._cfg, cwd)
             if cwd_err is not None:
-                return cwd_err
+                return {**cwd_err, "error_kind": "policy_denied"}
             profs = {p.name: p for p in profiles.scan_profiles(self._cfg, workdir)}
             if prof := profs.get(agent):
                 if prof.args_error:
@@ -324,6 +324,12 @@ class JobManager:
             _, err = adapters.check_agent_spec(self._cfg, resolved_agent)
             if err is not None:
                 return err
+
+        if workdir:
+            need_write = eff_mode == "workspace_write" and not worktree and not worktree_path
+            _, wd_err = fs_guard.resolve_workdir(self._cfg, workdir, write=need_write)
+            if wd_err is not None:
+                return {**wd_err, "error_kind": "policy_denied"}
 
         if adapters.is_builtin_shell(self._cfg, resolved_agent):
             if eff_effort is not None:

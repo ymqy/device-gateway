@@ -101,6 +101,12 @@ CREATE TABLE IF NOT EXISTS file_snapshots (
 );
 CREATE INDEX IF NOT EXISTS file_snapshots_path ON file_snapshots (path, created_at DESC);
 CREATE INDEX IF NOT EXISTS file_snapshots_created ON file_snapshots (created_at DESC);
+CREATE TABLE IF NOT EXISTS path_rules (
+  path TEXT PRIMARY KEY,
+  access TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  updated_at REAL NOT NULL
+);
 """
 
 _JOB_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -605,3 +611,29 @@ class GatewayDB:
                 "SELECT DISTINCT blob_sha256 FROM file_snapshots WHERE blob_sha256 IS NOT NULL"
             ).fetchall()
         return {str(r["blob_sha256"]) for r in rows if r["blob_sha256"]}
+
+    # --- Directory path rules -------------------------------------------------------
+
+    def list_path_rules(self) -> list[dict[str, Any]]:
+        return self._rows(
+            "SELECT path, access, note, updated_at FROM path_rules ORDER BY path ASC"
+        )
+
+    def upsert_path_rule(self, path: str, access: str, note: str = "") -> dict[str, Any]:
+        now = time.time()
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO path_rules (path, access, note, updated_at)"
+                " VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(path) DO UPDATE SET"
+                "   access = excluded.access,"
+                "   note = excluded.note,"
+                "   updated_at = excluded.updated_at",
+                (path, access, note, now),
+            )
+        return {"path": path, "access": access, "note": note, "updated_at": now}
+
+    def delete_path_rule(self, path: str) -> bool:
+        with self._tx() as conn:
+            cur = conn.execute("DELETE FROM path_rules WHERE path = ?", (path,))
+        return cur.rowcount > 0

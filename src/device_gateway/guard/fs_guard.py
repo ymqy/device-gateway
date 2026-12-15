@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import sqlite3
+from collections.abc import Sequence
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..core import paths
 from ..core.config import Config
+
+if TYPE_CHECKING:
+    from ..core.db import GatewayDB
 
 
 class Zone(StrEnum):
@@ -16,6 +23,19 @@ class Zone(StrEnum):
     RED = "red"
     YELLOW = "yellow"
     GREEN = "green"
+
+
+class AccessLevel(StrEnum):
+    NONE = "none"
+    READ = "read"
+    READ_WRITE = "read_write"
+
+
+@dataclass(frozen=True)
+class PathRule:
+    path: str
+    access: AccessLevel
+    note: str = ""
 
 
 CACHE_DIR_NAMES: frozenset[str] = frozenset({
@@ -162,6 +182,77 @@ def classify_path(resolved: Path, *, allow_read_job_logs: bool = False) -> tuple
     return Zone.RED, "outside home/temp"
 
 
+def load_path_rules(db: GatewayDB | None = None) -> list[PathRule]:
+    """Load directory ACL rules from GatewayDB or directly from gateway.db."""
+    raw_rows: list[dict[str, Any]] = []
+    if db is not None:
+        raw_rows = db.list_path_rules()
+    else:
+        db_file = paths.gateway_db()
+        if not db_file.is_file():
+            return []
+        with contextlib.suppress(sqlite3.Error, OSError):
+            conn = sqlite3.connect(str(db_file), timeout=2.0)
+            try:
+                rows = conn.execute(
+                    "SELECT path, access, note FROM path_rules ORDER BY path ASC"
+                ).fetchall()
+                raw_rows = [{"path": r[0], "access": r[1], "note": r[2]} for r in rows]
+            finally:
+                conn.close()
+
+    rules: list[PathRule] = []
+    for row in raw_rows:
+        try:
+            level = AccessLevel(str(row.get("access") or ""))
+        except ValueError:
+            continue
+        p = str(row.get("path") or "").strip()
+        if not p:
+            continue
+        rules.append(PathRule(path=p, access=level, note=str(row.get("note") or "")))
+    return rules
+
+
+def match_path_rule(resolved: Path, rules: Sequence[PathRule]) -> PathRule | None:
+    """Return the longest-prefix PathRule matching `resolved`, if any."""
+    best: PathRule | None = None
+    best_depth = -1
+    for rule in rules:
+        rp = Path(rule.path)
+        if resolved.is_relative_to(rp):
+            depth = len(rp.parts)
+            if depth > best_depth:
+                best = rule
+                best_depth = depth
+    return best
+
+
+def is_denied_by_rule(resolved: Path, rules: Sequence[PathRule]) -> bool:
+    matched = match_path_rule(resolved, rules)
+    return matched is not None and matched.access == AccessLevel.NONE
+
+
+def validate_path_rule(
+    raw_path: str, access: str, note: str = ""
+) -> tuple[PathRule | None, str | None]:
+    """Validate and normalize a directory ACL rule; rejects Zone.SECRET and '/' read_write."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None, "path must not be empty"
+    try:
+        level = AccessLevel(str(access).strip())
+    except ValueError:
+        return None, f"invalid access level: {access!r} (expected none, read, or read_write)"
+    resolved = resolve_target_path(raw_path.strip(), base=Path.home(), follow_leaf=True)
+    zone, detail = classify_path(resolved)
+    if zone == Zone.SECRET:
+        return None, f"cannot configure rule inside protected path ({detail})"
+    if resolved == Path("/") and level == AccessLevel.READ_WRITE:
+        return None, "cannot grant read_write on '/' directly"
+    clean_note = str(note or "").strip()[:200]
+    return PathRule(path=str(resolved), access=level, note=clean_note), None
+
+
 def _check_access(
     cfg: Config,
     resolved: Path,
@@ -171,6 +262,7 @@ def _check_access(
     allow_read_job_logs: bool,
     enforce_roots: bool,
     write: bool = False,
+    rules: Sequence[PathRule] | None = None,
 ) -> dict[str, Any] | None:
     zone, detail = classify_path(resolved, allow_read_job_logs=allow_read_job_logs)
     if zone == Zone.SECRET:
@@ -180,6 +272,35 @@ def _check_access(
             "hint": "Credential and gateway state directories are off-limits.",
             "path": raw,
         }
+
+    active_rules = load_path_rules() if rules is None else rules
+    matched = None if _in_worktrees(resolved) else match_path_rule(resolved, active_rules)
+    if matched is not None:
+        if matched.access == AccessLevel.NONE:
+            return {
+                "ok": False,
+                "error": f"{label} access denied by directory rule ({matched.path} = none)",
+                "hint": "Adjust directory permissions in the Console if access is intended.",
+                "path": raw,
+            }
+        if write:
+            if matched.access == AccessLevel.READ:
+                return {
+                    "ok": False,
+                    "error": f"{label} write denied by directory rule ({matched.path} = read)",
+                    "hint": "Directory is configured as read-only in Directory Permissions.",
+                    "path": raw,
+                }
+            if zone != Zone.GREEN and ".git" in resolved.parts:
+                return {
+                    "ok": False,
+                    "error": f"{label} write inside .git directory denied",
+                    "hint": "Use git commands instead of mutating .git metadata directly.",
+                    "path": raw,
+                }
+            return None
+        return None
+
     if write:
         if zone != Zone.GREEN and ".git" in resolved.parts:
             return {
@@ -226,21 +347,51 @@ def _check_access(
 
 
 def check_delete_target(
-    raw_arg: str, *, cwd: Path | None = None, check_disk_state: bool = True
+    raw_arg: str,
+    *,
+    cwd: Path | None = None,
+    check_disk_state: bool = True,
+    rules: Sequence[PathRule] | None = None,
 ) -> tuple[str, str] | None:
-    """Return `(rule, reason)` if deleting `raw_arg` violates the 4-zone deletion contract."""
+    """Return `(rule, reason)` if deleting `raw_arg` violates 4-zone or ACL deletion rules."""
     if not raw_arg:
         return None
     target = resolve_target_path(raw_arg, base=cwd, follow_leaf=False)
     zone, detail = classify_path(target)
     if zone == Zone.SECRET:
         return ("protected path", f"{raw_arg} points inside a protected dir ({detail})")
-    if zone == Zone.RED:
+
+    active_rules = load_path_rules() if rules is None else rules
+    matched = None if _in_worktrees(target) else match_path_rule(target, active_rules)
+    if matched is not None:
+        if matched.access == AccessLevel.NONE:
+            return (
+                "directory rule",
+                f"{raw_arg} is denied by directory rule ({matched.path} = none)",
+            )
+        if matched.access == AccessLevel.READ:
+            return (
+                "directory rule",
+                f"{raw_arg} is read-only by directory rule ({matched.path} = read)",
+            )
+
+    if not _in_worktrees(target):
+        for r in active_rules:
+            if r.access in (AccessLevel.NONE, AccessLevel.READ):
+                rp = Path(r.path)
+                if rp != target and rp.is_relative_to(target):
+                    return (
+                        "directory rule",
+                        f"refusing to delete {raw_arg}: contains protected child rule "
+                        f"{r.path} ({r.access.value})",
+                    )
+
+    if zone == Zone.RED and (matched is None or matched.access != AccessLevel.READ_WRITE):
         return ("rm red zone", f"{raw_arg} is inside protected red zone ({detail})")
     if zone == Zone.GREEN:
         return None
 
-    # Zone.YELLOW: guard anchors, .git metadata, and non-symlink git repo roots
+    # Zone.YELLOW (or explicit read_write in RED): guard anchors, .git metadata, and repo roots
     home = Path(os.path.realpath(Path.home()))
     anchors = {home, *(Path(os.path.realpath(home / sub)) for sub in _YELLOW_ANCHOR_SUBS)}
     if target in anchors:
@@ -263,7 +414,11 @@ def check_delete_target(
 
 
 def resolve_fs_path(
-    cfg: Config, raw_path: str, *, write: bool = False
+    cfg: Config,
+    raw_path: str,
+    *,
+    write: bool = False,
+    rules: Sequence[PathRule] | None = None,
 ) -> tuple[Path | None, dict[str, Any] | None]:
     if not isinstance(raw_path, str) or not raw_path.strip():
         return None, {"ok": False, "error": "path must be a non-empty string"}
@@ -276,12 +431,19 @@ def resolve_fs_path(
         allow_read_job_logs=not write,
         enforce_roots=True,
         write=write,
+        rules=rules,
     ):
         return None, err
     return resolved, None
 
 
-def resolve_workdir(cfg: Config, cwd: str | None) -> tuple[str | None, dict[str, Any] | None]:
+def resolve_workdir(
+    cfg: Config,
+    cwd: str | None,
+    *,
+    write: bool = False,
+    rules: Sequence[PathRule] | None = None,
+) -> tuple[str | None, dict[str, Any] | None]:
     if cwd is None:
         return None, None
     if not isinstance(cwd, str) or not cwd.strip():
@@ -297,18 +459,89 @@ def resolve_workdir(cfg: Config, cwd: str | None) -> tuple[str | None, dict[str,
         label="cwd",
         allow_read_job_logs=False,
         enforce_roots=bool(cfg.roots),
-        write=False,
+        write=write,
+        rules=rules,
     ):
         return None, err
     return str(resolved), None
 
 
-def search_exclude_args(search_root: Path, *, use_rg: bool) -> list[str]:
+def search_exclude_args(
+    search_root: Path,
+    *,
+    use_rg: bool,
+    rules: Sequence[PathRule] | None = None,
+) -> list[str]:
     names = [".device-gateway", *(name for name, _ in _HOME_PROTECTED)]
     dg = Path(os.path.realpath(paths.dg_home()))
     if dg.is_relative_to(search_root):
         rel = dg.relative_to(search_root).as_posix()
         if rel and rel != "." and rel not in names:
             names.append(rel)
+    active_rules = load_path_rules() if rules is None else rules
+    for r in active_rules:
+        if r.access == AccessLevel.NONE:
+            rp = Path(r.path)
+            if rp != search_root and rp.is_relative_to(search_root):
+                rel = rp.relative_to(search_root).as_posix()
+                if rel and rel != "." and rel not in names:
+                    names.append(rel)
     flag = "--glob" if use_rg else "--exclude-dir"
     return [v for pat in names for v in (flag, f"!{pat}/**" if use_rg else Path(pat).name)]
+
+
+def evaluate_path_access(
+    cfg: Config, raw_path: str, *, rules: Sequence[PathRule] | None = None
+) -> dict[str, Any]:
+    """Evaluate effective read/write/delete access for one path (for simulator UI)."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return {"ok": False, "error": "path must not be empty"}
+    active_rules = load_path_rules() if rules is None else rules
+    resolved = resolve_target_path(raw_path.strip(), base=Path.home(), follow_leaf=True)
+    zone, detail = classify_path(resolved, allow_read_job_logs=True)
+    matched = None if _in_worktrees(resolved) else match_path_rule(resolved, active_rules)
+
+    read_err = _check_access(
+        cfg,
+        resolved,
+        raw_path,
+        label="path",
+        allow_read_job_logs=True,
+        enforce_roots=True,
+        write=False,
+        rules=active_rules,
+    )
+    write_err = _check_access(
+        cfg,
+        resolved,
+        raw_path,
+        label="path",
+        allow_read_job_logs=False,
+        enforce_roots=True,
+        write=True,
+        rules=active_rules,
+    )
+    del_err = check_delete_target(
+        raw_path.strip(), cwd=Path.home(), check_disk_state=True, rules=active_rules
+    )
+
+    return {
+        "ok": True,
+        "raw": raw_path.strip(),
+        "resolved": str(resolved),
+        "exists": os.path.lexists(resolved),
+        "is_dir": resolved.is_dir(),
+        "zone": zone.value,
+        "zone_detail": detail,
+        "matched_rule": (
+            {"path": matched.path, "access": matched.access.value, "note": matched.note}
+            if matched is not None
+            else None
+        ),
+        "read": read_err is None,
+        "write": write_err is None,
+        "delete": del_err is None,
+        "read_reason": read_err["error"] if read_err else "",
+        "write_reason": write_err["error"] if write_err else "",
+        "delete_reason": f"{del_err[0]}: {del_err[1]}" if del_err else "",
+    }
