@@ -38,7 +38,31 @@ TABLE: list[tuple[str, str, str]] = [
     ("shutdown -h now", "deny", "shutdown"),
     ("reboot", "deny", "reboot"),
     ("killall Finder", "deny", "killall"),
-    ("launchctl kickstart -k gui/1000/com.foo", "deny", "launchctl"),
+    ("launchctl list", "allow", ""),
+    ("launchctl print gui/1000/io.local.devicegateway", "allow", ""),
+    ("launchctl kickstart -k gui/1000/com.foo", "allow", ""),
+    ("launchctl kickstart -k gui/1000/homebrew.mxcl.redis", "allow", ""),
+    ("launchctl bootstrap gui/1000 ~/Library/LaunchAgents/com.foo.bar.plist", "allow", ""),
+    ("launchctl bootout gui/1000/com.foo.bar", "allow", ""),
+    ("launchctl enable gui/1000/com.foo.bar", "allow", ""),
+    ("launchctl bootout gui/1000/io.local.devicegateway", "deny", "launchctl"),
+    ("launchctl kickstart -k gui/1000/io.local.dg-tunnel", "deny", "launchctl"),
+    (
+        "launchctl bootout gui/1000 ~/Library/LaunchAgents/io.local.devicegateway.plist",
+        "deny",
+        "launchctl",
+    ),
+    ("launchctl bootout gui/1000 ~/Library/LaunchAgents/*.plist", "deny", "launchctl"),
+    ("launchctl bootout gui/1000", "deny", "launchctl"),
+    ("launchctl kickstart -k system/com.foo.bar", "deny", "launchctl"),
+    ("launchctl bootout gui/1000/com.apple.Finder", "deny", "launchctl"),
+    (
+        "launchctl unload /System/Library/LaunchAgents/com.apple.Spotlight.plist",
+        "deny",
+        "launchctl",
+    ),
+    ("launchctl load /Library/LaunchDaemons/com.foo.plist", "deny", "launchctl"),
+    ("launchctl reboot", "deny", "launchctl"),
     ("brew uninstall node", "deny", "brew uninstall"),
     ("brew remove node", "deny", "brew uninstall"),
     ("git clean -fdx", "deny", "git clean -f"),
@@ -130,3 +154,22 @@ def test_fs_guard_worktrees_allowed_but_traversal_to_auth_denied(dg_home, tmp_pa
 
     bad, err = fs_guard.resolve_fs_path(cfg, str(wt / ".." / ".." / "auth.json"), write=False)
     assert bad is None and err is not None and "protected" in err["error"]
+
+
+def test_launchctl_inspects_plist_label_on_disk(tmp_path):
+    import plistlib
+
+    disguised_gw = tmp_path / "harmless.plist"
+    disguised_gw.write_bytes(plistlib.dumps({"Label": "io.local.devicegateway"}))
+    d1 = evaluate(f"launchctl bootstrap gui/1000 {disguised_gw}", PolicyConfig())
+    assert d1.action == "deny" and d1.rule == "launchctl"
+
+    disguised_apple = tmp_path / "apple_copy.plist"
+    disguised_apple.write_bytes(plistlib.dumps({"Label": "com.apple.finder"}))
+    d2 = evaluate(f"launchctl load {disguised_apple}", PolicyConfig())
+    assert d2.action == "deny" and d2.rule == "launchctl"
+
+    third_party = tmp_path / "com.example.worker.plist"
+    third_party.write_bytes(plistlib.dumps({"Label": "com.example.worker"}))
+    d3 = evaluate(f"launchctl bootstrap gui/1000 {third_party}", PolicyConfig())
+    assert d3.action == "allow"

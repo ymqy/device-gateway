@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import plistlib
 import re
 import secrets
 import shlex
@@ -28,6 +29,48 @@ _SEP_CHARS = frozenset(";&|()\n`")
 _TRASH_SHORT = set("hsv")
 _TRASH_LONG = {"--help", "--stopOnError", "--verbose"}
 _SHELL_RUNNERS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+
+_LAUNCHCTL_READONLY = frozenset(
+    {
+        "list",
+        "print",
+        "print-disabled",
+        "blame",
+        "dumpstate",
+        "managerpid",
+        "manageruid",
+        "managername",
+        "version",
+        "help",
+    }
+)
+_LAUNCHCTL_USER_MUTATE = frozenset(
+    {
+        "bootstrap",
+        "bootout",
+        "kickstart",
+        "enable",
+        "disable",
+        "kill",
+        "load",
+        "unload",
+        "start",
+        "stop",
+        "remove",
+        "submit",
+    }
+)
+_PROTECTED_LAUNCHD_LABELS = frozenset(
+    {
+        "io.local.devicegateway",
+        "io.local.dg-tunnel",
+    }
+)
+_SYSTEM_LAUNCHD_PREFIXES = (
+    "/system/",
+    "/library/launchdaemons",
+    "/library/launchagents",
+)
 _ROOT_PATHS = {
     "/", "/bin", "/sbin", "/usr", "/etc", "/var", "/tmp", "/opt", "/Users",
     "/home", "/root", "/System", "/Library", "/Applications", "/private", "/Volumes",
@@ -184,6 +227,74 @@ def _targets_red_or_anchor(args: list[str]) -> bool:
     return False
 
 
+def _is_protected_launchd_label(label: str) -> bool:
+    clean = label.strip().lower()
+    if clean.endswith(".plist"):
+        clean = clean[:-6]
+    return clean in _PROTECTED_LAUNCHD_LABELS or clean.startswith("com.apple.")
+
+
+def _launchctl_denied(args: list[str]) -> bool:
+    sub_idx: int | None = None
+    sub = ""
+    for i, tok in enumerate(args):
+        if tok == "--":
+            continue
+        if not tok.startswith("-"):
+            sub_idx = i
+            sub = tok.lower()
+            break
+    if sub_idx is None:
+        return False
+    if sub in _LAUNCHCTL_READONLY:
+        return False
+    if sub not in _LAUNCHCTL_USER_MUTATE:
+        return True
+
+    targets = _non_flag_args(args[sub_idx + 1 :])
+    if not targets:
+        return True
+    if (
+        sub == "bootout"
+        and len(targets) == 1
+        and targets[0].lower().startswith(("gui/", "user/"))
+        and targets[0].count("/") < 2
+    ):
+        return True
+
+    for tok in targets:
+        if any(c in tok for c in "*?["):
+            return True
+        low = tok.lower()
+        if low == "system" or low.startswith(("system/", "pid/", "login/")):
+            return True
+        if low.startswith(_SYSTEM_LAUNCHD_PREFIXES):
+            return True
+
+        if tok.startswith(("/", "~")) or low.endswith(".plist"):
+            resolved = Path(os.path.realpath(os.path.expanduser(tok)))
+            if str(resolved).lower().startswith(_SYSTEM_LAUNCHD_PREFIXES):
+                return True
+            if _is_protected_launchd_label(resolved.name):
+                return True
+            if resolved.is_file():
+                with contextlib.suppress(OSError, ValueError, plistlib.InvalidFileException):
+                    plist = plistlib.loads(resolved.read_bytes())
+                    if isinstance(plist, dict) and _is_protected_launchd_label(
+                        str(plist.get("Label") or "")
+                    ):
+                        return True
+            continue
+
+        parts = tok.split("/")
+        if len(parts) >= 3 and parts[0].lower() in ("gui", "user"):
+            if _is_protected_launchd_label("/".join(parts[2:])):
+                return True
+        elif _is_protected_launchd_label(tok):
+            return True
+    return False
+
+
 Rule = tuple[str, Callable[[str, list[str]], bool], str, str]
 
 _DENY_TABLE: tuple[Rule, ...] = (
@@ -208,9 +319,10 @@ _DENY_TABLE: tuple[Rule, ...] = (
     ("killall", lambda c, _: c == "killall",
      "killall can terminate arbitrary user processes (including the gateway)",
      "Kill a specific pid with `kill <pid>` after `ps`/`pgrep`."),
-    ("launchctl", lambda c, _: c == "launchctl",
-     "launchctl mutates system/user services",
-     "Service management is owner-only in v1."),
+    ("launchctl", lambda c, a: c == "launchctl" and _launchctl_denied(a),
+     "launchctl cannot mutate system/Apple services, system domains, or core gateway/tunnel agents",
+     "Read-only queries and third-party user LaunchAgents are allowed; keep com.apple.*, "
+     "system/, io.local.devicegateway, and io.local.dg-tunnel untouched."),
     ("git clean -f", lambda c, a: c == "git" and "clean" in a and _has_flag(a, "f", ("--force",)),
      "git clean -f permanently deletes untracked files (bypasses the trash shim)",
      "Use `git clean -nd` to preview, then delete specific paths with rm (routed to trash)."),
