@@ -257,6 +257,7 @@ private func buildEnrichedPath(extraBin: String? = nil) -> String {
     }
     candidates.append(contentsOf: [
         "\(home)/.local/bin",
+        "\(home)/.local/share/lcu/current/bin",
         "/opt/homebrew/bin",
         "/opt/homebrew/sbin",
         "/usr/local/bin",
@@ -299,21 +300,26 @@ private func findExecutable(_ name: String, inPath pathString: String) -> String
     return nil
 }
 
-private func runQuickCommand(_ exe: String, args: [String], env: [String: String]? = nil) -> (Int32, String) {
+private func runQuickCommand(
+    _ exe: String,
+    args: [String],
+    env: [String: String]? = nil,
+    mergeStderr: Bool = true
+) -> (Int32, String) {
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: exe)
     proc.arguments = args
     if let env { proc.environment = env }
     let pipe = Pipe()
     proc.standardOutput = pipe
-    proc.standardError = pipe
+    proc.standardError = mergeStderr ? pipe : FileHandle.nullDevice
     do {
         try proc.run()
     } catch {
         return (127, "")
     }
-    proc.waitUntilExit()
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    proc.waitUntilExit()
     let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return (proc.terminationStatus, text)
 }
@@ -457,8 +463,8 @@ final class DeviceGatewayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Probed host environment
     private var envUvValue = "检测中..."
     private var envUvState: DotState = .none
-    private var envCuaValue = "检测中..."
-    private var envCuaState: DotState = .none
+    private var envLcuValue = "检测中..."
+    private var envLcuState: DotState = .none
     private var envTunnelValue = "检测中..."
     private var envTunnelState: DotState = .none
     private var envToolsValue = "检测中..."
@@ -466,14 +472,16 @@ final class DeviceGatewayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var envAgentsValue = "检测中..."
     private var envAgentsState: DotState = .none
 
-    // Probed TCC permissions
-    private var permAxValue = "检测中..."
-    private var permAxState: DotState = .none
-    private var permScreenValue = "检测中..."
-    private var permScreenState: DotState = .none
+    // Probed TCC & LCU permissions
+    private var permLcuRuntimeValue = "检测中..."
+    private var permLcuRuntimeState: DotState = .none
+    private var permLcuTccValue = "检测中..."
+    private var permLcuTccState: DotState = .none
     private var permAutoValue = "检测中..."
     private var permAutoState: DotState = .none
-    private var cuaDriverExecutable: String?
+    private var lcuExecutable: String?
+    private var lcuVersion: String?
+    private var lcuAppPath: String?
 
     private var pollTimer: Timer?
     private var sigTermSource: DispatchSourceSignal?
@@ -876,16 +884,16 @@ final class DeviceGatewayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }.resume()
     }
 
-    private func findCuaDriverExecutable(inPath pathStr: String) -> String? {
+    private func findLcuExecutable(inPath pathStr: String) -> String? {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
-        for app in ["/Applications/CuaDriver.app", "\(home)/Applications/CuaDriver.app"] {
-            let exe = "\(app)/Contents/MacOS/cua-driver"
-            if fm.isExecutableFile(atPath: exe) {
-                return exe
-            }
+        for candidate in [
+            "\(home)/.local/bin/lcu",
+            "\(home)/.local/share/lcu/current/bin/lcu",
+        ] where fm.isExecutableFile(atPath: candidate) {
+            return candidate
         }
-        return findExecutable("cua-driver", inPath: pathStr)
+        return findExecutable("lcu", inPath: pathStr)
     }
 
     private func probeHostEnvironment() {
@@ -908,42 +916,64 @@ final class DeviceGatewayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 uvSt = .warn
             }
 
-            // 2. CuaDriver.app & GUI TCC Permissions (Accessibility + Screen Recording)
-            let cuaExe = self.findCuaDriverExecutable(inPath: pathStr)
-            let cuaVal: String
-            let cuaSt: DotState
-            var axVal = "未安装"
-            var axSt: DotState = .warn
-            var scrVal = "未安装"
-            var scrSt: DotState = .warn
+            // 2. LCU & ChatGPT.app GUI Runtime
+            let lcuExe = self.findLcuExecutable(inPath: pathStr)
+            let lcuVal: String
+            let lcuSt: DotState
+            var lcuVer: String?
+            var detectedAppPath: String?
+            var runtimeVal = "未安装"
+            var runtimeSt: DotState = .warn
+            var tccVal = "需安装 LCU"
+            var tccSt: DotState = .warn
 
-            if let cuaExe {
-                if guiStatusSnapshot == "connected" {
-                    cuaVal = "已连接 · \(guiToolsSnapshot) tools"
-                    cuaSt = .ok
-                } else {
-                    cuaVal = "已安装 · \(guiStatusSnapshot)"
-                    cuaSt = .warn
-                }
-                let (permRc, permOut) = runQuickCommand(cuaExe, args: ["permissions", "status", "--json"])
-                if permRc == 0,
-                   let data = permOut.data(using: .utf8),
+            if let lcuExe {
+                let (stRc, stOut) = runQuickCommand(lcuExe, args: ["status", "--json"], mergeStderr: false)
+                var hasChatGptApp = false
+                var appVer: String?
+                if stRc == 0,
+                   let data = stOut.data(using: .utf8),
                    let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                    let axOk = (obj["accessibility"] as? Bool) ?? false
-                    let scrOk = (obj["screen_recording"] as? Bool) ?? false
-                    axVal = axOk ? "已授权" : "未授权"
-                    axSt = axOk ? .ok : .warn
-                    scrVal = scrOk ? "已授权" : "未授权"
-                    scrSt = scrOk ? .ok : .warn
+                    lcuVer = obj["lcu_version"] as? String
+                    if let app = obj["app"] as? [String: Any] {
+                        appVer = app["version"] as? String
+                        if let appPath = app["path"] as? String, !appPath.isEmpty {
+                            detectedAppPath = appPath
+                            hasChatGptApp = FileManager.default.fileExists(atPath: appPath)
+                        }
+                    }
+                }
+
+                let verSuffix = lcuVer.map { " · v\($0)" } ?? ""
+                if guiStatusSnapshot == "connected" {
+                    lcuVal = "已连接 · \(guiToolsSnapshot) tools\(verSuffix)"
+                    lcuSt = .ok
+                } else if !hasChatGptApp {
+                    lcuVal = "缺 ChatGPT.app\(verSuffix)"
+                    lcuSt = .warn
                 } else {
-                    axVal = "未知"
-                    axSt = .none
-                    scrVal = "未知"
-                    scrSt = .none
+                    lcuVal = "已安装\(verSuffix) · \(guiStatusSnapshot)"
+                    lcuSt = .warn
+                }
+
+                if hasChatGptApp {
+                    if let appVer, !appVer.isEmpty {
+                        runtimeVal = "ChatGPT \(appVer)"
+                    } else {
+                        runtimeVal = "ChatGPT 已就绪"
+                    }
+                    runtimeSt = .ok
+                    tccVal = "由 ChatGPT/LCU 管理"
+                    tccSt = .none
+                } else {
+                    runtimeVal = "缺少 ChatGPT.app"
+                    runtimeSt = .warn
+                    tccVal = "缺少 ChatGPT.app"
+                    tccSt = .warn
                 }
             } else {
-                cuaVal = "未安装"
-                cuaSt = .warn
+                lcuVal = "未安装"
+                lcuSt = .warn
             }
 
             // 3. DeviceGateway AppleScript Automation permission (probe always-running Finder)
@@ -1000,21 +1030,23 @@ final class DeviceGatewayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let agentsSt: DotState = agents.isEmpty ? .none : .ok
 
             DispatchQueue.main.async {
-                self.cuaDriverExecutable = cuaExe
+                self.lcuExecutable = lcuExe
+                self.lcuVersion = lcuVer
+                self.lcuAppPath = detectedAppPath
                 self.envUvValue = uvVal
                 self.envUvState = uvSt
-                self.envCuaValue = cuaVal
-                self.envCuaState = cuaSt
+                self.envLcuValue = lcuVal
+                self.envLcuState = lcuSt
                 self.envTunnelValue = tunnelVal
                 self.envTunnelState = tunnelSt
                 self.envToolsValue = toolsVal
                 self.envToolsState = toolsSt
                 self.envAgentsValue = agentsVal
                 self.envAgentsState = agentsSt
-                self.permAxValue = axVal
-                self.permAxState = axSt
-                self.permScreenValue = scrVal
-                self.permScreenState = scrSt
+                self.permLcuRuntimeValue = runtimeVal
+                self.permLcuRuntimeState = runtimeSt
+                self.permLcuTccValue = tccVal
+                self.permLcuTccState = tccSt
                 self.permAutoValue = autoVal
                 self.permAutoState = autoSt
                 self.rebuildMenu()
@@ -1358,13 +1390,13 @@ final class DeviceGatewayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        // Permissions Section (TCC status + one-click grant/settings)
+        // Permissions Section (LCU runtime, TCC settings shortcut, AppleScript)
         menu.addItem(wrapMenuItem(buildSectionTitleView("权限状态")))
-        menu.addItem(wrapMenuItem(buildKeyValueRowView(label: "辅助功能 (GUI)", value: permAxValue, state: permAxState)))
-        menu.addItem(wrapMenuItem(buildKeyValueRowView(label: "屏幕录制 (GUI)", value: permScreenValue, state: permScreenState)))
+        menu.addItem(wrapMenuItem(buildKeyValueRowView(label: "LCU 运行时", value: permLcuRuntimeValue, state: permLcuRuntimeState)))
+        menu.addItem(wrapMenuItem(buildKeyValueRowView(label: "辅助功能 / 录屏", value: permLcuTccValue, state: permLcuTccState)))
         menu.addItem(wrapMenuItem(buildKeyValueRowView(label: "AppleScript 自动化", value: permAutoValue, state: permAutoState)))
 
-        if permAxState != .ok || permScreenState != .ok || permAutoState == .warn || permAutoState == .bad {
+        if permAutoState == .warn || permAutoState == .bad {
             menu.addItem(makeActionItem(title: "请求待授权权限...", action: #selector(actionRequestPermissions)))
         }
 
@@ -1388,9 +1420,10 @@ final class DeviceGatewayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Host Environment Section (unified two-column layout)
         menu.addItem(wrapMenuItem(buildSectionTitleView("系统环境")))
         menu.addItem(wrapMenuItem(buildKeyValueRowView(label: "uv", value: envUvValue, state: envUvState)))
-        let cuaVal = (liveGuiStatus == "connected") ? "已连接 · \(liveGuiTools) tools" : envCuaValue
-        let cuaSt: DotState = (liveGuiStatus == "connected") ? .ok : envCuaState
-        menu.addItem(wrapMenuItem(buildKeyValueRowView(label: "CuaDriver", value: cuaVal, state: cuaSt)))
+        let verSuffix = lcuVersion.map { " · v\($0)" } ?? ""
+        let lcuVal = (liveGuiStatus == "connected") ? "已连接 · \(liveGuiTools) tools\(verSuffix)" : envLcuValue
+        let lcuSt: DotState = (liveGuiStatus == "connected") ? .ok : envLcuState
+        menu.addItem(wrapMenuItem(buildKeyValueRowView(label: "LCU (GUI)", value: lcuVal, state: lcuSt)))
         menu.addItem(wrapMenuItem(buildKeyValueRowView(label: "Cloudflare 隧道", value: envTunnelValue, state: envTunnelState)))
         menu.addItem(wrapMenuItem(buildKeyValueRowView(label: "基础工具", value: envToolsValue, state: envToolsState)))
         menu.addItem(wrapMenuItem(buildKeyValueRowView(label: "Agent CLI", value: envAgentsValue, state: envAgentsState)))
@@ -1419,11 +1452,11 @@ final class DeviceGatewayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         liveUptimeSeconds = 185
         liveJobsRunning = 0
         liveJobsQueued = 0
-        permAxValue = "已授权"; permAxState = .ok
-        permScreenValue = "已授权"; permScreenState = .ok
+        permLcuRuntimeValue = "ChatGPT 26.1204.51411"; permLcuRuntimeState = .ok
+        permLcuTccValue = "由 ChatGPT/LCU 管理"; permLcuTccState = .none
         permAutoValue = "待授权"; permAutoState = .warn
         envUvValue = "0.13.10"; envUvState = .ok
-        envCuaValue = "已连接 · 12 tools"; envCuaState = .ok
+        envLcuValue = "已连接 · 2 tools · v0.16.0"; envLcuState = .ok
         envTunnelValue = "运行中"; envTunnelState = .ok
         envToolsValue = "rg · trash"; envToolsState = .ok
         envAgentsValue = "opencode · codex"; envAgentsState = .ok
@@ -1441,12 +1474,12 @@ final class DeviceGatewayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let views: [NSView] = [
                 buildHeaderView(port: 7788),
                 buildSectionTitleView("权限状态"),
-                buildKeyValueRowView(label: "辅助功能 (GUI)", value: permAxValue, state: permAxState),
-                buildKeyValueRowView(label: "屏幕录制 (GUI)", value: permScreenValue, state: permScreenState),
+                buildKeyValueRowView(label: "LCU 运行时", value: permLcuRuntimeValue, state: permLcuRuntimeState),
+                buildKeyValueRowView(label: "辅助功能 / 录屏", value: permLcuTccValue, state: permLcuTccState),
                 buildKeyValueRowView(label: "AppleScript 自动化", value: permAutoValue, state: permAutoState),
                 buildSectionTitleView("系统环境"),
                 buildKeyValueRowView(label: "uv", value: envUvValue, state: envUvState),
-                buildKeyValueRowView(label: "CuaDriver", value: envCuaValue, state: envCuaState),
+                buildKeyValueRowView(label: "LCU (GUI)", value: envLcuValue, state: envLcuState),
                 buildKeyValueRowView(label: "Cloudflare 隧道", value: envTunnelValue, state: envTunnelState),
                 buildKeyValueRowView(label: "基础工具", value: envToolsValue, state: envToolsState),
                 buildKeyValueRowView(label: "Agent CLI", value: envAgentsValue, state: envAgentsState),
@@ -1545,16 +1578,10 @@ final class DeviceGatewayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func actionRequestPermissions() {
-        let axMissing = (permAxState != .ok)
-        let scrMissing = (permScreenState != .ok)
         let autoState = permAutoState
-        let cuaExe = cuaDriverExecutable
 
         NSApp.activate(ignoringOtherApps: true)
         workerQueue.async { [weak self] in
-            if (axMissing || scrMissing), let cuaExe {
-                _ = runQuickCommand(cuaExe, args: ["permissions", "grant"])
-            }
             if autoState == .warn {
                 _ = runQuickCommand(
                     "/usr/bin/osascript",
@@ -1611,14 +1638,17 @@ final class DeviceGatewayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshLiveTelemetry()
     }
 
-    @objc private func actionRevealCuaDriver() {
+    @objc private func actionRevealLcu() {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
-        for candidate in ["/Applications/CuaDriver.app", "\(home)/Applications/CuaDriver.app"] {
-            if fm.fileExists(atPath: candidate) {
-                NSWorkspace.shared.selectFile(candidate, inFileViewerRootedAtPath: "")
-                return
-            }
+        var candidates: [String] = []
+        if let lcuAppPath, !lcuAppPath.isEmpty {
+            candidates.append(lcuAppPath)
+        }
+        candidates.append("\(home)/.local/share/lcu/current")
+        for candidate in candidates where fm.fileExists(atPath: candidate) {
+            NSWorkspace.shared.selectFile(candidate, inFileViewerRootedAtPath: "")
+            return
         }
         actionRefreshProbe()
     }
