@@ -702,7 +702,10 @@ def register_console_routes(
 
     def _plane_allowed(request: Request) -> bool:
         return auth.is_control_plane_request(
-            request, tailnet_only=cfg.console.tailnetOnly, console_url=console_url
+            request,
+            tailnet_only=cfg.console.tailnetOnly,
+            console_url=console_url,
+            tls_port=cfg.console.tlsPort,
         )
 
     def login_page(lang: str, error: str | None = None) -> str:

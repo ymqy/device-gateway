@@ -440,7 +440,11 @@ def is_tailnet_or_loopback_ip(raw: str) -> bool:
 
 
 def is_control_plane_request(
-    request: Request, *, tailnet_only: bool, console_url: str = ""
+    request: Request,
+    *,
+    tailnet_only: bool,
+    console_url: str = "",
+    tls_port: int = 0,
 ) -> bool:
     """Enforce Tailscale/loopback-only access to the Control Plane (Console & /approve)."""
     if not tailnet_only:
@@ -457,6 +461,15 @@ def is_control_plane_request(
             parts = [p.strip() for p in raw_val.split(",") if p.strip()]
             if not parts or not all(is_tailnet_or_loopback_ip(p) for p in parts):
                 return False
+    if tls_port > 0:
+        srv = request.scope.get("server")
+        srv_port = (
+            int(srv[1])
+            if (isinstance(srv, (tuple, list)) and len(srv) >= 2 and srv[1])
+            else 0
+        )
+        if srv_port != tls_port and not is_local_request(request):
+            return False
     if host_hdr := request.headers.get("host", "").strip():
         try:
             hostname = (urlparse(f"http://{host_hdr}").hostname or "").strip().lower()
@@ -736,6 +749,7 @@ def register_approval_route(
     list_fleet_devices_fn: Callable[[], list[dict[str, Any]]] | None = None,
     tailnet_only: bool = False,
     console_url: str = "",
+    tls_port: int = 0,
     is_owner_session_fn: Callable[[Request], bool] | None = None,
 ) -> None:
     """Register GET/POST /approve and /<pathSecret>/approve with Tailnet gate & session SSO."""
@@ -834,7 +848,10 @@ def register_approval_route(
 
     async def _handle_approve(request: Request) -> Response:
         if not is_control_plane_request(
-            request, tailnet_only=tailnet_only, console_url=console_url
+            request,
+            tailnet_only=tailnet_only,
+            console_url=console_url,
+            tls_port=tls_port,
         ):
             return Response("not found", status_code=404)
 

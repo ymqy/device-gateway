@@ -67,11 +67,11 @@ src/device_gateway/
 - **双向密钥脱敏**：`GatewayMCPServer` 与编码 Agent 结果提取器在出口统一执行 JSON 感知的 `scrub_egress_text`，自动掩码常见 API Key、`Bearer` 令牌、URL 凭据、JWT 与 PEM 私钥块，且绝不破坏结构化 JSON 报文。
 - **macOS TCC 权限归属隔离**：macOS 端在 `<DG_HOME>/libexec/DeviceGateway.app` 自动维护无头 `LSBackgroundOnly` 启动桩供 `launchd` 监管，下游 GUI 挂载（如 `lcu mcp`）通过 `-m device_gateway.mounts` 剥离父进程责任链独立承载录屏与辅助功能授权。
 
-## 5. 公私双平面硬隔离与统一域名 Hub 部署拓扑
+## 5. 单域名内外网分流与公私双平面硬隔离拓扑
 
-支持将网关拆分为**公网纯 API 数据平面**与**Tailscale 内网专属控制平面**：
-- **公网数据平面（如 `https://dg.example.com`，经 Cloudflare Tunnel）**：仅暴露 MCP 协议路径、OAuth 令牌端点、截图与工作节点反向 WebSocket；公网访问根路径 `/`、控制台或 `/approve` 在隧道边缘规则与网关代码层双重返回 `404`。
-- **Tailscale 内网控制平面（如 `https://dg-admin.example.com` -> Tailscale 内网 IP，经 `tailscale serve --tcp=443` 转发至本地 `dg serve` 热重载 TLS 端口）**：根路径 `/` 直达全页面自服务总控台，一站式点按钮完成新机器接入码与一键安装命令生成、各节点公网 MCP 地址复制、已授权客户端吊销与 Owner 密码轮换；云端客户端发起 `/authorize` 时自动 `302` 跳转至内网 `/approve` 并复用控制台已登录会话免密一键批准。
+支持在同一域名（如 `https://dg.example.com`）下实现**公网纯 API 数据平面**与**Tailscale 内网受鉴权控制平面**的物理端口级双平面硬隔离：
+- **公网数据平面（公网 DNS 解析至 Cloudflare Tunnel，转发到本地明文 HTTP 端口 `127.0.0.1:7788`）**：仅暴露 MCP 协议路径、OAuth 令牌端点、截图与工作节点反向 WebSocket；公网访问根路径 `/`、控制台或 `/approve` 在隧道边缘白名单、`Cf-*` 请求头校验与本地物理监听端口隔离（`7788` 口拒绝一切非本机回环的控制面请求）三重机制下统一返回 `404`。
+- **Tailscale 内网控制平面（内网 Split-DNS 将同一域名定向至 Hub 的 Tailscale IP，经 `tailscale serve --tcp=443` 转发至本地 `dg serve` 热重载 TLS 端口 `127.0.0.1:7789`）**：根路径 `/` 提供全页面自服务总控台，**内网访问同样强制要求 Owner 密码（`scrypt`）或短时单次配对码登录鉴权**；鉴权通过后可一站式生成新机器接入码与一键安装命令、复制各节点 MCP 地址、吊销已授权客户端与轮换 Owner 密码，并在同一登录会话内完成 `/approve` 客户端精细化设备授权。
 
 ```text
 云端或桌面 MCP 客户端（Gemini / Claude / IDE）

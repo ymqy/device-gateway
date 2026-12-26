@@ -1361,7 +1361,7 @@ def tls_group() -> None:
 @click.option(
     "--domain",
     required=True,
-    help="Tailnet Console domain (e.g. `dg-admin.example.com`).",
+    help="Console TLS domain (e.g. `dg.example.com` for single-domain Split-Horizon).",
 )
 @click.option(
     "--token-file",

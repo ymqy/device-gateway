@@ -1205,6 +1205,7 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
             list_fleet_devices_fn=_list_approvable_fleet_devices,
             tailnet_only=cfg.console.tailnetOnly,
             console_url=cfg.console.url,
+            tls_port=cfg.console.tlsPort,
             is_owner_session_fn=is_console_session_fn,
         )
 

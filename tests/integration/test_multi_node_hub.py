@@ -28,6 +28,7 @@ from helpers import (
     PASSWORD,
     SECRET,
     call_tool_json,
+    free_port,
     oauth_register,
     oauth_token,
     running_gateway,
@@ -711,3 +712,120 @@ async def test_tailnet_console_self_service_and_dual_plane_e2e(tmp_path: Path) -
             )
             assert rot.status_code == 200 and rot.json()["ok"] is True
             assert admin.get("/api/state").status_code == 200
+
+    # 3. Single-Domain Split-Horizon (`https://dg.anondev.tech` on BOTH planes) +
+    #    physical port isolation (`http_port` vs `tls_port`) + mandatory intranet login auth.
+    split_home = tmp_path / "split_horizon_hub"
+    tls_dir = split_home / "tls"
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    _write_self_signed("dg.anondev.tech", tls_dir / "fullchain.pem", tls_dir / "privkey.pem")
+    tls_port = free_port()
+    with running_gateway(
+        split_home,
+        config_extra={
+            "deviceName": "macmini",
+            "publicBaseUrl": "https://dg.anondev.tech",
+            "console": {
+                "url": "https://dg.anondev.tech",
+                "tailnetOnly": True,
+                "tlsPort": tls_port,
+            },
+        },
+    ) as split_hub:
+        # Wait briefly for secondary TLS listener on `tls_port` to bind alongside `http_port`.
+        tls_base = f"https://127.0.0.1:{tls_port}"
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            with contextlib.suppress(Exception):
+                r_probe = httpx.get(f"{tls_base}/healthz", verify=False, timeout=1.0)
+                if r_probe.status_code == 200:
+                    break
+            time.sleep(0.05)
+
+        # Public Tunnel listener (`http_port`): same Host `dg.anondev.tech` MUST return 404 on
+        # all Control Plane paths even WITHOUT `CF-*` headers, while Agent APIs return 200!
+        with httpx.Client(base_url=split_hub.base, timeout=15.0) as tunnel_plane:
+            for ctrl_path in (
+                "/",
+                "/api/state",
+                f"/{SECRET}/audit",
+                "/approve?ticket=t1",
+                f"/{SECRET}/approve?ticket=t1",
+            ):
+                r_stripped = tunnel_plane.get(ctrl_path, headers={"Host": "dg.anondev.tech"})
+                assert r_stripped.status_code == 404, (ctrl_path, r_stripped.status_code)
+            assert (
+                tunnel_plane.post(
+                    "/api/self-service",
+                    headers={"Host": "dg.anondev.tech"},
+                    json={"action": "issue_pair_code"},
+                ).status_code
+                == 404
+            )
+            assert (
+                tunnel_plane.get("/healthz", headers={"Host": "dg.anondev.tech"}).status_code
+                == 200
+            )
+            prm = tunnel_plane.get(
+                "/.well-known/oauth-authorization-server",
+                headers={"Host": "dg.anondev.tech"},
+            )
+            assert prm.status_code == 200
+            assert prm.json()["issuer"].rstrip("/") == "https://dg.anondev.tech"
+
+        # Tailnet TLS listener (`tls_port`): same Host `dg.anondev.tech` reaches Control Plane,
+        # rejects spoofed CF-* headers, and STRICTLY requires Owner password login authentication!
+        with httpx.Client(
+            base_url=tls_base,
+            verify=False,
+            headers={"Host": "dg.anondev.tech"},
+            timeout=15.0,
+        ) as tailnet_plane:
+            assert (
+                tailnet_plane.get(
+                    "/", headers={"CF-Connecting-IP": "198.51.100.7"}
+                ).status_code
+                == 404
+            )
+            unauth_home = tailnet_plane.get("/")
+            assert unauth_home.status_code == 200
+            assert "Tailnet 总控台" in unauth_home.text
+            assert "+ 添加机器" not in unauth_home.text
+            assert tailnet_plane.get("/api/state").status_code == 401
+            assert (
+                tailnet_plane.post(
+                    "/api/self-service",
+                    headers={"Origin": "https://dg.anondev.tech"},
+                    json={"action": "issue_pair_code"},
+                ).status_code
+                == 401
+            )
+
+            bad_pw = tailnet_plane.post(
+                "/",
+                headers={"Origin": "https://dg.anondev.tech"},
+                data={"password": "wrong-password"},
+                follow_redirects=False,
+            )
+            assert bad_pw.status_code == 401
+
+            good_pw = tailnet_plane.post(
+                "/",
+                headers={"Origin": "https://dg.anondev.tech"},
+                data={"password": PASSWORD},
+                follow_redirects=False,
+            )
+            assert good_pw.status_code == 303
+            authed_home = tailnet_plane.get("/")
+            assert authed_home.status_code == 200
+            assert "+ 添加机器" in authed_home.text
+            assert tailnet_plane.get("/api/state").status_code == 200
+
+            logout = tailnet_plane.post(
+                "/",
+                headers={"Origin": "https://dg.anondev.tech"},
+                data={"action": "logout"},
+                follow_redirects=False,
+            )
+            assert logout.status_code == 303
+            assert tailnet_plane.get("/api/state").status_code == 401
