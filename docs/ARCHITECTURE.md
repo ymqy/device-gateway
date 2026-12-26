@@ -64,7 +64,7 @@ src/device_gateway/
 
 ### 4.3 macOS TCC 权限归属隔离
 
-网关在 `dg up` 或 `dg doctor --grant` 时，于 `~/Applications/DeviceGateway.app` 自动编译并签名一个极简无头 C `posix_spawn` 启动桩（Bundle ID 为 `io.local.devicegateway`，`LSUIElement=true`）：
+网关在 `dg up` 或 `dg doctor --grant` 时，于 `<DG_HOME>/libexec/DeviceGateway.app` 自动编译并签名一个极简无头 C `posix_spawn` 启动桩（Bundle ID 为 `io.local.devicegateway`，`LSBackgroundOnly=true`，不向 `~/Applications` 放置任何桌面应用图标）：
 - `launchd` 直接监管 `DeviceGateway.app/Contents/MacOS/DeviceGateway <dg> serve`，既让 macOS TCC 将网关自身的自动化与文件夹权限独立归属到 `DeviceGateway.app`（与终端宿主解耦），又保证 `dg serve` 异常退出时由 `launchd` `KeepAlive` 直接拉起恢复。
 - 下游 GUI 挂载（如 `lcu mcp`）通过 `python -m device_gateway.mounts` 调用 `responsibility_spawnattrs_setdisclaim` 剥离父进程 TCC 责任链，使下游二进制以自身签名身份独立管理辅助功能与录屏授权。
 

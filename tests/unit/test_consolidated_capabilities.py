@@ -151,9 +151,14 @@ def test_unified_cli_lifecycle_tunnel_logs_mode_pair_and_url(
     assert uninit.exit_code != 0 and "dg init" in uninit.output
 
     # `dg init` configures DG_HOME without starting services; `dg up --tunnel` starts them
+    legacy_app = fake_service_env / "home" / "Applications" / "DeviceGateway.app"
+    legacy_app.mkdir(parents=True)
     assert runner.invoke(main, ["init"]).exit_code == 0
     res_up = runner.invoke(main, ["up", "--port", "7791", "--tunnel"])
     assert res_up.exit_code == 0, res_up.output
+    assert not legacy_app.exists()
+    assert service.app_bundle_path() == dg_home / "libexec" / "DeviceGateway.app"
+    assert service.app_executable_path().is_file()
     assert service.plist_path().is_file()
     assert service.tunnel_plist_path().is_file()
     tn_pl = plistlib.loads(service.tunnel_plist_path().read_bytes())

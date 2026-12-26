@@ -278,7 +278,7 @@ def restart(tunnel: bool | None) -> None:
 
 
 @main.command()
-@click.option("--remove-app", is_flag=True, help="Also remove ~/Applications/DeviceGateway.app.")
+@click.option("--remove-app", is_flag=True, help="Also remove the libexec TCC helper bundle.")
 @click.option(
     "--tunnel/--no-tunnel",
     default=None,
@@ -313,7 +313,7 @@ def install_launchd(port: int | None) -> None:
 
 
 @main.command("uninstall-launchd", hidden=True)
-@click.option("--remove-app", is_flag=True, help="Also remove ~/Applications/DeviceGateway.app.")
+@click.option("--remove-app", is_flag=True, help="Also remove the libexec TCC helper bundle.")
 def uninstall_launchd(remove_app: bool) -> None:
     """Alias for `dg uninstall`."""
     removed = service.uninstall(remove_app=remove_app)

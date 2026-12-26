@@ -172,6 +172,10 @@ def tunnel_plist_path() -> Path:
 
 
 def app_bundle_path() -> Path:
+    return config.libexec_dir() / f"{APP_NAME}.app"
+
+
+def _legacy_applications_bundle_path() -> Path:
     return Path.home() / "Applications" / f"{APP_NAME}.app"
 
 
@@ -374,6 +378,7 @@ def render_app_info_plist() -> dict[str, Any]:
         "CFBundleShortVersionString": "1.0.0",
         "CFBundleVersion": "1",
         "LSMinimumSystemVersion": "13.0",
+        "LSBackgroundOnly": True,
         "LSUIElement": True,
         "NSAppleEventsUsageDescription": (
             "DeviceGateway executes owner-authorized AppleScript and app automation."
@@ -413,8 +418,16 @@ def _register_launch_services(bundle: Path, *, unregister: bool = False) -> None
         )
 
 
+def _cleanup_legacy_applications_bundle() -> None:
+    legacy = _legacy_applications_bundle_path()
+    if legacy != app_bundle_path() and (legacy.exists() or legacy.is_symlink()):
+        _register_launch_services(legacy, unregister=True)
+        _remove_path(legacy)
+
+
 def ensure_app_bundle() -> Path:
-    """Create or reuse ~/Applications/DeviceGateway.app headless TCC wrapper bundle."""
+    """Create or reuse `<DG_HOME>/libexec/DeviceGateway.app` headless TCC helper bundle."""
+    _cleanup_legacy_applications_bundle()
     bundle = app_bundle_path()
     contents = bundle / "Contents"
     info_path = contents / "Info.plist"
@@ -656,9 +669,11 @@ def uninstall(*, remove_app: bool = False, include_tunnel: bool = False) -> bool
     if include_tunnel:
         _launchctl("bootout", f"{_domain()}/{TUNNEL_LABEL}")
         removed = _remove_path(tunnel_plist_path()) or removed
-    if remove_app and (bundle := app_bundle_path()).exists():
-        _register_launch_services(bundle, unregister=True)
-        _remove_path(bundle)
+    if remove_app:
+        _cleanup_legacy_applications_bundle()
+        if (bundle := app_bundle_path()).exists():
+            _register_launch_services(bundle, unregister=True)
+            _remove_path(bundle)
     return removed
 
 
