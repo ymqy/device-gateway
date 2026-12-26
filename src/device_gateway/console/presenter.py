@@ -1,4 +1,4 @@
-"""Semantic formatting and day-level telemetry aggregation for /audit."""
+"""Semantic formatting, session lineage clustering, and day-level telemetry for `/audit`."""
 
 from __future__ import annotations
 
@@ -47,10 +47,14 @@ _ACTION_LABELS: dict[str, tuple[str, str]] = {
     "fs.read": ("读取文件", "Read File"),
     "fs.write": ("写入文件", "Write File"),
     "fs.edit": ("编辑文件", "Edit File"),
+    "fs.undo": ("还原快照", "Undo File"),
     "fs.list": ("列出目录", "List Dir"),
     "fs.search": ("搜索文件", "Search Files"),
+    "mount.tools": ("查询挂载工具", "Mount Tools"),
+    "mount.call": ("调用挂载工具", "Mount Call"),
     "console.path_rule_set": ("设置目录权限", "Set Path Rule"),
     "console.path_rule_delete": ("删除目录权限", "Delete Path Rule"),
+    "console.safety_mode_set": ("切换安全档位", "Set Safety Mode"),
     "job.start": ("启动作业", "Start Job"),
     "job.status": ("查询作业", "Job Status"),
     "job.output": ("读取输出", "Job Output"),
@@ -96,7 +100,6 @@ def _clip(text: str, max_len: int = 120) -> str:
 
 
 def categorize_tool(tool: str) -> str:
-    """Map a full MCP tool name to a normalized dashboard category."""
     low = tool.lower()
     if low.startswith("gui."):
         return "gui"
@@ -106,19 +109,17 @@ def categorize_tool(tool: str) -> str:
         return "fs"
     if low.startswith("shell."):
         return "shell"
-    if low.startswith("device."):
+    if low.startswith(("device.", "console.safety_mode")):
         return "device"
     return "other"
 
 
 def category_label(category: str, lang: str = "zh") -> str:
-    """Return localized display label for a tool category."""
     zh, en = _CATEGORY_LABELS.get(category, _CATEGORY_LABELS["other"])
     return en if lang == "en" else zh
 
 
 def format_duration_ms(ms: Any) -> tuple[str, str, float]:
-    """Return `(label, tone, numeric_ms)` for a duration value in milliseconds."""
     if ms is None or isinstance(ms, bool):
         return "-", "", 0.0
     try:
@@ -172,8 +173,7 @@ def _summarize_step(step: Any) -> str:
         kind = step["tool"]
         sargs = step.get("args") if isinstance(step.get("args"), dict) else {}
         if kind in ("click", "double_click", "right_click"):
-            tgt = _describe_target_dict(sargs)
-            return f"{kind}{tgt}"
+            return f"{kind}{_describe_target_dict(sargs)}"
         if kind in ("press_key", "hotkey"):
             val = sargs.get("key") or sargs.get("keys") or ""
             return f"{kind}({val})" if val else kind
@@ -296,6 +296,8 @@ def _summarize_fs(tool: str, args: dict[str, Any], lang: str) -> str:
             unit = "个文件" if zh else ("file" if len(batch) == 1 else "files")
             return f"{len(batch)} {unit} ({first}{'…' if len(batch) > 1 else ''})"
         extra: list[str] = []
+        if args.get("ocr"):
+            extra.append("OCR")
         s_ln, e_ln = args.get("start_line"), args.get("end_line")
         if s_ln is not None or e_ln is not None:
             extra.append(f"L{s_ln or 1}-{e_ln or 'EOF'}")
@@ -378,7 +380,6 @@ def _generic_summary(args: dict[str, Any]) -> str:
 
 
 def format_audit_entry(entry: dict[str, Any], lang: str = "zh") -> dict[str, Any]:
-    """Extract semantic action labels, chips, timestamps, and error headlines for one audit row."""
     zh = lang != "en"
     tool = str(entry.get("tool") or "?")
     args = entry.get("args") if isinstance(entry.get("args"), dict) else {}
@@ -506,7 +507,6 @@ def summarize_audit_day(
     lang: str = "zh",
     formatted: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Compute hourly activity, category breakdown, top tools, latency percentiles, and fails."""
     items = formatted if formatted is not None else [format_audit_entry(e, lang) for e in entries]
     total = len(items)
     failed = sum(1 for it in items if not it["ok"])
@@ -582,7 +582,6 @@ def summarize_audit_day(
 
 
 def clean_prompt_preview(prompt: str, max_chars: int = 160) -> str:
-    """Strip leading YAML frontmatter from skill-injected prompts into a 1-line preview."""
     text = prompt.strip()
     if not text:
         return ""
@@ -604,7 +603,6 @@ def _domain_counts(dom_tools: list[dict[str, Any]]) -> tuple[int, int]:
 
 
 def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list[dict[str, Any]]:
-    """Group exposed MCP tools & mounts into structured capability domain cards."""
     zh = lang != "en"
     tools = list(snapshot.get("tools") or [])
     proto = snapshot.get("protocol") if isinstance(snapshot.get("protocol"), dict) else {}
@@ -627,7 +625,6 @@ def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list
 
     domains: list[dict[str, Any]] = []
 
-    # 1. System & Shell
     sys_highlights: list[str] = []
     if proto.get("rm_to_trash", True):
         sys_highlights.append("rm → ~/.Trash")
@@ -660,7 +657,6 @@ def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list
         }
     )
 
-    # 2. Local Filesystem
     roots = [str(r) for r in (proto.get("roots") or [])]
     path_rules = list(snapshot.get("path_rules") or [])
     fs_highlights: list[str] = []
@@ -697,7 +693,6 @@ def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list
         }
     )
 
-    # 3. Mounted MCP servers
     for m in mount_list:
         name = str(m.get("name") or "")
         if not name:
@@ -737,7 +732,6 @@ def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list
             }
         )
 
-    # 4. Async Agents & Workflows
     installed = [str(a["name"]) for a in adapters if a.get("installed")]
     orch_highlights = [
         f"{len(profiles)} Profile",
@@ -759,7 +753,6 @@ def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list
         }
     )
 
-    # Any custom uncategorized native tools (rare)
     known_prefixes = ("device.", "shell.", "fs.", "job.", "workflow.", "skill.", "skills.")
     extra_tools = [
         t
@@ -865,7 +858,6 @@ def build_sessions(
     lang: str = "zh",
     now_epoch: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Aggregate audit calls, jobs (by lineage), and workflows into unified sessions."""
     zh = lang != "en"
     now = time.time() if now_epoch is None else now_epoch
     formatted = [format_audit_entry(e, lang) for e in entries]
@@ -873,7 +865,6 @@ def build_sessions(
     wf_ids = {str(w["id"]) for w in workflows}
     job_map = {str(j["id"]): j for j in jobs}
 
-    # Resolve job parent chains safely with cycle guard
     def _root_job_id(jid: str) -> str:
         cur = jid
         visited: set[str] = set()
@@ -910,7 +901,6 @@ def build_sessions(
 
     sessions: list[dict[str, Any]] = []
 
-    # 1. Workflow sessions
     for w in workflows:
         wid = str(w["id"])
         state = str(w.get("state") or "")
@@ -993,7 +983,6 @@ def build_sessions(
             }
         )
 
-    # 2. Agent Job sessions
     for root_id, chain in job_chains.items():
         latest = chain[-1]
         state = str(latest.get("state") or "")
@@ -1080,7 +1069,6 @@ def build_sessions(
             }
         )
 
-    # 3. GUI / Named tool sessions
     for sname, raw_steps in gui_groups.items():
         steps = sorted(raw_steps, key=lambda x: x["ts_epoch"] or 0.0)
         fail_n = sum(1 for st in steps if not st["ok"])
@@ -1127,7 +1115,6 @@ def build_sessions(
             }
         )
 
-    # 4. Direct operation bursts (unscoped audit calls clustered by >= 5 min gap)
     if direct_entries:
         chrono = sorted(direct_entries, key=lambda x: x["ts_epoch"] or 0.0)
         bursts: list[list[dict[str, Any]]] = [[chrono[0]]]
@@ -1190,4 +1177,3 @@ def build_sessions(
         reverse=True,
     )
     return sessions
-

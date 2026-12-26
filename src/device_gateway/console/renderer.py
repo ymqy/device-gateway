@@ -1,14 +1,15 @@
-"""Server-rendered HTML UI for Owner approval and L1-L4 orchestration & audit console."""
+"""Server-rendered HTML view builder for the DeviceGateway operations & audit console."""
 
 from __future__ import annotations
 
-import contextlib
+import hashlib
 import time
 from datetime import datetime, timedelta
 from html import escape
+from pathlib import Path
 from typing import Any
 
-from .audit_format import (
+from .presenter import (
     build_capability_domains,
     build_sessions,
     clean_prompt_preview,
@@ -17,1219 +18,18 @@ from .audit_format import (
     summarize_audit_day,
 )
 
-_DASHBOARD_CSS = """
-:root{
-  --bg:#0a0b0e;--surface:#101216;--surface2:#161920;--hover:#1c202a;
-  --border:rgba(255,255,255,.075);--border2:rgba(255,255,255,.14);
-  --text:#f3f4f6;--text2:#b4bcc9;--muted:#6e7787;
-  --accent:#3b82f6;--accent-soft:rgba(59,130,246,.14);
-  --ok:#22c55e;--ok-bg:rgba(34,197,94,.12);
-  --warn:#f59e0b;--warn-bg:rgba(245,158,11,.13);
-  --bad:#ef4444;--bad-bg:rgba(239,68,68,.12);
-  --info:#38bdf8;--info-bg:rgba(56,189,248,.12);
-  --cat-gui:#a78bfa;--cat-fs:#2dd4bf;--cat-shell:#f59e0b;
-  --cat-orch:#60a5fa;--cat-dev:#34d399;
-  --term:#0c0e12;--mono:"SF Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
-}
-:root[data-theme="light"]{
-  --bg:#ffffff;--surface:#ffffff;--surface2:#f7f8fa;--hover:#f0f2f5;
-  --border:rgba(15,23,42,.08);--border2:rgba(15,23,42,.16);
-  --text:#111827;--text2:#4b5563;--muted:#8a94a6;
-  --accent:#2563eb;--accent-soft:rgba(37,99,235,.09);
-  --ok:#16a34a;--ok-bg:rgba(22,163,74,.1);
-  --warn:#d97706;--warn-bg:rgba(217,119,6,.11);
-  --bad:#dc2626;--bad-bg:rgba(220,38,38,.09);
-  --info:#0284c7;--info-bg:rgba(2,132,199,.1);
-  --cat-gui:#7c3aed;--cat-fs:#0d9488;--cat-shell:#d97706;
-  --cat-orch:#2563eb;--cat-dev:#16a34a;
-  --term:#181b22;
-}
-*{box-sizing:border-box}
-body{
-  margin:0;background:var(--bg);color:var(--text);line-height:1.5;font-size:13px;
-  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",
-    "Hiragino Sans GB",sans-serif;
-  font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased;
-}
-a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
-code,pre{font-family:var(--mono);font-size:11.5px}
-.topbar{
-  position:sticky;top:0;z-index:40;background:var(--bg);border-bottom:1px solid var(--border);
-}
-.topbar-inner{
-  max-width:1360px;margin:0 auto;padding:0 20px;height:50px;
-  display:flex;justify-content:space-between;align-items:center;gap:16px;
-}
-.top-left{display:flex;align-items:center;gap:12px;min-width:0}
-.brand{display:flex;align-items:center;gap:8px;font-weight:600;font-size:14px;white-space:nowrap}
-.dot{width:7px;height:7px;border-radius:50%;background:var(--ok);display:inline-block;flex:none}
-.pulse{box-shadow:0 0 0 0 rgba(34,197,94,.5);animation:pulse 2.4s infinite}
-@keyframes pulse{70%{box-shadow:0 0 0 6px transparent}100%{box-shadow:0 0 0 0 transparent}}
-h1{font-size:14px;margin:0;font-weight:600;letter-spacing:-.01em}
-h2{font-size:14.5px;margin:0;font-weight:600;letter-spacing:-.015em}
-h3{font-size:13px;margin:0 0 6px;font-weight:600}
-.muted{color:var(--muted)} .sm{font-size:12px} .xs{font-size:11px}
-.wrap{max-width:1360px;margin:0 auto;padding:10px 20px 48px}
-.card-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
-.auth-card{
-  width:380px;max-width:100%;background:var(--surface);border:1px solid var(--border);
-  border-radius:12px;padding:28px 30px;
-}
-.brand-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:14px}
-input[type=password],input[type=text],input[type=date],input[type=number],select,textarea{
-  background:var(--surface2);color:var(--text);border:1px solid var(--border);
-  border-radius:7px;padding:5px 10px;font-size:12.5px;outline:none;font-family:inherit;
-}
-textarea{width:100%;font-family:var(--mono);font-size:11.5px;min-height:118px;resize:vertical}
-input:focus,select:focus,textarea:focus{border-color:var(--accent)}
-.auth-card input[type=password]{width:100%;padding:9px 11px;font-size:13.5px}
-.btn{
-  display:inline-flex;align-items:center;gap:5px;padding:0 10px;height:28px;border-radius:6px;
-  border:1px solid var(--border);background:transparent;color:var(--text2);
-  font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;
-  transition:background .12s,color .12s,border-color .12s;
-}
-.btn:hover{background:var(--hover);color:var(--text);border-color:var(--border2);text-decoration:none}
-.btn-ghost{border-color:transparent;padding:0 8px}
-.btn-sm{padding:0 8px;height:24px;font-size:11.5px}
-.btn-primary{background:var(--accent);border-color:transparent;color:#fff;font-weight:550}
-.btn-primary:hover{filter:brightness(1.08);background:var(--accent);color:#fff}
-.btn-danger{background:var(--bad-bg);border-color:transparent;color:var(--bad)}
-.btn-danger:hover{background:rgba(239,68,68,.2);color:var(--bad)}
-.btn-full{width:100%;height:36px;justify-content:center;margin-top:14px;font-size:13px}
-.actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
-.meta-pills{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px}
-.pill{
-  display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border-radius:4px;
-  font-size:11px;font-weight:550;color:var(--text2);background:var(--surface2);
-}
-.pill-muted{background:transparent;color:var(--muted);padding:0;font-weight:450}
-.pill-btn{
-  display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:5px;
-  font-size:11.5px;font-weight:500;border:0;background:transparent;
-  color:var(--muted);cursor:pointer;font-family:inherit;transition:background .1s,color .1s;
-}
-.pill-btn:hover{background:var(--hover);color:var(--text)}
-.pill-btn.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
-.ok{background:var(--ok-bg);color:var(--ok)}
-.bad{background:var(--bad-bg);color:var(--bad)}
-.warn{background:var(--warn-bg);color:var(--warn)}
-.info{background:var(--info-bg);color:var(--info)}
-.acc{background:var(--accent-soft);color:var(--accent)}
-.cat-gui,.cat-fs,.cat-shell,.cat-orch,.cat-device,.cat-other{
-  background:transparent;padding:0;font-weight:550;font-size:11px;
-}
-.cat-gui{color:var(--cat-gui)} .cat-fs{color:var(--cat-fs)}
-.cat-shell{color:var(--cat-shell)} .cat-orch{color:var(--cat-orch)}
-.cat-device{color:var(--cat-dev)} .cat-other{color:var(--muted)}
-.err-box{
-  background:var(--bad-bg);color:var(--bad);border-radius:7px;
-  padding:8px 11px;margin:8px 0 4px;font-size:12px;
-}
-.flash{
-  margin-bottom:10px;padding:8px 12px;border-radius:7px;
-  display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:12.5px;
-}
-.flash-close{
-  appearance:none;background:transparent;border:0;color:inherit;cursor:pointer;
-  font-size:16px;line-height:1;padding:0 4px;opacity:.7;
-}
-.flash-close:hover{opacity:1}
-.flash-ok{background:var(--ok-bg);color:var(--ok)}
-.flash-bad{background:var(--bad-bg);color:var(--bad)}
-.meter{height:3px;background:var(--surface2);border-radius:99px;overflow:hidden;margin-top:6px}
-.meter>span{display:block;height:100%;background:var(--accent);border-radius:99px}
-.meter.ok-meter>span{background:var(--ok)}
-#launcher.panel{
-  margin:0 0 14px;padding:14px 16px;border:1px solid var(--border);
-  border-radius:10px;background:var(--surface2);
-}
-#launcher:not([open]){display:none}
-.sys-strip{
-  display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start;
-  padding:2px 0 10px;margin-bottom:12px;border-bottom:1px solid var(--border);
-  font-size:12px;color:var(--muted);
-}
-.layer-sec{margin-top:0}
-.layer-fold{flex:0 1 auto}
-.layer-fold[open]{
-  flex:1 1 100%;background:var(--surface2);border:1px solid var(--border);
-  border-radius:10px;margin-top:4px;
-}
-.layer-fold>summary.layer-head{
-  list-style:none;cursor:pointer;padding:2px 0;margin:0;user-select:none;
-  display:inline-flex;align-items:center;gap:8px;color:var(--muted);
-}
-.layer-fold>summary.layer-head::-webkit-details-marker{display:none}
-.layer-fold>summary.layer-head:hover{color:var(--text)}
-.layer-fold[open]>summary.layer-head{
-  display:flex;padding:10px 14px;border-bottom:1px solid var(--border);color:var(--text);
-}
-.layer-caret{
-  display:inline-block;transition:transform .15s ease;font-size:10px;opacity:.7;
-}
-.layer-fold[open] .layer-caret{transform:rotate(90deg)}
-.layer-fold-body{padding:12px 14px 14px}
-.layer-head{
-  display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
-}
-.layer-title{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.layer-num{font-family:var(--mono);font-size:10.5px;font-weight:600;color:var(--muted)}
-.view-tabs{display:inline-flex;gap:2px;align-items:center}
-.tab{
-  padding:5px 10px;border:0;background:transparent;
-  color:var(--muted);font-size:13px;font-weight:500;cursor:pointer;border-radius:6px;
-  transition:color .12s,background .12s;
-}
-.tab:hover{color:var(--text);background:var(--hover)}
-.tab.active{color:var(--text);font-weight:600;background:var(--surface2)}
-.panel{margin-top:8px;overflow-x:auto}
-#audit-panel.panel{margin-top:0}
-.panel-head{
-  display:flex;justify-content:space-between;align-items:center;gap:10px;
-  flex-wrap:wrap;margin-bottom:12px;
-}
-.stack-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px}
-.layer-card{
-  background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:12px 14px;
-}
-.layer-tag{font-size:10.5px;font-weight:650;text-transform:uppercase;color:var(--accent)}
-.item-list{display:flex;flex-direction:column;gap:6px;margin-top:8px}
-.item-row{
-  display:flex;justify-content:space-between;align-items:flex-start;gap:8px;
-  padding:6px 8px;border-radius:6px;background:var(--surface2);
-}
-.split-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px}
-.form-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;align-items:center}
-.wf-card,.job-card{
-  background:var(--surface);border:1px solid var(--border);border-left:2px solid var(--border2);
-  border-radius:8px;padding:12px 14px;margin-top:10px;
-}
-.wf-card.state-done,.wf-card.state-completed,.job-card.state-done,.job-card.state-completed{
-  border-left-color:var(--ok);
-}
-.wf-card.state-running,.job-card.state-running,.job-card.state-queued{
-  border-left-color:var(--warn);
-}
-.wf-card.fail-card,.job-card.fail-card{border-left-color:var(--bad)}
-.preview-line{margin-top:6px;font-size:12.5px;color:var(--text);word-break:break-word}
-.preview-out{color:var(--muted);margin-top:4px}
-.step-tree{
-  margin-top:10px;padding-left:12px;border-left:1px solid var(--border2);
-  display:flex;flex-direction:column;gap:6px;
-}
-.step-item{padding:6px 10px;border-radius:6px;background:var(--surface2)}
-.step-top{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
-pre.term{
-  background:var(--term);color:#d7e2f1;border-radius:7px;padding:10px 12px;margin:6px 0 0;
-  max-height:240px;overflow:auto;white-space:pre-wrap;word-break:break-word;
-  border:1px solid var(--border);font-size:11.5px;
-}
-details summary{cursor:pointer;color:var(--muted);font-size:12px;font-weight:500;user-select:none}
-details summary:hover{color:var(--text)}
-.tool-grid{
-  display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px;margin-top:8px;
-}
-.tool-chip{
-  background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:8px 10px;
-}
-.telem-grid{
-  display:grid;grid-template-columns:minmax(250px,1fr) minmax(290px,1.35fr);
-  gap:12px;margin-bottom:14px;
-}
-@media(max-width:860px){.telem-grid{grid-template-columns:1fr}}
-.telem-card{background:var(--surface2);border-radius:8px;padding:11px 14px}
-.telem-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px}
-.hour-bars{
-  display:grid;grid-template-columns:repeat(24,1fr);gap:3px;
-  align-items:end;height:48px;padding:2px 0;
-}
-.hbar{
-  appearance:none;border:0;background:transparent;padding:0;height:100%;cursor:pointer;
-  display:flex;flex-direction:column;justify-content:flex-end;align-items:stretch;border-radius:3px;
-}
-.hbar:hover{background:var(--accent-soft)}
-.hbar.active{outline:1px solid var(--accent);background:var(--accent-soft)}
-.hbar-col{
-  display:flex;flex-direction:column;justify-content:flex-end;
-  width:100%;border-radius:2px;overflow:hidden;
-}
-.hbar-ok{background:var(--accent);opacity:.8;width:100%;min-height:2px}
-.hbar-fail{background:var(--bad);width:100%;min-height:2px}
-.hbar-empty{height:2px;background:var(--border2);border-radius:2px;opacity:.45}
-.hour-ticks{
-  display:flex;justify-content:space-between;font-size:10.5px;color:var(--muted);margin-top:3px;
-}
-.cat-bar{
-  display:flex;height:5px;border-radius:99px;overflow:hidden;background:var(--surface);
-  margin:6px 0 8px;
-}
-.cat-seg-gui{background:var(--cat-gui)} .cat-seg-shell{background:var(--cat-shell)}
-.cat-seg-fs{background:var(--cat-fs)} .cat-seg-orch{background:var(--cat-orch)}
-.cat-seg-device{background:var(--cat-dev)} .cat-seg-other{background:var(--muted)}
-.alert-strip{
-  display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;
-  background:var(--bad-bg);border-radius:8px;padding:10px 14px;margin-bottom:14px;
-}
-.alert-list{display:flex;flex-direction:column;gap:4px;margin-top:5px}
-.alert-item{font-size:12px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
-.filter-meta{
-  display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;
-  margin-bottom:8px;
-}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--border);vertical-align:top}
-thead th{
-  color:var(--muted);font-weight:500;font-size:11px;
-  background:var(--bg);position:sticky;top:50px;z-index:5;
-}
-tr.audit-row:hover td{background:var(--surface2)}
-tr.fail td{background:rgba(239,68,68,.05)}
-tr.fail td:first-child{box-shadow:inset 2px 0 0 var(--bad)}
-tr.gap-row td{
-  padding:4px 8px;color:var(--muted);font-size:11px;
-  text-align:center;border-bottom:1px solid var(--border);
-}
-.col-time{width:92px;white-space:nowrap}
-.col-dur{width:76px;text-align:right;white-space:nowrap}
-th.col-dur{text-align:right}
-.act-head{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
-.tool-code{color:var(--muted);font-size:11px}
-.act-sum{margin-top:3px;color:var(--text2);font-size:12.5px;word-break:break-word}
-.err-inline{
-  margin-top:6px;padding:5px 9px;border-radius:6px;background:var(--bad-bg);
-  font-size:12px;color:var(--bad);word-break:break-word;
-}
-.raw-drawer{margin-top:5px}
-.raw-drawer summary{font-size:11.5px;color:var(--muted)}
-.dur-meter{height:2px;background:var(--surface2);border-radius:99px;overflow:hidden;margin-top:5px}
-.dur-meter>span{display:block;height:100%;background:var(--muted);opacity:.45;border-radius:99px}
-.dur-meter.warn>span{background:var(--warn);opacity:1}
-.dur-meter.bad>span{background:var(--bad);opacity:1}
-.proto-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px}
-.proto-card{
-  background:var(--surface);border:1px solid var(--border);border-radius:8px;
-  padding:10px 12px;display:flex;flex-direction:column;gap:4px;
-}
-.proto-label{font-size:10.5px;font-weight:600;text-transform:uppercase;color:var(--muted)}
-.proto-val{font-size:13px;font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.cap-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(255px,1fr));gap:10px}
-.cap-card{
-  background:var(--surface);border:1px solid var(--border);border-radius:8px;
-  padding:10px 12px;display:flex;flex-direction:column;gap:6px;
-}
-.cap-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
-.cap-proto{
-  font-size:11px;color:var(--muted);display:flex;align-items:center;gap:6px;flex-wrap:wrap;
-}
-.cap-tools{display:flex;gap:4px;flex-wrap:wrap;margin-top:2px}
-.cap-tool-tag{
-  font-family:var(--mono);font-size:10.5px;padding:1px 5px;border-radius:4px;
-  background:var(--surface2);color:var(--text2);
-}
-.stack-drawer{
-  margin-top:10px;background:var(--surface);border:1px solid var(--border);
-  border-radius:8px;padding:9px 12px;
-}
-.stack-drawer>.panel{margin-top:8px;padding:4px 0 0}
-.sess-kpis{
-  display:flex;gap:14px;flex-wrap:wrap;margin-bottom:12px;align-items:center;font-size:12px;
-}
-.sess-kpi{display:inline-flex;align-items:center;gap:5px;color:var(--muted)}
-.sess-kpi strong{color:var(--text);font-weight:600}
-.session-workspace{
-  display:grid;grid-template-columns:286px minmax(0,1fr);gap:24px;align-items:start;
-}
-.session-list-pane{
-  position:sticky;top:62px;max-height:calc(100vh - 80px);
-  display:flex;flex-direction:column;gap:8px;
-  padding-right:16px;border-right:1px solid var(--border);
-}
-@media(max-width:920px){
-  .session-workspace{grid-template-columns:1fr;gap:16px}
-  .session-list-pane{
-    position:static;max-height:none;padding-right:0;padding-bottom:14px;
-    border-right:0;border-bottom:1px solid var(--border);
-  }
-}
-.session-scroll{display:flex;flex-direction:column;gap:2px;overflow-y:auto}
-.sess-card{
-  appearance:none;text-align:left;width:100%;font-family:inherit;color:var(--text);
-  background:transparent;border:0;border-radius:7px;padding:9px 10px;cursor:pointer;
-  display:flex;flex-direction:column;gap:3px;transition:background .1s;
-}
-.sess-card:hover{background:var(--hover)}
-.sess-card.active{background:var(--surface2)}
-.sess-card-top{display:flex;justify-content:space-between;align-items:center;gap:6px}
-.sess-card-title{
-  display:flex;align-items:center;gap:7px;font-weight:500;font-size:13px;min-width:0;
-}
-.sess-card.active .sess-card-title{font-weight:650;color:var(--text)}
-.sess-card-title>span.name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sess-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--muted)}
-.sess-dot.active{
-  background:var(--ok);box-shadow:0 0 0 0 rgba(34,197,94,.5);animation:pulse 2s infinite;
-}
-.sess-dot.done{background:var(--muted);opacity:.45}
-.sess-dot.error{background:var(--bad)}
-.sess-card-sum{
-  font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
-  padding-left:14px;
-}
-.sess-card-meta{
-  display:flex;justify-content:space-between;align-items:center;gap:6px;
-  font-size:11px;color:var(--muted);padding-left:14px;
-}
-.session-detail-pane{min-width:0;padding:2px 0 24px}
-.sess-detail-head{
-  display:flex;justify-content:space-between;align-items:flex-start;gap:12px;
-  flex-wrap:wrap;padding-bottom:14px;border-bottom:1px solid var(--border);
-}
-.sess-detail-head h3{font-size:16px;font-weight:650;margin:0;letter-spacing:-.015em}
-.spotlight-box{
-  margin-top:12px;padding:9px 12px;border-radius:7px;background:var(--surface2);
-  border-left:2px solid var(--border2);
-}
-.spotlight-box.live{border-left-color:var(--ok)}
-.spotlight-box.err{border-left-color:var(--bad);background:var(--bad-bg)}
-.tl-head{
-  display:flex;justify-content:space-between;align-items:center;gap:8px;
-  flex-wrap:wrap;margin:18px 0 8px;
-}
-.step-timeline{
-  position:relative;display:flex;flex-direction:column;padding-left:18px;margin-left:4px;
-}
-.step-timeline::before{
-  content:"";position:absolute;left:4px;top:14px;bottom:14px;width:1px;
-  background:var(--border2);
-}
-.tl-item{position:relative;padding:10px 4px;border-bottom:1px solid var(--border)}
-.tl-item:last-child{border-bottom:0}
-.tl-item::before{
-  content:"";position:absolute;left:-17px;top:16px;width:7px;height:7px;border-radius:50%;
-  background:var(--border2);border:2px solid var(--bg);
-}
-.tl-item.fail{
-  background:rgba(239,68,68,.04);padding:10px 10px;border-radius:7px;
-  margin:4px 0;border-bottom-color:transparent;
-}
-.tl-item.fail::before{
-  background:var(--bad);box-shadow:0 0 0 2.5px rgba(239,68,68,.22);
-}
-.tl-item-top{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
-.tl-num{font-family:var(--mono);font-size:11px;color:var(--muted)}
-.term-wrap{position:relative;margin-top:6px}
-.term-wrap>pre.term{margin-top:0;padding-right:58px}
-.copy-btn{
-  position:absolute;top:6px;right:8px;padding:2px 7px;border-radius:5px;
-  border:1px solid rgba(148,163,184,.25);background:rgba(15,23,42,.82);color:#cbd5e1;
-  font-size:11px;cursor:pointer;font-family:inherit;
-}
-.copy-btn:hover{border-color:var(--accent);color:#fff}
-.empty-cell{text-align:center;padding:28px 12px!important;color:var(--muted)}
-.live-dur{color:var(--warn);font-weight:600}
-@keyframes jumpHl{0%{box-shadow:0 0 0 2px var(--accent)}100%{box-shadow:none}}
-.jump-highlight{animation:jumpHl 1.6s ease}
-@media(max-width:720px){
-  .wrap{padding:10px 12px 36px}
-  .topbar-inner{padding:0 12px}
-  .col-time{width:80px}
-  .col-dur{width:62px}
-  th,td{padding:8px 4px;font-size:12px}
-}
-.hide{display:none!important}
-.inline-form{display:inline}
-"""
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_CSS_BYTES = (_STATIC_DIR / "console.css").read_bytes()
+_JS_BYTES = (_STATIC_DIR / "console.js").read_bytes()
+CSS_ETAG = hashlib.sha256(_CSS_BYTES).hexdigest()[:12]
+JS_ETAG = hashlib.sha256(_JS_BYTES).hexdigest()[:12]
 
 _THEME_HEAD_JS = (
     "(()=>{const s=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';"
     "document.documentElement.setAttribute('data-theme',localStorage.getItem('dg_theme')||s);})();"
 )
 
-_LANG_JS = """
-(() => {
-  const s = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
-  document.documentElement.setAttribute('data-theme', localStorage.getItem('dg_theme') || s);
-  document.getElementById('lang-btn')?.addEventListener('click', (e) => {
-    const nxt = e.currentTarget.getAttribute('data-next-lang') || 'zh';
-    document.cookie = `dg_lang=${nxt}; path=/; max-age=31536000; SameSite=Lax`;
-    const u = new URL(location.href);
-    if (u.searchParams.has('lang')) {
-      u.searchParams.set('lang', nxt);
-      location.href = u.toString();
-    } else {
-      location.reload();
-    }
-  });
-})();
-"""
-
-_DASHBOARD_JS = """
-(() => {
-  const root = document.documentElement;
-  const isZh = (root.lang || '').startsWith('zh');
-  const themeKey = 'dg_theme';
-  const autoKey = 'dg_auto_refresh';
-  const viewKey = 'dg_active_view';
-  const sidKey = 'dg_active_sid';
-  const reloadStateKey = 'dg_reload_state';
-
-  const applyTheme = (t) => {
-    root.setAttribute('data-theme', t);
-    const btn = document.getElementById('theme-btn');
-    if (btn) btn.textContent = isZh
-      ? (t === 'light' ? '深色' : '浅色')
-      : (t === 'light' ? 'Dark' : 'Light');
-  };
-  const sys = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
-  applyTheme(localStorage.getItem(themeKey) || sys);
-  document.getElementById('theme-btn')?.addEventListener('click', () => {
-    const nxt = root.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
-    localStorage.setItem(themeKey, nxt);
-    applyTheme(nxt);
-  });
-
-  // Clean one-time flash params from URL so reload won't replay old banners
-  const curUrl = new URL(location.href);
-  if (curUrl.searchParams.has('msg') || curUrl.searchParams.has('err')) {
-    curUrl.searchParams.delete('msg');
-    curUrl.searchParams.delete('err');
-    history.replaceState(null, '', curUrl.toString());
-  }
-  document.querySelectorAll('.flash-close').forEach((btn) => {
-    btn.addEventListener('click', () => btn.closest('.flash')?.remove());
-  });
-
-  // Persist 01/02 layer fold state (default collapsed to spotlight Layer 03)
-  document.querySelectorAll('details.layer-fold[id]').forEach((el) => {
-    const k = `dg_layer_open_${el.id}`;
-    if (localStorage.getItem(k) === '1') el.open = true;
-    el.addEventListener('toggle', () => {
-      localStorage.setItem(k, el.open ? '1' : '0');
-    });
-  });
-
-  // Destructive action confirmation
-  document.querySelectorAll('form[data-confirm]').forEach((form) => {
-    form.addEventListener('submit', (e) => {
-      const msg = form.getAttribute('data-confirm');
-      if (msg && !window.confirm(msg)) e.preventDefault();
-    });
-  });
-
-  // Copy buttons for pre.term blocks
-  document.querySelectorAll('pre.term').forEach((pre) => {
-    if (pre.parentElement?.classList.contains('term-wrap')) return;
-    const wrap = document.createElement('div');
-    wrap.className = 'term-wrap';
-    pre.parentNode?.insertBefore(wrap, pre);
-    wrap.appendChild(pre);
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'copy-btn';
-    btn.textContent = isZh ? '复制' : 'Copy';
-    btn.addEventListener('click', async () => {
-      const txt = pre.textContent || '';
-      try {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(txt);
-        } else {
-          const ta = document.createElement('textarea');
-          ta.value = txt;
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand('copy');
-          ta.remove();
-        }
-        btn.textContent = isZh ? '已复制' : 'Copied';
-        setTimeout(() => { btn.textContent = isZh ? '复制' : 'Copy'; }, 1400);
-      } catch {
-        btn.textContent = isZh ? '复制失败' : 'Failed';
-      }
-    });
-    wrap.appendChild(btn);
-  });
-
-  // Live elapsed timer for running jobs & workflows
-  const fmtLive = (sec) => {
-    const s = Math.max(0, Math.floor(sec));
-    const m = Math.floor(s / 60);
-    const r = s % 60;
-    const body = m >= 60
-      ? `${Math.floor(m / 60)}h ${m % 60}m`
-      : (m > 0 ? `${m}m ${r}s` : `${s}s`);
-    return isZh ? `已运行 ${body}` : `running ${body}`;
-  };
-  const liveEls = Array.from(document.querySelectorAll('.live-dur[data-since]'));
-  if (liveEls.length > 0) {
-    const tickLive = () => {
-      const nowS = Date.now() / 1000;
-      liveEls.forEach((el) => {
-        const since = parseFloat(el.getAttribute('data-since') || '0');
-        if (since > 0) el.textContent = fmtLive(nowS - since);
-      });
-    };
-    tickLive();
-    setInterval(tickLive, 1000);
-  }
-
-  let activeView = 'sessions';
-  const setView = (view) => {
-    activeView = view;
-    localStorage.setItem(viewKey, view);
-    document.querySelectorAll('[data-view]').forEach((b) => {
-      const on = b.getAttribute('data-view') === view;
-      b.classList.toggle('active', on);
-      b.setAttribute('aria-selected', on ? 'true' : 'false');
-    });
-    document.querySelectorAll('[data-view-panel]').forEach((p) => {
-      p.classList.toggle('hide', p.getAttribute('data-view-panel') !== view);
-    });
-  };
-  document.querySelectorAll('[data-view]').forEach((b) => {
-    b.addEventListener('click', () => setView(b.getAttribute('data-view') || 'sessions'));
-  });
-  const urlView = new URLSearchParams(location.search).get('view');
-  const savedView = localStorage.getItem(viewKey);
-  if (urlView && document.querySelector(`[data-view="${urlView}"]`)) {
-    setView(urlView);
-  } else if (savedView && document.querySelector(`[data-view="${savedView}"]`)) {
-    setView(savedView);
-  } else {
-    setView('sessions');
-  }
-
-  const state = {
-    cat: 'all', hour: null, tool: null, session: null, fold: false, sortDur: false,
-  };
-  const sessState = { filter: 'all', q: '' };
-  const qInput = document.getElementById('audit-q');
-  const sessSearch = document.getElementById('sess-q');
-  const foldBtn = document.getElementById('collapse-polls-btn');
-  const sortDurBtn = document.getElementById('sort-dur-btn');
-  const countEl = document.getElementById('audit-count');
-  const activeBox = document.getElementById('audit-active-filters');
-  const emptyRow = document.getElementById('audit-empty-row');
-  const auditTbody = document.getElementById('audit-tbody');
-  const origTbodyNodes = auditTbody ? Array.from(auditTbody.children) : [];
-
-  // Restore transient state after auto-refresh
-  let pendingScrollY = null;
-  try {
-    const rawSaved = sessionStorage.getItem(reloadStateKey);
-    if (rawSaved) {
-      sessionStorage.removeItem(reloadStateKey);
-      const parsed = JSON.parse(rawSaved);
-      if (parsed && parsed.path === location.pathname + location.search) {
-        if (parsed.audit) {
-          Object.assign(state, parsed.audit);
-          if (qInput && typeof parsed.auditQ === 'string') qInput.value = parsed.auditQ;
-        }
-        if (parsed.sess) {
-          sessState.filter = parsed.sess.filter || 'all';
-          if (sessSearch && typeof parsed.sess.q === 'string') sessSearch.value = parsed.sess.q;
-        }
-        if (typeof parsed.scrollY === 'number') pendingScrollY = parsed.scrollY;
-      }
-    }
-  } catch {}
-
-  const resetAuditFilters = () => {
-    if (qInput) qInput.value = '';
-    state.cat = 'all';
-    state.hour = null;
-    state.tool = null;
-    state.session = null;
-    state.fold = false;
-    state.sortDur = false;
-    filterRows();
-  };
-
-  const syncControlStates = () => {
-    document.querySelectorAll('[data-af]').forEach((b) => {
-      b.classList.toggle('active', b.getAttribute('data-af') === state.cat);
-    });
-    document.querySelectorAll('[data-ahour]').forEach((b) => {
-      const match = state.hour !== null && b.getAttribute('data-ahour') === state.hour;
-      b.classList.toggle('active', match);
-    });
-    document.querySelectorAll('[data-atool]').forEach((b) => {
-      const match = state.tool !== null && b.getAttribute('data-atool') === state.tool;
-      b.classList.toggle('active', match);
-    });
-    document.querySelectorAll('[data-asession]').forEach((b) => {
-      const match = state.session !== null && b.getAttribute('data-asession') === state.session;
-      b.classList.toggle('active', match);
-    });
-    if (foldBtn) foldBtn.classList.toggle('btn-primary', state.fold);
-    if (sortDurBtn) sortDurBtn.classList.toggle('btn-primary', state.sortDur);
-  };
-
-  const renderActiveFilters = (hasFilter) => {
-    if (!activeBox) return;
-    activeBox.replaceChildren();
-    const addPill = (label, onClear) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'pill-btn active';
-      btn.textContent = `${label} ×`;
-      btn.addEventListener('click', onClear);
-      activeBox.appendChild(btn);
-    };
-    if (state.hour !== null) {
-      const h = state.hour.padStart(2, '0');
-      addPill(`${isZh ? '时段' : 'Hour'} ${h}:00`, () => { state.hour = null; filterRows(); });
-    }
-    if (state.tool !== null) {
-      const lbl = `${isZh ? '工具' : 'Tool'}: ${state.tool}`;
-      addPill(lbl, () => { state.tool = null; filterRows(); });
-    }
-    if (state.session !== null) {
-      addPill(`session:${state.session}`, () => { state.session = null; filterRows(); });
-    }
-    if (state.sortDur) {
-      const lbl = isZh ? '按耗时降序' : 'Slowest first';
-      addPill(lbl, () => { state.sortDur = false; filterRows(); });
-    }
-    if (hasFilter) {
-      const reset = document.createElement('button');
-      reset.type = 'button';
-      reset.className = 'btn btn-sm';
-      reset.textContent = isZh ? '重置筛选' : 'Clear filters';
-      reset.addEventListener('click', resetAuditFilters);
-      activeBox.appendChild(reset);
-    }
-  };
-
-  const applyAuditOrder = () => {
-    if (!auditTbody) return;
-    if (state.sortDur) {
-      const rows = origTbodyNodes.filter((el) => el.classList.contains('audit-row'));
-      rows.sort((a, b) => {
-        const da = parseFloat(a.getAttribute('data-dur') || '0');
-        const db = parseFloat(b.getAttribute('data-dur') || '0');
-        return db - da;
-      });
-      rows.forEach((r) => auditTbody.appendChild(r));
-      if (emptyRow) auditTbody.appendChild(emptyRow);
-    } else {
-      origTbodyNodes.forEach((n) => auditTbody.appendChild(n));
-    }
-  };
-
-  const filterRows = () => {
-    syncControlStates();
-    applyAuditOrder();
-    const q = (qInput?.value || '').trim().toLowerCase();
-    const rows = Array.from(document.querySelectorAll('tr.audit-row'));
-    let matchedCount = 0;
-    let visibleCount = 0;
-    let prevKey = '';
-    let groupHead = null;
-    let groupSize = 1;
-
-    const flushGroup = () => {
-      if (groupHead) {
-        const badge = groupHead.querySelector('.fold-badge');
-        if (badge) {
-          if (groupSize > 1) {
-            badge.textContent = `×${groupSize}`;
-            badge.classList.remove('hide');
-          } else {
-            badge.textContent = '';
-            badge.classList.add('hide');
-          }
-        }
-      }
-      groupHead = null;
-      groupSize = 1;
-    };
-
-    rows.forEach((row) => {
-      const badge = row.querySelector('.fold-badge');
-      if (badge) { badge.textContent = ''; badge.classList.add('hide'); }
-
-      const rawTool = row.getAttribute('data-tool') || '';
-      const rowCat = row.getAttribute('data-cat') || '';
-      const rowHour = row.getAttribute('data-hour') || '';
-      const rowSess = row.getAttribute('data-session') || '';
-      const ok = row.getAttribute('data-ok') === '1';
-      const txt = row.textContent.toLowerCase();
-
-      let matchCat = true;
-      if (state.cat === 'fail') matchCat = !ok;
-      else if (state.cat === 'orch') matchCat = rowCat === 'orch';
-      else if (state.cat === 'gui') matchCat = rowCat === 'gui';
-      else if (state.cat === 'fs') matchCat = rowCat === 'fs' || rowCat === 'shell';
-
-      const matchHour = state.hour === null || rowHour === state.hour;
-      const matchTool = state.tool === null || rawTool === state.tool;
-      const matchSess = state.session === null || rowSess === state.session;
-      const matchQ = !q || txt.includes(q);
-      const show = matchCat && matchHour && matchTool && matchSess && matchQ;
-
-      if (!show) {
-        row.classList.add('hide');
-        return;
-      }
-      matchedCount += 1;
-      const ckey = row.getAttribute('data-ckey') || '';
-      if (state.fold && !state.sortDur && ckey && ckey === prevKey && groupHead) {
-        groupSize += 1;
-        row.classList.add('hide');
-      } else {
-        flushGroup();
-        row.classList.remove('hide');
-        visibleCount += 1;
-        if (state.fold && !state.sortDur && ckey) {
-          prevKey = ckey;
-          groupHead = row;
-          groupSize = 1;
-        } else {
-          prevKey = '';
-        }
-      }
-    });
-    flushGroup();
-
-    const hasFilter = Boolean(
-      q || state.cat !== 'all' || state.hour !== null ||
-      state.tool !== null || state.session !== null || state.fold || state.sortDur
-    );
-    document.querySelectorAll('tr.gap-row').forEach((g) => g.classList.toggle('hide', hasFilter));
-    if (emptyRow) emptyRow.classList.toggle('hide', !(rows.length > 0 && visibleCount === 0));
-    if (countEl) {
-      const total = rows.length;
-      if (state.fold && !state.sortDur && matchedCount !== visibleCount) {
-        countEl.textContent = isZh
-          ? `显示 ${visibleCount} 行 (命中 ${matchedCount} / ${total} 条)`
-          : `Showing ${visibleCount} rows (${matchedCount} / ${total} matched)`;
-      } else {
-        countEl.textContent = isZh
-          ? `显示 ${visibleCount} / ${total} 条`
-          : `Showing ${visibleCount} / ${total}`;
-      }
-    }
-    renderActiveFilters(hasFilter);
-  };
-
-  qInput?.addEventListener('input', filterRows);
-  document.getElementById('audit-empty-reset')?.addEventListener('click', resetAuditFilters);
-  document.querySelectorAll('[data-af]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.cat = btn.getAttribute('data-af') || 'all';
-      filterRows();
-    });
-  });
-  document.querySelectorAll('[data-ahour]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const h = btn.getAttribute('data-ahour');
-      state.hour = state.hour === h ? null : h;
-      filterRows();
-    });
-  });
-  document.querySelectorAll('[data-atool]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const tl = btn.getAttribute('data-atool');
-      state.tool = state.tool === tl ? null : tl;
-      filterRows();
-    });
-  });
-  document.querySelectorAll('[data-asession]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const s = btn.getAttribute('data-asession');
-      state.session = state.session === s ? null : s;
-      filterRows();
-    });
-  });
-  foldBtn?.addEventListener('click', () => {
-    state.fold = !state.fold;
-    filterRows();
-  });
-  sortDurBtn?.addEventListener('click', () => {
-    state.sortDur = !state.sortDur;
-    filterRows();
-  });
-
-  document.querySelectorAll('[data-jump-fail]').forEach((el) => {
-    el.addEventListener('click', (e) => {
-      e.stopPropagation();
-      setView('audit');
-      state.cat = 'fail';
-      filterRows();
-      document.getElementById('audit-panel')?.scrollIntoView(
-        { behavior: 'smooth', block: 'start' }
-      );
-    });
-  });
-  filterRows();
-
-  // Smart 5s auto-refresh: preserves filters/scroll & pauses while user is typing or launcher open
-  let timer = null;
-  const autoBtn = document.getElementById('auto-btn');
-  const isUserEditing = () => {
-    const l = document.getElementById('launcher');
-    if (l && l.open) return true;
-    const tag = (document.activeElement?.tagName || '').toUpperCase();
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-  };
-  const syncAuto = (on) => {
-    if (timer) { clearInterval(timer); timer = null; }
-    if (autoBtn) {
-      autoBtn.classList.toggle('btn-primary', on);
-      autoBtn.textContent = isZh
-        ? (on ? '5秒刷新: 开' : '5秒刷新: 关')
-        : (on ? 'Auto 5s: ON' : 'Auto 5s: OFF');
-    }
-    if (on) {
-      timer = setInterval(() => {
-        if (isUserEditing()) {
-          if (autoBtn) {
-            autoBtn.textContent = isZh ? '5秒刷新: 暂停中' : 'Auto 5s: PAUSED';
-          }
-          return;
-        }
-        try {
-          sessionStorage.setItem(reloadStateKey, JSON.stringify({
-            path: location.pathname + location.search,
-            audit: state,
-            auditQ: qInput?.value || '',
-            sess: { filter: sessState.filter, q: sessSearch?.value || '' },
-            scrollY: window.scrollY,
-          }));
-        } catch {}
-        location.reload();
-      }, 5000);
-    }
-  };
-  syncAuto(localStorage.getItem(autoKey) === '1');
-  autoBtn?.addEventListener('click', () => {
-    const nxt = localStorage.getItem(autoKey) !== '1';
-    localStorage.setItem(autoKey, nxt ? '1' : '0');
-    syncAuto(nxt);
-  });
-
-  // Session Master-Detail Explorer
-  const selectSession = (sid) => {
-    if (!sid) return;
-    sessionStorage.setItem(sidKey, sid);
-    document.querySelectorAll('.sess-card[data-sid]').forEach((c) => {
-      c.classList.toggle('active', c.getAttribute('data-sid') === sid);
-    });
-    document.querySelectorAll('.sess-detail[data-sid-panel]').forEach((p) => {
-      p.classList.toggle('hide', p.getAttribute('data-sid-panel') !== sid);
-    });
-  };
-  const filterSessions = () => {
-    const q = (sessSearch?.value || '').trim().toLowerCase();
-    document.querySelectorAll('[data-sf]').forEach((b) => {
-      b.classList.toggle('active', b.getAttribute('data-sf') === sessState.filter);
-    });
-    let firstVisibleSid = null;
-    let activeStillVisible = false;
-    const curSid = sessionStorage.getItem(sidKey);
-    document.querySelectorAll('.sess-card[data-sid]').forEach((card) => {
-      const kind = card.getAttribute('data-skind') || '';
-      const st = card.getAttribute('data-sstatus') || '';
-      const txt = (card.getAttribute('data-stext') || card.textContent || '').toLowerCase();
-      let okKind = true;
-      if (sessState.filter === 'active') okKind = st === 'active';
-      else if (sessState.filter === 'error') okKind = st === 'error';
-      else if (sessState.filter !== 'all') okKind = kind === sessState.filter;
-      const okQ = !q || txt.includes(q);
-      const show = okKind && okQ;
-      card.classList.toggle('hide', !show);
-      if (show) {
-        const sid = card.getAttribute('data-sid');
-        if (!firstVisibleSid) firstVisibleSid = sid;
-        if (sid === curSid) activeStillVisible = true;
-      }
-    });
-    if (activeStillVisible && curSid) selectSession(curSid);
-    else if (firstVisibleSid) selectSession(firstVisibleSid);
-  };
-  document.querySelectorAll('.sess-card[data-sid]').forEach((card) => {
-    card.addEventListener('click', () => selectSession(card.getAttribute('data-sid')));
-  });
-  document.querySelectorAll('[data-sf]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      sessState.filter = btn.getAttribute('data-sf') || 'all';
-      filterSessions();
-    });
-  });
-  sessSearch?.addEventListener('input', filterSessions);
-
-  document.querySelectorAll('[data-open-sid]').forEach((el) => {
-    el.addEventListener('click', (e) => {
-      const targetSid = el.getAttribute('data-open-sid');
-      if (!targetSid) return;
-      e.preventDefault();
-      setView('sessions');
-      sessState.filter = 'all';
-      if (sessSearch) sessSearch.value = '';
-      filterSessions();
-      selectSession(targetSid);
-      document.getElementById('layer-sessions')?.scrollIntoView(
-        { behavior: 'smooth', block: 'start' }
-      );
-    });
-  });
-  document.querySelectorAll('[data-open-job]').forEach((el) => {
-    el.addEventListener('click', (e) => {
-      const jid = el.getAttribute('data-open-job');
-      if (!jid) return;
-      e.preventDefault();
-      setView('jobs');
-      const card = document.getElementById(`job-${jid}`);
-      if (card) {
-        card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        card.classList.remove('jump-highlight');
-        void card.offsetWidth;
-        card.classList.add('jump-highlight');
-      }
-    });
-  });
-  document.querySelectorAll('[data-jump-fail-sess]').forEach((el) => {
-    el.addEventListener('click', () => {
-      setView('sessions');
-      sessState.filter = 'error';
-      filterSessions();
-    });
-  });
-
-  // Per-session timeline reverse order, poll folding & fail-only filter
-  const applySessionTimelineFilters = (panel) => {
-    const box = panel?.querySelector('.step-timeline');
-    if (!box) return;
-    const foldBtnEl = panel.querySelector('[data-tl-fold]');
-    const failBtnEl = panel.querySelector('[data-tl-fail]');
-    const foldOn = Boolean(foldBtnEl?.classList.contains('btn-primary'));
-    const failOnly = Boolean(failBtnEl?.classList.contains('btn-primary'));
-    const items = Array.from(box.querySelectorAll('.tl-item'));
-    let prevKey = '';
-    let head = null;
-    let count = 1;
-    const flush = () => {
-      if (!head) return;
-      const b = head.querySelector('.tl-fold-badge');
-      if (b) {
-        if (count > 1) {
-          b.textContent = `×${count}`;
-          b.classList.remove('hide');
-        } else {
-          b.textContent = '';
-          b.classList.add('hide');
-        }
-      }
-      head = null;
-      count = 1;
-    };
-    items.forEach((it) => {
-      const b = it.querySelector('.tl-fold-badge');
-      if (b) { b.textContent = ''; b.classList.add('hide'); }
-      if (failOnly && !it.classList.contains('fail')) {
-        it.classList.add('hide');
-        return;
-      }
-      const ckey = it.getAttribute('data-ckey') || '';
-      if (foldOn && ckey && ckey === prevKey && head) {
-        count += 1;
-        it.classList.add('hide');
-      } else {
-        flush();
-        it.classList.remove('hide');
-        if (foldOn && ckey) {
-          prevKey = ckey;
-          head = it;
-          count = 1;
-        } else {
-          prevKey = '';
-        }
-      }
-    });
-    flush();
-  };
-  document.querySelectorAll('[data-tl-order]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const panel = btn.closest('.sess-detail');
-      const box = panel?.querySelector('.step-timeline');
-      if (!box) return;
-      const desc = btn.getAttribute('data-order') !== 'desc';
-      btn.setAttribute('data-order', desc ? 'desc' : 'asc');
-      btn.textContent = desc
-        ? (isZh ? '倒序 #N → #1' : 'Order: #N → #1')
-        : (isZh ? '正序 #1 → #N' : 'Order: #1 → #N');
-      const items = Array.from(box.children);
-      items.reverse().forEach((ch) => box.appendChild(ch));
-      applySessionTimelineFilters(panel);
-    });
-  });
-  document.querySelectorAll('[data-tl-fold]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      btn.classList.toggle('btn-primary');
-      applySessionTimelineFilters(btn.closest('.sess-detail'));
-    });
-  });
-  document.querySelectorAll('[data-tl-fail]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      btn.classList.toggle('btn-primary');
-      applySessionTimelineFilters(btn.closest('.sess-detail'));
-    });
-  });
-
-  filterSessions();
-  const initialSid = sessionStorage.getItem(sidKey);
-  if (initialSid && document.querySelector(`.sess-card[data-sid="${initialSid}"]:not(.hide)`)) {
-    selectSession(initialSid);
-  } else {
-    const firstCard = document.querySelector('.sess-card[data-sid]:not(.hide)');
-    if (firstCard) selectSession(firstCard.getAttribute('data-sid'));
-  }
-  if (pendingScrollY !== null) window.scrollTo(0, pendingScrollY);
-
-  // Keyboard shortcuts: / focuses search, Esc clears, ArrowUp/Down switches sessions
-  document.addEventListener('keydown', (e) => {
-    const tag = (document.activeElement?.tagName || '').toUpperCase();
-    const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-    if (e.key === '/' && !inInput && !e.metaKey && !e.ctrlKey) {
-      const target = activeView === 'audit'
-        ? qInput
-        : (activeView === 'sessions' ? sessSearch : null);
-      if (target) {
-        e.preventDefault();
-        target.focus();
-        target.select();
-      }
-      return;
-    }
-    if (e.key === 'Escape' && inInput) {
-      if (document.activeElement === qInput && qInput.value) {
-        qInput.value = '';
-        filterRows();
-      } else if (document.activeElement === sessSearch && sessSearch.value) {
-        sessSearch.value = '';
-        filterSessions();
-      } else {
-        document.activeElement?.blur();
-      }
-      return;
-    }
-    if (!inInput && activeView === 'sessions' && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
-      const visible = Array.from(document.querySelectorAll('.sess-card[data-sid]:not(.hide)'));
-      if (visible.length < 2) return;
-      const curIdx = visible.findIndex((c) => c.classList.contains('active'));
-      const nxtIdx = e.key === 'ArrowDown'
-        ? Math.min(visible.length - 1, curIdx + 1)
-        : Math.max(0, curIdx - 1);
-      if (nxtIdx !== curIdx && visible[nxtIdx]) {
-        e.preventDefault();
-        selectSession(visible[nxtIdx].getAttribute('data-sid'));
-        visible[nxtIdx].scrollIntoView({ block: 'nearest' });
-      }
-    }
-  });
-
-  document.querySelectorAll('[data-preset]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const box = document.getElementById('wf-script');
-      const mode = document.getElementById('wf-mode');
-      if (box) box.value = btn.getAttribute('data-preset') || '';
-      if (mode && btn.getAttribute('data-pmode')) mode.value = btn.getAttribute('data-pmode');
-      const l = document.getElementById('launcher');
-      if (l) l.open = true;
-    });
-  });
-
-  document.querySelectorAll('[data-resume-job]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const inp = document.getElementById('job-resume-input');
-      const l = document.getElementById('launcher');
-      if (inp) inp.value = btn.getAttribute('data-resume-job') || '';
-      if (l) { l.open = true; l.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
-    });
-  });
-
-  document.getElementById('open-launcher')?.addEventListener('click', () => {
-    const l = document.getElementById('launcher');
-    if (l) { l.open = true; l.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
-  });
-
-  const permForm = document.getElementById('perm-check-form');
-  const permInput = document.getElementById('perm-check-input');
-  const permOut = document.getElementById('perm-check-out');
-  if (permForm && permInput && permOut) {
-    const addBadge = (parent, label, ok) => {
-      const span = document.createElement('span');
-      span.className = `pill ${ok ? 'ok' : 'bad'}`;
-      span.textContent = label;
-      parent.appendChild(span);
-    };
-    permForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const raw = (permInput.value || '').trim();
-      if (!raw) return;
-      permOut.classList.remove('hide');
-      permOut.textContent = isZh ? '正在检测...' : 'Checking...';
-      try {
-        const url = `${location.pathname}/check-path?path=${encodeURIComponent(raw)}`;
-        const resp = await fetch(url, { credentials: 'same-origin' });
-        const data = await resp.json();
-        permOut.textContent = '';
-        if (!resp.ok || !data.ok) {
-          const errDiv = document.createElement('div');
-          errDiv.className = 'err-inline';
-          errDiv.textContent = data.error || `HTTP ${resp.status}`;
-          permOut.appendChild(errDiv);
-          return;
-        }
-        const top = document.createElement('div');
-        top.className = 'act-head';
-        top.style.gap = '8px';
-        const codeEl = document.createElement('code');
-        codeEl.textContent = data.resolved;
-        top.appendChild(codeEl);
-        const zonePill = document.createElement('span');
-        zonePill.className = 'pill info';
-        zonePill.textContent = `${isZh ? '基准区' : 'Zone'}: ${data.zone} (${data.zone_detail})`;
-        top.appendChild(zonePill);
-        if (data.matched_rule) {
-          const rPill = document.createElement('span');
-          rPill.className = 'pill acc';
-          const mLbl = isZh ? '命中规则' : 'Matched';
-          rPill.textContent = `${mLbl}: ${data.matched_rule.path} = ${data.matched_rule.access}`;
-          top.appendChild(rPill);
-        }
-        permOut.appendChild(top);
-
-        const row = document.createElement('div');
-        row.className = 'meta-pills';
-        row.style.marginTop = '8px';
-        const allowTxt = isZh ? '允许' : 'Allow';
-        const denyTxt = isZh ? '拒绝' : 'Deny';
-        addBadge(row, `${isZh ? '读' : 'Read'}: ${data.read ? allowTxt : denyTxt}`, data.read);
-        addBadge(row, `${isZh ? '写' : 'Write'}: ${data.write ? allowTxt : denyTxt}`, data.write);
-        const delLbl = isZh ? '删(rm)' : 'Delete';
-        addBadge(row, `${delLbl}: ${data.delete ? allowTxt : denyTxt}`, data.delete);
-        permOut.appendChild(row);
-
-        const reasons = [data.read_reason, data.write_reason, data.delete_reason].filter(Boolean);
-        if (reasons.length) {
-          const detail = document.createElement('div');
-          detail.className = 'muted xs';
-          detail.style.marginTop = '6px';
-          detail.textContent = reasons.join(' · ');
-          permOut.appendChild(detail);
-        }
-      } catch (err) {
-        permOut.textContent = String(err);
-      }
-    });
-  }
-})();
-"""
-
 _STRINGS: dict[str, tuple[str, str]] = {
-    "pw_placeholder": ("请输入 Owner 密码", "Owner password"),
     "console_title": ("DeviceGateway - 控制台", "DeviceGateway - Console"),
     "uptime": ("运行", "uptime"),
     "disk": ("磁盘", "disk"),
@@ -1239,6 +39,9 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "launch_btn": ("+ 派发任务", "+ Launch"),
     "lock_btn": ("锁定退出", "Lock"),
     "kpi_tools_unit": ("个工具", "tools"),
+    "mode_normal": ("正常读写", "Normal"),
+    "mode_ro": ("全局只读", "Read-Only"),
+    "mode_paused": ("紧急暂停", "Paused"),
     "launcher_sum": (
         "Owner 任务派发台 — 手动发起 L4 工作流或 L1–L3 Agent 作业",
         "Owner Task Launcher — Dispatch L4 Workflow or L1–L3 Agent Job",
@@ -1246,10 +49,10 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "launcher_wf": ("执行 L4 AST 沙箱工作流", "Run L4 AST-Sandboxed Workflow"),
     "preset_schema": ("预设: Agent + JSON Schema", "Preset: Agent + JSON Schema"),
     "preset_par": ("预设: 并行 Shell 扇出", "Preset: Parallel Shell Fan-Out"),
-    "preset_ast": ("预设: AST 沙箱拦截演示", "Preset: AST Sandbox Guard"),
+    "preset_code": ("预设: Code Mode 文件批量检索", "Preset: Code Mode Batch Read"),
     "wf_ph": (
-        "编写支持 agent / parallel / pipeline / phase / shell / log 的 Python 异步脚本文体...",
-        "Python async body using agent, parallel, pipeline, phase, shell, log...",
+        "编写支持 agent / parallel / pipeline / phase / shell / fs_* / mount_call 的异步脚本...",
+        "Python async body using agent, parallel, pipeline, phase, shell, fs_*, mount_call...",
     ),
     "cwd_ph": ("可选 cwd（需在 roots 白名单内）", "Optional cwd inside roots"),
     "wait_s": ("等待(秒)", "wait(s)"),
@@ -1275,7 +78,7 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "l1_tag": ("L1 · 结构化 CLI 适配层", "L1 · Structured CLI Adapters"),
     "l2_tag": ("L2 · Profile 与 Skill 发现", "L2 · Profiles & Skills"),
     "l3_tag": ("L3 · 会话谱系与 Worktree 隔离", "L3 · Sessions & Worktrees"),
-    "l4_tag": ("L4 · AST 沙箱与断点编排引擎", "L4 · AST Workflow Engine"),
+    "l4_tag": ("L4 · AST 沙箱与 Code Mode 编排引擎", "L4 · AST & Code Mode Engine"),
     "no_prof": ("DG_HOME/agents/*.md 暂无 Profile", "No profiles in DG_HOME/agents/*.md"),
     "skills_sum": ("个已安装 SKILL.md 技能", "installed SKILL.md skills"),
     "no_wt": ("DG_HOME/worktrees/ 暂无活跃工作树", "No active worktrees in DG_HOME/worktrees/"),
@@ -1362,13 +165,12 @@ _STRINGS: dict[str, tuple[str, str]] = {
         "Directory Permissions (Longest-Prefix · Hot Reload)",
     ),
     "perm_scope_note": (
-        "强拦截范围：fs.read/write/edit/list/search、rm 废纸篓守卫、"
-        "以及 job/workflow 的工作目录与读写模式。"
-        "注意：~/.ssh、~/.aws、~/.device-gateway 等密钥目录永久锁死不可放开；"
-        "shell.exec 任意命令与 gui.js 桌面操作不经由本层拦截。",
-        "Enforced across fs.* tools, rm trash guard, and job/workflow cwd+mode checks. "
-        "Secret dirs (~/.ssh, ~/.device-gateway, etc.) are permanently locked. "
-        "Arbitrary shell.exec commands and gui.js desktop actions are outside this guard.",
+        "强拦截范围：fs.* 全量工具、rm 废纸篓守卫、shell.exec 路径与重定向参数、"
+        "以及 job/workflow 工作目录与读写模式。~/.ssh、~/.cloudflared、~/.config/device-gateway "
+        "等密钥目录永久锁死不可放开。",
+        "Enforced across fs.* tools, rm trash guard, shell.exec path/redirect checks, "
+        "and job/workflow cwd+mode checks. Secret dirs (~/.ssh, ~/.config/device-gateway) "
+        "stay locked.",
     ),
     "perm_add_btn": ("保存规则", "Save Rule"),
     "perm_path_ph": (
@@ -1431,6 +233,14 @@ _STATE_ZH: dict[str, str] = {
 }
 
 
+def get_static_asset(name: str) -> tuple[bytes, str, str] | None:
+    if name == "console.css":
+        return _CSS_BYTES, "text/css; charset=utf-8", CSS_ETAG
+    if name == "console.js":
+        return _JS_BYTES, "application/javascript; charset=utf-8", JS_ETAG
+    return None
+
+
 def t(lang: str, key: str) -> str:
     zh, en = _STRINGS[key]
     return en if lang == "en" else zh
@@ -1468,13 +278,6 @@ def _fmt_ts(ts: float | None) -> str:
     if not ts:
         return "-"
     return datetime.fromtimestamp(float(ts)).astimezone().strftime("%H:%M:%S")
-
-
-def _fmt_iso_time(raw: object) -> str:
-    s = str(raw or "")
-    with contextlib.suppress(ValueError):
-        return datetime.fromisoformat(s).astimezone().strftime("%H:%M:%S")
-    return s[11:19] or "-"
 
 
 def _fmt_dur(start: float | None, end: float | None) -> str:
@@ -1535,35 +338,49 @@ def _lang_btn(lang: str) -> str:
     return f"<button type='button' id='lang-btn' class='btn' data-next-lang='{nxt}'>{lbl}</button>"
 
 
-def render_login_card(
-    title: str,
-    intro: str,
-    *,
-    button: str,
-    hidden: str = "",
-    error: str | None = None,
-    badge: str = "",
-    lang: str = "zh",
-) -> str:
-    """Render the localized Owner password gate for /approve and /audit."""
-    err = f'<div class="err-box">{_esc(error)}</div>' if error else ""
-    html_lang = "en" if lang == "en" else "zh-CN"
-    badge_html = _pill(badge, "acc") if badge else ""
-    return (
-        f"<!doctype html><html lang='{html_lang}'><head><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        f"<title>{_esc(title)}</title><script>{_THEME_HEAD_JS}</script>"
-        f"<style>{_DASHBOARD_CSS}</style></head>"
-        "<body><div class='card-wrap'><div class='auth-card'>"
-        f"<div class='brand-row'><div class='brand'><span class='dot pulse'></span>"
-        f"{_esc(title)}</div><div class='actions'>{badge_html}{_lang_btn(lang)}</div></div>"
-        f"<p class='muted'>{intro}</p>{err}"
-        f"<form method='post' action=''>{hidden}"
-        f"<input type='password' name='password' placeholder='{_esc(t(lang, 'pw_placeholder'))}' "
-        "autofocus>"
-        f"<button type='submit' class='btn btn-primary btn-full'>{_esc(button)}</button>"
-        f"</form></div></div><script>{_LANG_JS}</script></body></html>"
-    )
+def _render_safety_controls(safety_mode: str, day: str, lang: str) -> str:
+    items = [
+        ("normal", t(lang, "mode_normal"), "btn-primary" if safety_mode == "normal" else ""),
+        ("read_only", t(lang, "mode_ro"), "btn-warn" if safety_mode == "read_only" else ""),
+        ("paused", t(lang, "mode_paused"), "btn-danger" if safety_mode == "paused" else ""),
+    ]
+    btns: list[str] = []
+    for mode_val, label, active_cls in items:
+        if mode_val == safety_mode:
+            btns.append(f"<span class='btn btn-sm {active_cls}'>{_esc(label)}</span>")
+        else:
+            btns.append(
+                f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
+                "<input type='hidden' name='action' value='set_safety_mode'>"
+                f"<input type='hidden' name='mode' value='{mode_val}'>"
+                f"<button type='submit' class='btn btn-sm btn-ghost'>{_esc(label)}</button>"
+                "</form>"
+            )
+    return f"<div class='actions' style='gap:3px'>{''.join(btns)}</div>"
+
+
+def _render_snapshot_actions(
+    snap_id: str,
+    day: str,
+    lang: str,
+    restored_snapshots: set[str] | None,
+) -> list[str]:
+    zh = lang != "en"
+    out = [
+        f"<button type='button' class='btn btn-sm' data-diff-snap='{_esc(snap_id)}'>Diff</button>"
+    ]
+    if snap_id in (restored_snapshots or ()):
+        out.append(_pill("已还原" if zh else "Restored", "ok"))
+    else:
+        out.append(
+            f"<form method='post' action='?day={_esc(day)}' class='inline-form' "
+            f"data-confirm='{_esc(t(lang, 'confirm_undo'))}'>"
+            "<input type='hidden' name='action' value='undo_snapshot'>"
+            f"<input type='hidden' name='snapshot_id' value='{_esc(snap_id)}'>"
+            "<button type='submit' class='btn btn-sm'>"
+            f"{'一键还原' if zh else 'Undo'}</button></form>"
+        )
+    return out
 
 
 def _render_launcher(snapshot: dict[str, Any], day: str, lang: str) -> str:
@@ -1596,7 +413,12 @@ def _render_launcher(snapshot: dict[str, Any], day: str, lang: str) -> str:
         'log("parallel complete", len(out))\n'
         "return out"
     )
-    preset_ast_deny = "import os\nreturn os.getcwd()"
+    preset_code = (
+        'listing = await fs_list("~", depth=1, limit=20)\n'
+        'dirs = [e["name"] for e in listing.get("entries", []) if e.get("type") == "dir"]\n'
+        'log("top dirs", len(dirs))\n'
+        'return {"dirs": dirs[:10]}'
+    )
 
     target_opts = "".join(
         f"<option value='{_esc(a['name'])}'>{_esc(a['name'])}</option>" for a in adapters
@@ -1626,7 +448,7 @@ def _render_launcher(snapshot: dict[str, Any], day: str, lang: str) -> str:
         f"<button type='button' class='btn' data-pmode='workspace_write' "
         f"data-preset='{_esc(preset_parallel)}'>{_esc(t(lang, 'preset_par'))}</button>"
         f"<button type='button' class='btn' data-pmode='read_only' "
-        f"data-preset='{_esc(preset_ast_deny)}'>{_esc(t(lang, 'preset_ast'))}</button>"
+        f"data-preset='{_esc(preset_code)}'>{_esc(t(lang, 'preset_code'))}</button>"
         "</div><form method='post' action=''>"
         "<input type='hidden' name='action' value='run_workflow'>"
         f"<input type='hidden' name='day' value='{_esc(day)}'>"
@@ -1749,10 +571,10 @@ def _render_stack_section(snapshot: dict[str, Any], lang: str) -> str:
         f"<div class='item-list'>{wt_html}</div></div>"
         f"<div class='layer-card'><div class='layer-tag'>{_esc(t(lang, 'l4_tag'))}</div>"
         "<div class='meta-pills'>"
-        f"{_pill('AST (<=64)', 'acc')}{_pill('SQLite resume_id', 'ok')}"
-        f"{_pill('1-shot repair', 'info')}</div>"
+        f"{_pill('AST (<=64)', 'acc')}{_pill('Code Mode fs_*', 'ok')}"
+        f"{_pill('SQLite resume_id', 'info')}</div>"
         f"<div class='muted sm' style='margin-top:6px'>{_esc(t(lang, 'prims'))}: "
-        "<code>agent · parallel · pipeline · phase · shell · log</code></div>"
+        "<code>agent · parallel · pipeline · phase · shell · fs_* · mount_call</code></div>"
         f"<div class='item-list'>{wf_files_html}</div></div></div>"
         f"<details style='margin-top:12px'><summary>{_esc(drawer_sum)}</summary>"
         f"<div class='tool-grid'>{tool_cards}</div></details></div>"
@@ -1900,7 +722,6 @@ def _render_workflows_section(workflows: list[dict[str, Any]], day: str, lang: s
 
 
 def _err_line(j: dict[str, Any]) -> str:
-    """Failed-job error box: `error`, then `hint` underneath when present."""
     failed = j.get("state") == "failed"
     if not j.get("error") and not (failed and j.get("hint")):
         return ""
@@ -2018,9 +839,7 @@ def _render_jobs_section(jobs: list[dict[str, Any]], day: str, lang: str) -> str
     )
 
 
-def _render_telemetry_strip(
-    summary: dict[str, Any], lang: str
-) -> str:
+def _render_telemetry_strip(summary: dict[str, Any], lang: str) -> str:
     zh = lang != "en"
     max_h = summary["max_hour_total"]
     bars: list[str] = []
@@ -2258,17 +1077,7 @@ def _render_audit_section(
                 chips_html.append(_pill(lbl, "info"))
             elif kind == "snapshot":
                 chips_html.append(_pill(lbl, "pill-muted"))
-                if fval in (restored_snapshots or ()):
-                    chips_html.append(_pill("已还原" if zh else "Restored", "ok"))
-                else:
-                    chips_html.append(
-                        f"<form method='post' action='?day={_esc(day)}' class='inline-form' "
-                        f"data-confirm='{_esc(t(lang, 'confirm_undo'))}'>"
-                        "<input type='hidden' name='action' value='undo_snapshot'>"
-                        f"<input type='hidden' name='snapshot_id' value='{_esc(fval)}'>"
-                        "<button type='submit' class='btn btn-sm'>"
-                        f"{'一键还原' if zh else 'Undo'}</button></form>"
-                    )
+                chips_html.extend(_render_snapshot_actions(fval, day, lang, restored_snapshots))
             else:
                 chips_html.append(_pill(lbl, "pill-muted"))
 
@@ -2474,7 +1283,7 @@ def _render_protocol_layer(snapshot: dict[str, Any], lang: str) -> str:
         + (_pill("rm → ~/.Trash", "ok") if rm_trash else "")
         + _pill(f"{deny_n} {'条拒绝规则' if zh else 'deny rules'}", "info" if deny_n else "")
         + shell_pill
-        + _pill("30d JSONL", "pill-muted")
+        + _pill("Egress Scrubber", "ok")
         + "</div></div></div></div></details>"
     )
 
@@ -2565,7 +1374,6 @@ def _render_timeline_item(
     job_sid_map: dict[str, str] | None = None,
     restored_snapshots: set[str] | None = None,
 ) -> str:
-    zh = lang != "en"
     ok_flag = item["ok"]
     cat = item["category"]
     tool = item["tool"]
@@ -2591,18 +1399,8 @@ def _render_timeline_item(
                     f"<button type='button' class='pill-btn active' "
                     f"data-open-job='{_esc(fval)}'>{_esc(lbl)}</button>"
                 )
-        elif kind == "snapshot":
-            if fval in (restored_snapshots or ()):
-                chip_parts.append(_pill("已还原" if zh else "Restored", "ok"))
-            elif day:
-                chip_parts.append(
-                    f"<form method='post' action='?day={_esc(day)}' class='inline-form' "
-                    f"data-confirm='{_esc(t(lang, 'confirm_undo'))}'>"
-                    "<input type='hidden' name='action' value='undo_snapshot'>"
-                    f"<input type='hidden' name='snapshot_id' value='{_esc(fval)}'>"
-                    "<button type='submit' class='btn btn-sm'>"
-                    f"{'一键还原' if zh else 'Undo'}</button></form>"
-                )
+        elif kind == "snapshot" and day:
+            chip_parts.extend(_render_snapshot_actions(fval, day, lang, restored_snapshots))
     chips_html = "".join(chip_parts)
     err_box = (
         f"<div class='err-inline'>{rule_html} {_esc(item['error_headline'])}</div>"
@@ -2664,7 +1462,6 @@ def _render_session_detail(
     dur_lbl, _, _ = format_duration_ms(s["total_duration_ms"])
     ctx_pills = "".join(_pill(c, "pill-muted") for c in s["context_chips"])
 
-    # Action controls for active/failed jobs or workflows
     ctrl_btns: list[str] = []
     if s["kind"] == "job":
         latest_j = s["job_turns"][-1]
@@ -2706,7 +1503,6 @@ def _render_session_detail(
                 f"{_esc(t(lang, 'resume_wf'))}</button></form>"
             )
 
-    # Spotlight box
     spot = s["latest_step"]
     spot_cls = " err" if not spot["ok"] else (" live" if s["is_live"] else "")
     spot_lbl = t(lang, "spot_live") if s["is_live"] else t(lang, "spot_latest")
@@ -2728,7 +1524,6 @@ def _render_session_detail(
         f"{spot_extra}</div>"
     )
 
-    # History body by session kind
     history_html = ""
     if s["kind"] in ("gui_session", "direct_burst"):
         steps = s["steps"]
@@ -2983,17 +1778,9 @@ def _render_session_explorer(
             *(st["tool"] for st in s.get("audit_steps") or []),
         }
         search_blob = " ".join(
-            [
-                s["title"],
-                s["summary"],
-                s["kind_label"],
-                *s["context_chips"],
-                *tools_used,
-            ]
+            [s["title"], s["summary"], s["kind_label"], *s["context_chips"], *tools_used]
         )
-        fail_badge = (
-            _pill(f"{s['failed_count']}!", "bad") if s["failed_count"] > 0 else ""
-        )
+        fail_badge = _pill(f"{s['failed_count']}!", "bad") if s["failed_count"] > 0 else ""
         cards_html.append(
             f"<button type='button' class='sess-card st-{_esc(s['status'])}"
             f"{' active' if idx == 0 else ''}' "
@@ -3166,10 +1953,7 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
         f"<span class='muted xs'>{_esc(baseline)}</span>"
         "</div>"
         f"<div class='muted xs' style='margin-bottom:12px'>{_esc(t(lang, 'perm_scope_note'))}</div>"
-        f"{add_form}"
-        f"{table_html}"
-        f"{sim_html}"
-        "</div>"
+        f"{add_form}{table_html}{sim_html}</div>"
     )
 
 
@@ -3274,10 +2058,29 @@ def render_audit_dashboard(
     flash_ok: str = "",
     flash_err: str = "",
     lang: str = "zh",
+    static_base: str = "",
+    state_sig: str = "",
 ) -> str:
     """Render the localized 3-layer top-down DeviceGateway operations & audit console."""
+    zh = lang != "en"
     dev = snapshot["device"]
+    safety_mode = str(snapshot.get("safety_mode") or dev.get("safetyMode") or "normal")
     flash_html = ""
+    if safety_mode == "paused":
+        msg = (
+            "网关当前处于「紧急暂停」模式：所有远端 MCP 工具调用已被阻断。"
+            if zh
+            else "Gateway is PAUSED: all incoming MCP tool calls are blocked."
+        )
+        flash_html += f"<div class='flash flash-bad'><strong>{_esc(msg)}</strong></div>"
+    elif safety_mode == "read_only":
+        msg = (
+            "网关当前处于「全局只读」模式：所有写文件、终端执行与异步作业已被拦截。"
+            if zh
+            else "Gateway is in Global Read-Only mode: all mutating tool calls are blocked."
+        )
+        flash_html += f"<div class='flash flash-warn'><strong>{_esc(msg)}</strong></div>"
+
     if flash_ok:
         flash_html += (
             f"<div class='flash flash-ok'><span>{_esc(flash_ok)}</span>"
@@ -3310,17 +2113,34 @@ def render_audit_dashboard(
         else _esc(t(lang, "console_title"))
     )
     brand_h1 = f"DeviceGateway — {_esc(dev_label)}" if dev_label else "DeviceGateway"
+    dot_cls = (
+        "dot bad-dot"
+        if safety_mode == "paused"
+        else ("dot warn-dot" if safety_mode == "read_only" else "dot pulse")
+    )
 
+    if static_base:
+        style_tag = (
+            "<style>:root{color-scheme:dark}:root[data-theme='light']{color-scheme:light}</style>"
+            f"<link rel='stylesheet' href='{_esc(static_base)}/console.css?v={CSS_ETAG}'>"
+        )
+        script_tag = f"<script src='{_esc(static_base)}/console.js?v={JS_ETAG}' defer></script>"
+    else:
+        style_tag = f"<style>{_CSS_BYTES.decode('utf-8')}</style>"
+        script_tag = f"<script>{_JS_BYTES.decode('utf-8')}</script>"
+
+    sig_attr = f" data-state-sig='{_esc(state_sig)}'" if state_sig else ""
     return (
-        f"<!doctype html><html lang='{html_lang}'><head><meta charset='utf-8'>"
+        f"<!doctype html><html lang='{html_lang}'{sig_attr}><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>{page_title}</title><script>{_THEME_HEAD_JS}</script>"
-        f"<style>{_DASHBOARD_CSS}</style></head><body>"
+        f"{style_tag}</head><body>"
         "<header class='topbar'><div class='topbar-inner'>"
         "<div class='top-left'>"
-        "<div class='brand'><span class='dot pulse'></span>"
+        f"<div class='brand'><span class='{dot_cls}'></span>"
         f"<h1>{brand_h1}</h1>"
-        f"<span class='muted xs'>v{_esc(snapshot['version'])}</span></div></div>"
+        f"<span class='muted xs'>v{_esc(snapshot['version'])}</span></div>"
+        f"{_render_safety_controls(safety_mode, day, lang)}</div>"
         "<div class='actions'>"
         f"<button type='button' id='open-launcher' class='btn btn-primary'>"
         f"{_esc(t(lang, 'launch_btn'))}</button>"
@@ -3338,5 +2158,5 @@ def render_audit_dashboard(
         f"{_render_capabilities_layer(snapshot, lang)}"
         "</div>"
         f"{_render_sessions_layer(snapshot, day, lang)}"
-        f"</div><script>{_DASHBOARD_JS}</script></body></html>"
+        f"</div>{script_tag}</body></html>"
     )
