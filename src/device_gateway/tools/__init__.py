@@ -1,1 +1,1 @@
-"""Built-in stateless/synchronous gateway tools (device, shell, fs)."""
+"""Native system, shell, and filesystem MCP tools."""

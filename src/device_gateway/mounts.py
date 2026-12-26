@@ -1,24 +1,108 @@
-"""Mounted stdio MCP servers: long-lived shared sessions, auto-restart, and forwarding."""
+"""Mounted stdio MCP servers: macOS TCC disclaim launcher, long-lived sessions, & mount.* tools."""
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
-import logging
+import ctypes
 import os
+import shutil
 import sys
-import time
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NoReturn
 
-import mcp.types as types
-from mcp import ClientSession
-from mcp.client.stdio import StdioServerParameters, stdio_client
-from mcp.shared.exceptions import MCPError
+POSIX_SPAWN_SETEXEC = 0x0040
 
-from ..core import json_tool_result, normalize_tool_annotations, sanitize_tool_parameters
-from ..core.config import Config, MountConfig
+
+# --- macOS TCC Responsibility Disclaim Launcher (zero-import fast path) ------------
+
+
+def resolve_mount_executable(command: str) -> str:
+    """Resolve `~`, PATH lookup, and follow symlinks that target a macOS `.app` bundle."""
+    expanded = os.path.expanduser(command)
+    found = shutil.which(expanded) or expanded
+    if not os.path.exists(found):
+        return found
+    real = os.path.realpath(found)
+    return real if ".app/" in real else found
+
+
+def _darwin_exec_disclaimed(target: str, exec_argv: list[str]) -> None:
+    """Replace the current process image via posix_spawn(POSIX_SPAWN_SETEXEC) + setdisclaim."""
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    lib.posix_spawnattr_init.argtypes = [ctypes.c_void_p]
+    lib.posix_spawnattr_init.restype = ctypes.c_int
+    lib.posix_spawnattr_destroy.argtypes = [ctypes.c_void_p]
+    lib.posix_spawnattr_destroy.restype = ctypes.c_int
+    lib.posix_spawnattr_setflags.argtypes = [ctypes.c_void_p, ctypes.c_short]
+    lib.posix_spawnattr_setflags.restype = ctypes.c_int
+    lib.responsibility_spawnattrs_setdisclaim.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.responsibility_spawnattrs_setdisclaim.restype = ctypes.c_int
+    lib.posix_spawn.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_char_p),
+    ]
+    lib.posix_spawn.restype = ctypes.c_int
+
+    attr = ctypes.create_string_buffer(128)
+    if lib.posix_spawnattr_init(attr) != 0:
+        return
+    try:
+        if lib.posix_spawnattr_setflags(attr, POSIX_SPAWN_SETEXEC) != 0:
+            return
+        if lib.responsibility_spawnattrs_setdisclaim(attr, 1) != 0:
+            return
+        c_argv = (ctypes.c_char_p * (len(exec_argv) + 1))(
+            *(os.fsencode(a) for a in exec_argv), None
+        )
+        env_bytes = [
+            f"{k}={v}".encode("utf-8", errors="surrogateescape") for k, v in os.environ.items()
+        ]
+        c_envp = (ctypes.c_char_p * (len(env_bytes) + 1))(*env_bytes, None)
+        pid = ctypes.c_int(0)
+        lib.posix_spawn(ctypes.byref(pid), os.fsencode(target), None, attr, c_argv, c_envp)
+    finally:
+        lib.posix_spawnattr_destroy(attr)
+
+
+def exec_disclaimed(argv: list[str]) -> NoReturn:
+    """Exec the target command directly, disclaiming macOS TCC responsibility when supported."""
+    if not argv:
+        raise ValueError("argv must not be empty")
+    target = resolve_mount_executable(argv[0])
+    exec_argv = [target, *argv[1:]]
+    if sys.platform == "darwin":
+        with contextlib.suppress(OSError, AttributeError):
+            _darwin_exec_disclaimed(target, exec_argv)
+    os.execvpe(target, exec_argv, os.environ)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.stderr.write("usage: python -m device_gateway.mounts <cmd> [args...]\n")
+        raise SystemExit(2)
+    exec_disclaimed(sys.argv[1:])
+
+import asyncio  # noqa: E402
+import logging  # noqa: E402
+import time  # noqa: E402
+from collections.abc import Awaitable, Callable  # noqa: E402
+from dataclasses import dataclass, field  # noqa: E402
+
+import mcp.types as types  # noqa: E402
+from mcp import ClientSession  # noqa: E402
+from mcp.client.stdio import StdioServerParameters, stdio_client  # noqa: E402
+from mcp.shared.exceptions import MCPError  # noqa: E402
+from mcp.types import ToolAnnotations  # noqa: E402
+
+from .core import (  # noqa: E402
+    json_tool_result,
+    normalize_tool_annotations,
+    sanitize_tool_parameters,
+)
+from .core.config import Config, MountConfig  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +117,9 @@ STATUS_CONNECTED = "connected"
 STATUS_RESTARTING = "restarting"
 STATUS_FAILED = "failed"
 STATUS_DISABLED = "disabled"
+
+
+# --- Persistent Mount Manager ------------------------------------------------------
 
 
 @dataclass
@@ -106,6 +193,15 @@ class MountManager:
     def owns_tool(self, name: str) -> bool:
         return any(name in mount.tool_map for mount in self._mounts.values())
 
+    def is_tool_read_only(self, tool_name: str) -> bool:
+        resolved = self._resolve_any(tool_name.strip())
+        if resolved is None:
+            return False
+        mount, orig = resolved
+        gw_name = f"{mount.prefix}.{orig}"
+        tool_obj = next((t for t in mount.all_tools if t.name == gw_name), None)
+        return bool(tool_obj and tool_obj.annotations and tool_obj.annotations.read_only_hint)
+
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> types.CallToolResult:
         for mount in self._mounts.values():
             if (original := mount.tool_map.get(name)) is not None:
@@ -117,7 +213,7 @@ class MountManager:
         cmd = os.path.expanduser(mount.cfg.command)
         if sys.platform == "darwin" and mount.cfg.disclaim:
             command = sys.executable
-            args = ["-m", "device_gateway.mounts.disclaim", cmd, *mount.cfg.args]
+            args = ["-m", "device_gateway.mounts", cmd, *mount.cfg.args]
         else:
             command = cmd
             args = list(mount.cfg.args)
@@ -370,3 +466,50 @@ class MountManager:
             }
             for m in self._mounts.values()
         ]
+
+
+# --- MCP Tool Registration (mount.tools / mount.call) ------------------------------
+
+
+def _mount_tools(mounts: MountManager, mount: str = "", tool: str = "") -> dict[str, Any]:
+    return mounts.inspect_tools(mount_prefix=mount, tool_name=tool)
+
+
+async def _mount_call(
+    mounts: MountManager, tool: str, arguments: dict[str, Any] | None = None
+) -> types.CallToolResult:
+    return await mounts.call_any(tool, arguments or {})
+
+
+def register(server: Any, mounts: MountManager) -> None:
+    server.register_tool(
+        _mount_tools,
+        mounts,
+        name="mount.tools",
+        title="Inspect mounted MCP tools",
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+        error_hint="call mount.tools() to list all mounted tools, or pass `tool` for full schema.",
+        description=(
+            "List all mounted MCP tools (including unpinned/advanced tools beyond the top-level "
+            "shortcuts) or fetch the full schema for a specific `tool` (e.g. `gui.js`)."
+        ),
+    )
+    server.register_tool(
+        _mount_call,
+        mounts,
+        name="mount.call",
+        title="Call any mounted MCP tool",
+        annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=True, open_world_hint=False
+        ),
+        error_hint="pass `tool` (e.g. `gui.js`) and `arguments` object.",
+        description=(
+            "Invoke any tool on a mounted MCP server (pinned or unpinned) over the shared "
+            "long-lived session. Check schema first with `mount.tools(tool=...)`."
+        ),
+    )

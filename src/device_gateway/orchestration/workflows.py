@@ -1,4 +1,4 @@
-"""workflow.* deterministic L4 orchestration: AST-restricted Python sandbox + SQLite resume."""
+"""workflow.* deterministic L4 orchestration: AST sandbox + Code Mode primitives + SQLite resume."""
 
 from __future__ import annotations
 
@@ -18,12 +18,16 @@ from typing import Any
 import anyio
 from mcp.types import ToolAnnotations
 
-from ..core import paths
+from ..core import config as paths
 from ..core.config import Config
 from ..core.db import GatewayDB
-from ..guard import fs_guard
-from ..tools.shell import run_shell
-from . import adapters, jobs, worktrees
+from ..guard import paths as fs_guard
+from ..guard.shell import scrub_egress_text
+from ..guard.snapshots import SnapshotStore
+from ..mounts import MountManager
+from ..tools import fs as fs_tools
+from ..tools.system import run_shell
+from . import adapters, jobs
 
 MAX_WORKFLOW_CALLS = 64
 MAX_WAIT_SECONDS = 45.0
@@ -122,7 +126,10 @@ def validate_workflow_script(source: str) -> Any:
             raise WorkflowScriptError(f"disallowed function name: {node.name!r}")
 
     wrapped = (
-        "async def __dg_wf__(agent, parallel, pipeline, phase, shell, log, args):\n"
+        "async def __dg_wf__(\n"
+        "    agent, parallel, pipeline, phase, shell, log, args,\n"
+        "    fs_read, fs_list, fs_search, fs_write, fs_edit, mount_call,\n"
+        "):\n"
         + textwrap.indent(source, "    ")
         + "\n"
     )
@@ -145,6 +152,24 @@ def _resolve_named_script(name: str, cwd: str | None) -> tuple[str | None, str |
     return None, f"workflow not found: {name!r}"
 
 
+def _resolve_rel_path(raw: str, base_cwd: str | None) -> str:
+    if not raw or not base_cwd:
+        return raw
+    if raw.startswith(("/", "~")):
+        return raw
+    return str(Path(base_cwd) / raw)
+
+
+def _scrub_obj(value: Any) -> Any:
+    if isinstance(value, str):
+        return scrub_egress_text(value)
+    if isinstance(value, list):
+        return [_scrub_obj(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _scrub_obj(v) for k, v in value.items()}
+    return value
+
+
 class _WorkflowRunContext:
     def __init__(
         self,
@@ -156,6 +181,8 @@ class _WorkflowRunContext:
         base_cwd: str | None,
         mode: str,
         args: dict[str, Any],
+        mounts: MountManager | None = None,
+        snapshots: SnapshotStore | None = None,
     ):
         self.run_id = run_id
         self.cfg = cfg
@@ -164,6 +191,10 @@ class _WorkflowRunContext:
         self.base_cwd = base_cwd
         self.mode = mode
         self.args = args
+        self._mounts = mounts
+        self._snapshots = snapshots or SnapshotStore(
+            db, retention_days=cfg.policy.snapshotRetentionDays
+        )
         self._step_counters: dict[tuple[str, ...], int] = {}
         self._phase_counters: dict[tuple[str, ...], int] = {}
         self._call_count = 0
@@ -188,7 +219,7 @@ class _WorkflowRunContext:
         text = " ".join(
             v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for v in values
         )
-        self._record_event("log", text)
+        self._record_event("log", scrub_egress_text(text))
 
     def _record_event(self, kind: str, message: str) -> None:
         seq = (self._events[-1]["seq"] + 1) if self._events else 1
@@ -268,7 +299,6 @@ class _WorkflowRunContext:
         if schema_err is None:
             return parsed
 
-        # One read_only self-repair resume turn when session_id is available
         if done.get("session_id"):
             repair_prompt = (
                 f"Your previous answer failed JSON Schema validation ({schema_err}).\n"
@@ -310,7 +340,7 @@ class _WorkflowRunContext:
                     "named workspace requires workflow `cwd` inside a git repo"
                 )
             wt_cwd, wt_root, branch, err = await anyio.to_thread.run_sync(
-                worktrees.create_job_worktree, self.base_cwd, f"{self.run_id}-{workspace}"
+                adapters.create_job_worktree, self.base_cwd, f"{self.run_id}-{workspace}"
             )
             if err is not None:
                 raise RuntimeError(err)
@@ -393,7 +423,7 @@ class _WorkflowRunContext:
             return json.loads(cached["output_json"])
 
         eff_cwd = cwd or (await self._resolve_workspace_cwd(workspace, False))[0]
-        res = await anyio.to_thread.run_sync(run_shell, self.cfg, cmd, eff_cwd, timeout)
+        res = _scrub_obj(await anyio.to_thread.run_sync(run_shell, self.cfg, cmd, eff_cwd, timeout))
         if not res.get("ok") or res.get("timed_out") or res.get("exit_code") != 0:
             err_tail = str(res.get("stderr", ""))[:200]
             err_msg = res.get("error") or f"exit={res.get('exit_code')}: {err_tail}"
@@ -407,6 +437,143 @@ class _WorkflowRunContext:
             output_json=json.dumps(res, ensure_ascii=False),
         )
         return res
+
+    # --- Code Mode Native Primitives (fs_read, fs_list, fs_search, fs_write, fs_edit, mount_call)
+
+    async def fs_read(
+        self,
+        path: str = "",
+        *,
+        max_bytes: int = fs_tools.MAX_READ_BYTES,
+        offset: int = 0,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        paths: list[str] | None = None,
+        ocr: bool = False,
+    ) -> dict[str, Any]:
+        self._count_call()
+        eff_path = _resolve_rel_path(path, self.base_cwd) if path else ""
+        eff_paths = (
+            [_resolve_rel_path(p, self.base_cwd) for p in paths] if paths is not None else None
+        )
+        res = await anyio.to_thread.run_sync(
+            lambda: fs_tools.fs_read(
+                self.cfg,
+                eff_path,
+                max_bytes=max_bytes,
+                offset=offset,
+                start_line=start_line,
+                end_line=end_line,
+                paths=eff_paths,
+                ocr=ocr,
+            )
+        )
+        return _scrub_obj(res)
+
+    async def fs_list(
+        self, path: str = "", *, limit: int = fs_tools.MAX_LIST_ENTRIES, depth: int = 1
+    ) -> dict[str, Any]:
+        self._count_call()
+        target = _resolve_rel_path(path, self.base_cwd) if path else (self.base_cwd or "~")
+        res = await anyio.to_thread.run_sync(
+            lambda: fs_tools.fs_list(self.cfg, target, limit=limit, depth=depth)
+        )
+        return _scrub_obj(res)
+
+    async def fs_search(
+        self, query: str, *, path: str = "", limit: int = 200
+    ) -> dict[str, Any]:
+        self._count_call()
+        target = _resolve_rel_path(path, self.base_cwd) if path else (self.base_cwd or "")
+        res = await anyio.to_thread.run_sync(
+            lambda: fs_tools.fs_search(self.cfg, query, path=target, limit=limit)
+        )
+        return _scrub_obj(res)
+
+    async def fs_write(
+        self, path: str, content: str, *, append: bool = False
+    ) -> dict[str, Any]:
+        self._count_call()
+        if self.mode != "workspace_write":
+            raise WorkflowScriptError("fs_write() inside workflow requires mode='workspace_write'")
+        step_key = self._next_step_key("fs_write")
+        cached = self.db.get_workflow_step(self.run_id, step_key)
+        if cached and cached["status"] == "completed" and cached.get("output_json") is not None:
+            self._record_event("cache_hit", step_key)
+            return json.loads(cached["output_json"])
+        target = _resolve_rel_path(path, self.base_cwd)
+        res = await anyio.to_thread.run_sync(
+            lambda: fs_tools.fs_write(
+                self.cfg, target, content, append=append, snapshots=self._snapshots
+            )
+        )
+        status = "completed" if res.get("ok") else "failed"
+        self.db.put_workflow_step(
+            self.run_id,
+            step_key,
+            "fs_write",
+            status,
+            output_json=json.dumps(res, ensure_ascii=False) if res.get("ok") else None,
+            error=str(res.get("error") or "") if not res.get("ok") else None,
+        )
+        return res
+
+    async def fs_edit(
+        self, path: str, old_text: str, new_text: str, *, replace_all: bool = False
+    ) -> dict[str, Any]:
+        self._count_call()
+        if self.mode != "workspace_write":
+            raise WorkflowScriptError("fs_edit() inside workflow requires mode='workspace_write'")
+        step_key = self._next_step_key("fs_edit")
+        cached = self.db.get_workflow_step(self.run_id, step_key)
+        if cached and cached["status"] == "completed" and cached.get("output_json") is not None:
+            self._record_event("cache_hit", step_key)
+            return json.loads(cached["output_json"])
+        target = _resolve_rel_path(path, self.base_cwd)
+        res = await anyio.to_thread.run_sync(
+            lambda: fs_tools.fs_edit(
+                self.cfg,
+                target,
+                old_text,
+                new_text,
+                replace_all=replace_all,
+                snapshots=self._snapshots,
+            )
+        )
+        status = "completed" if res.get("ok") else "failed"
+        self.db.put_workflow_step(
+            self.run_id,
+            step_key,
+            "fs_edit",
+            status,
+            output_json=json.dumps(res, ensure_ascii=False) if res.get("ok") else None,
+            error=str(res.get("error") or "") if not res.get("ok") else None,
+        )
+        return res
+
+    async def mount_call(
+        self, tool: str, arguments: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        self._count_call()
+        if self._mounts is None:
+            return {"ok": False, "error": "mount manager unavailable in this context"}
+        if self.mode == "read_only" and not self._mounts.is_tool_read_only(tool):
+            raise WorkflowScriptError(
+                f"mount_call({tool!r}) requires mode='workspace_write' for non-read-only tools"
+            )
+        res = await self._mounts.call_any(tool, arguments or {})
+        texts = [
+            scrub_egress_text(item.text)
+            for item in (res.content or [])
+            if getattr(item, "type", None) == "text"
+            and isinstance(getattr(item, "text", None), str)
+        ]
+        if len(texts) == 1 and texts[0].lstrip().startswith("{"):
+            with contextlib.suppress(ValueError):
+                parsed = json.loads(texts[0])
+                if isinstance(parsed, dict):
+                    return parsed
+        return {"ok": not bool(res.is_error), "text": "\n".join(texts)}
 
     async def phase(self, name: str, fn: Callable[[], Any]) -> Any:
         scope = _SCOPE_CTX.get()
@@ -481,13 +648,27 @@ def _invoke_positional(fn: Callable[..., Any], *candidates: Any) -> Any:
 class WorkflowManager:
     """Executes and persists AST-restricted workflows on top of JobManager + GatewayDB."""
 
-    def __init__(self, cfg: Config, db: GatewayDB, job_manager: jobs.JobManager):
+    def __init__(
+        self,
+        cfg: Config,
+        db: GatewayDB,
+        job_manager: jobs.JobManager,
+        *,
+        mounts: MountManager | None = None,
+        snapshots: SnapshotStore | None = None,
+    ):
         self._cfg = cfg
         self._db = db
         self._job_manager = job_manager
+        self._mounts = mounts
+        self._snapshots = snapshots
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._done_events: dict[str, asyncio.Event] = {}
         self._ctxs: dict[str, _WorkflowRunContext] = {}
+
+    @property
+    def db(self) -> GatewayDB:
+        return self._db
 
     async def close(self) -> None:
         tasks = list(self._tasks.values())
@@ -577,6 +758,8 @@ class WorkflowManager:
             base_cwd=eff_cwd,
             mode=eff_mode,
             args=eff_args,
+            mounts=self._mounts,
+            snapshots=self._snapshots,
         )
         done_ev = asyncio.Event()
         self._ctxs[run_id] = ctx
@@ -594,9 +777,21 @@ class WorkflowManager:
     ) -> None:
         try:
             result = await entry_fn(
-                ctx.agent, ctx.parallel, ctx.pipeline, ctx.phase, ctx.shell, ctx.log, ctx.args
+                ctx.agent,
+                ctx.parallel,
+                ctx.pipeline,
+                ctx.phase,
+                ctx.shell,
+                ctx.log,
+                ctx.args,
+                ctx.fs_read,
+                ctx.fs_list,
+                ctx.fs_search,
+                ctx.fs_write,
+                ctx.fs_edit,
+                ctx.mount_call,
             )
-            encoded = json.dumps(result, ensure_ascii=False)
+            encoded = json.dumps(_scrub_obj(result), ensure_ascii=False)
             self._db.update_workflow_run(
                 run_id, state="completed", result_json=encoded, finished_at=time.time()
             )
@@ -608,7 +803,7 @@ class WorkflowManager:
             self._db.update_workflow_run(
                 run_id,
                 state="failed",
-                error=f"{type(exc).__name__}: {exc}",
+                error=scrub_egress_text(f"{type(exc).__name__}: {exc}"),
                 finished_at=time.time(),
             )
         finally:
@@ -705,9 +900,15 @@ class WorkflowManager:
 
 
 def register(
-    server: Any, cfg: Config, db: GatewayDB, job_manager: jobs.JobManager
+    server: Any,
+    cfg: Config,
+    db: GatewayDB,
+    job_manager: jobs.JobManager,
+    *,
+    mounts: MountManager | None = None,
+    snapshots: SnapshotStore | None = None,
 ) -> WorkflowManager:
-    manager = WorkflowManager(cfg, db, job_manager)
+    manager = WorkflowManager(cfg, db, job_manager, mounts=mounts, snapshots=snapshots)
     rw = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False)
     ro = ToolAnnotations(
         read_only_hint=True,
@@ -724,7 +925,9 @@ def register(
         description=(
             "Run a persisted AST-sandboxed Python workflow (`script` or named `name` in "
             "DG_HOME/workflows/) with `agent`, `parallel`, `pipeline`, `phase`, `shell`, `log`, "
-            "`args`. Supports `mode` (read_only|workspace_write), `resume_id`, and `wait_seconds`."
+            "`args`, plus Code Mode native tools (`fs_read`, `fs_list`, `fs_search`, `fs_write`, "
+            "`fs_edit`, `mount_call`). Supports `mode` (read_only|workspace_write), `resume_id`, "
+            "and `wait_seconds`."
         ),
     )
     server.register_tool(

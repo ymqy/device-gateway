@@ -1,4 +1,4 @@
-"""job.* async agent jobs (L1-L3): structured CLIs, profiles, resume, worktree, wait."""
+"""job.* async agent jobs (L1-L3): structured CLIs, profiles, resume, worktree, wait, caffeinate."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import shlex
 import signal
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -18,12 +19,13 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
-from ..core import paths
+from ..core import config as paths
 from ..core.config import Config
 from ..core.db import GatewayDB
-from ..guard import fs_guard, shell_policy
+from ..guard import paths as fs_guard
+from ..guard import shell as shell_policy
 from ..guard.snapshots import capture_git_checkpoint
-from . import adapters, profiles, worktrees
+from . import adapters
 
 log = logging.getLogger(__name__)
 MAX_STATUS_OUTPUT = 8192
@@ -32,6 +34,7 @@ NEXT_CHECK_RUNNING = 20
 TERMINAL_STATES = frozenset({"done", "failed", "cancelled"})
 VALID_MODES = frozenset({"read_only", "workspace_write"})
 MAX_RETAINED_TERMINAL_JOBS = 200
+_CAFFEINATE_BIN = "/usr/bin/caffeinate"
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -58,7 +61,8 @@ def _read_log_slice(log_path: str, cursor: int, cap: int) -> tuple[str, int, boo
         with open(log_path, "rb") as fh:
             fh.seek(max(0, cursor))
             data = fh.read(cap)
-            return data.decode("utf-8", "replace"), max(0, cursor) + len(data), fh.read(1) == b""
+            text = shell_policy.scrub_egress_text(data.decode("utf-8", "replace"))
+            return text, max(0, cursor) + len(data), fh.read(1) == b""
     except OSError:
         return "", cursor, True
 
@@ -97,7 +101,7 @@ def _job_summary(cfg: Config, row: dict[str, Any]) -> dict[str, Any]:
 
 
 class JobManager:
-    """Spawns/reaps jobs and dispatches the FIFO queue. One instance per gateway."""
+    """Spawns/reaps jobs, holds caffeinate while active, and dispatches the FIFO queue."""
 
     def __init__(self, cfg: Config, db: GatewayDB | None = None):
         self._cfg = cfg
@@ -105,11 +109,16 @@ class JobManager:
         self._owns_db = db is None
         self._db = db or GatewayDB(paths.gateway_db())
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
+        self._caffeinate_proc: subprocess.Popen[bytes] | None = None
         self._lock = threading.RLock()
         self._state_cv = threading.Condition(self._lock)
         self._stop = threading.Event()
         self._wakeup = threading.Event()
         self._thread: threading.Thread | None = None
+
+    @property
+    def db(self) -> GatewayDB:
+        return self._db
 
     def start_worker(self) -> None:
         if self._thread is None:
@@ -117,10 +126,30 @@ class JobManager:
             self._thread = threading.Thread(target=self._run, name="dg-jobs", daemon=True)
             self._thread.start()
 
+    def _sync_caffeinate_locked(self, has_running: bool) -> None:
+        if sys.platform != "darwin" or not os.path.isfile(_CAFFEINATE_BIN):
+            return
+        if has_running and not self._stop.is_set():
+            if self._caffeinate_proc is None or self._caffeinate_proc.poll() is not None:
+                with contextlib.suppress(OSError):
+                    self._caffeinate_proc = subprocess.Popen(  # noqa: S603
+                        [_CAFFEINATE_BIN, "-i", "-w", str(os.getpid())],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+        elif self._caffeinate_proc is not None:
+            proc = self._caffeinate_proc
+            self._caffeinate_proc = None
+            with contextlib.suppress(OSError):
+                proc.terminate()
+                proc.wait(timeout=1.0)
+
     def close(self) -> None:
         self._stop.set()
         self._wakeup.set()
         with self._lock:
+            self._sync_caffeinate_locked(False)
             self._state_cv.notify_all()
         if self._thread is not None:
             self._thread.join(timeout=5)
@@ -149,8 +178,8 @@ class JobManager:
             if self._stop.is_set():
                 return
             with contextlib.suppress(sqlite3.ProgrammingError):
-                self._reconcile_running_locked()
-                self._dispatch_locked()
+                _, still = self._reconcile_running_locked()
+                self._dispatch_locked(len(still))
         self._wakeup.set()
 
     def _tick_step(self) -> bool:
@@ -164,8 +193,8 @@ class JobManager:
 
     def recover(self) -> dict[str, int]:
         with self._lock:
-            counts, _ = self._reconcile_running_locked()
-            self._dispatch_locked()
+            counts, still = self._reconcile_running_locked()
+            self._dispatch_locked(len(still))
             return counts
 
     def _reconcile_running_locked(self) -> tuple[dict[str, int], list[dict[str, Any]]]:
@@ -215,6 +244,7 @@ class JobManager:
             self._db.update_job(jid, **fields)
             counts["finished"] += 1
             changed = True
+        self._sync_caffeinate_locked(bool(still_running))
         if changed:
             self._state_cv.notify_all()
         return counts, still_running
@@ -299,7 +329,7 @@ class JobManager:
             workdir, cwd_err = fs_guard.resolve_workdir(self._cfg, cwd)
             if cwd_err is not None:
                 return {**cwd_err, "error_kind": "policy_denied"}
-            profs = {p.name: p for p in profiles.scan_profiles(self._cfg, workdir)}
+            profs = {p.name: p for p in adapters.scan_profiles(self._cfg, workdir)}
             if prof := profs.get(agent):
                 if prof.args_error:
                     return {
@@ -346,7 +376,7 @@ class JobManager:
                     "error_kind": "invalid_request",
                     "hint": "omit mode or use mode='workspace_write'.",
                 }
-            decision = shell_policy.evaluate(eff_prompt, self._cfg.policy)
+            decision = shell_policy.evaluate(eff_prompt, self._cfg.policy, cwd=workdir)
             if decision.action == "deny":
                 return {
                     "ok": False,
@@ -398,7 +428,7 @@ class JobManager:
                     "ok": False,
                     "error": "worktree=true requires cwd pointing inside a git repository",
                 }
-            wt_cwd, worktree_path, branch, wt_err = worktrees.create_job_worktree(workdir, job_id)
+            wt_cwd, worktree_path, branch, wt_err = adapters.create_job_worktree(workdir, job_id)
             if wt_err is not None:
                 return {"ok": False, "error": wt_err}
             workdir = wt_cwd
@@ -482,8 +512,8 @@ class JobManager:
         cap_timeout = max(0.1, min(float(timeout), 45.0))
         deadline = time.monotonic() + cap_timeout
         with self._lock:
-            self._reconcile_running_locked()
-            self._dispatch_locked()
+            _, still = self._reconcile_running_locked()
+            self._dispatch_locked(len(still))
             while True:
                 rows = []
                 for jid in job_ids:
@@ -507,8 +537,8 @@ class JobManager:
                         "jobs": [_job_summary(self._cfg, r) for r in rows],
                     }
                 self._state_cv.wait(timeout=min(rem, 0.5))
-                self._reconcile_running_locked()
-                self._dispatch_locked()
+                _, still = self._reconcile_running_locked()
+                self._dispatch_locked(len(still))
 
     def _read(
         self, job_id: str, cursor: int | None, cap: int, *, key: str, poll_hint: bool
@@ -588,7 +618,7 @@ class JobManager:
 
     def list(self, limit: int = 20) -> dict[str, Any]:
         cap = max(1, min(int(limit), 200))
-        jobs: list[dict[str, Any]] = []
+        jobs_out: list[dict[str, Any]] = []
         for r in self._db.recent_jobs(cap):
             preview = r["prompt"].replace("\n", " ")
             if len(preview) > 120:
@@ -611,8 +641,8 @@ class JobManager:
             for key in ("model", "effort", "error_kind", "hint"):
                 if r.get(key) is not None:
                     item[key] = r[key]
-            jobs.append(item)
-        return {"ok": True, "jobs": jobs}
+            jobs_out.append(item)
+        return {"ok": True, "jobs": jobs_out}
 
     def summary_counts(self) -> dict[str, int]:
         counts = self._db.count_jobs_by_state()
@@ -622,11 +652,14 @@ class JobManager:
         if running_count is None:
             running_count = len(self._db.jobs_by_state("running"))
         slots = self._max - running_count
+        spawned = 0
         if slots > 0:
             for row in self._db.jobs_by_state("queued")[:slots]:
-                self._spawn(row)
+                if self._spawn(row):
+                    spawned += 1
+        self._sync_caffeinate_locked((running_count + spawned) > 0)
 
-    def _spawn(self, row: dict[str, Any]) -> None:
+    def _spawn(self, row: dict[str, Any]) -> bool:
         parent_sid = None
         if pid_ref := row.get("parent_job_id"):
             parent_sid = (self._db.get_job(pid_ref) or {}).get("session_id")
@@ -657,10 +690,11 @@ class JobManager:
                 row["id"], state="failed", finished_at=time.time(), error=f"spawn failed: {exc}"
             )
             self._state_cv.notify_all()
-            return
+            return False
         self._procs[row["id"]] = proc
         self._db.update_job(row["id"], state="running", pid=proc.pid, started_at=time.time())
         threading.Thread(target=self._wait_proc, args=(proc,), daemon=True).start()
+        return True
 
     @staticmethod
     def _kill_group(pid: int, proc: subprocess.Popen[bytes] | None) -> None:

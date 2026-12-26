@@ -1,4 +1,4 @@
-"""Structured agent CLI adapters (codex, opencode, claude) + JSON Schema checks."""
+"""L1-L3 adapters, Markdown profiles, SKILL.md catalog, and isolated Git worktrees."""
 
 from __future__ import annotations
 
@@ -8,18 +8,21 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..core import paths
+from mcp.types import ToolAnnotations
+
+from ..core import config as paths
 from ..core.config import DEFAULT_AGENT_TEMPLATES, Config
-from ..core.markdown import atomic_write
-from ..guard import shell_policy
+from ..core.utils import atomic_write, parse_frontmatter
+from ..guard import shell as shell_policy
 
 MAX_RESULT_CHARS = 16384
 _EFFORT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
-#: Common reasoning effort / variant tokens surfaced as UI datalist hints (not a closed enum).
 EFFORT_SUGGESTIONS: tuple[str, ...] = (
     "none",
     "minimal",
@@ -54,6 +57,16 @@ _DISALLOWED_PROFILE_PREFIXES = (
     "--format",
 )
 _DISALLOWED_PROFILE_SUBSTRS = ("sandbox_mode", "approval_policy", "sandbox_permissions")
+_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
+_JSON_TYPES: dict[str, type[Any] | tuple[type[Any], ...]] = {
+    "object": dict,
+    "array": list,
+    "string": str,
+    "number": (int, float),
+    "integer": int,
+    "boolean": bool,
+    "null": type(None),
+}
 
 
 def is_valid_effort(value: Any) -> bool:
@@ -89,16 +102,6 @@ def decode_extra_args(raw: Any) -> list[str]:
     if isinstance(raw, (list, tuple)):
         return [str(x) for x in raw if str(x)]
     return []
-_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
-_JSON_TYPES: dict[str, type[Any] | tuple[type[Any], ...]] = {
-    "object": dict,
-    "array": list,
-    "string": str,
-    "number": (int, float),
-    "integer": int,
-    "boolean": bool,
-    "null": type(None),
-}
 
 
 def template_binary(template: str) -> str:
@@ -164,7 +167,7 @@ def build_agent_command(
     schema_raw = row.get("output_schema")
 
     if is_builtin_shell(cfg, agent):
-        decision = shell_policy.evaluate(prompt, cfg.policy)
+        decision = shell_policy.evaluate(prompt, cfg.policy, cwd=row.get("cwd") or None)
         if decision.action == "deny":
             return ("echo denied by policy >&2; exit 126", {})
         env = shell_policy.shell_env(cfg.policy)
@@ -281,7 +284,7 @@ def parse_job_output(cfg: Config, row: dict[str, Any]) -> tuple[str | None, str]
             break
 
     if is_builtin_shell(cfg, agent):
-        return None, raw_tail
+        return None, shell_policy.scrub_egress_text(raw_tail)
 
     if is_native_agent(cfg, agent):
         if agent == "codex":
@@ -289,14 +292,15 @@ def parse_job_output(cfg: Config, row: dict[str, Any]) -> tuple[str | None, str]
             if last_path.is_file():
                 last = last_path.read_text(encoding="utf-8", errors="replace").strip()
                 if last:
-                    return session_id, last[:MAX_RESULT_CHARS]
+                    return session_id, shell_policy.scrub_egress_text(last[:MAX_RESULT_CHARS])
             msgs = [
                 str(ev["item"].get("text", ""))
                 for ev in events
                 if isinstance(ev.get("item"), dict) and ev["item"].get("type") == "agent_message"
             ]
             joined = "\n".join(m for m in msgs if m).strip()
-            return session_id, (joined or raw_tail)[:MAX_RESULT_CHARS]
+            out_cdx = (joined or raw_tail)[:MAX_RESULT_CHARS]
+            return session_id, shell_policy.scrub_egress_text(out_cdx)
 
         if agent == "opencode":
             parts = [
@@ -309,24 +313,27 @@ def parse_job_output(cfg: Config, row: dict[str, Any]) -> tuple[str | None, str]
                 joined = "\n".join(
                     str(ev["text"]) for ev in events if isinstance(ev.get("text"), str)
                 ).strip()
-            return session_id, (joined or raw_tail)[:MAX_RESULT_CHARS]
+            out_oc = (joined or raw_tail)[:MAX_RESULT_CHARS]
+            return session_id, shell_policy.scrub_egress_text(out_oc)
 
         if agent == "claude":
             for ev in reversed(events):
                 if isinstance(ev.get("result"), str):
-                    return session_id, ev["result"][:MAX_RESULT_CHARS]
-            return session_id, raw_tail
+                    return session_id, shell_policy.scrub_egress_text(
+                        ev["result"][:MAX_RESULT_CHARS]
+                    )
+            return session_id, shell_policy.scrub_egress_text(raw_tail)
 
     for ev in reversed(events):
         if "dg_result" in ev:
             sid = ev.get("session_id")
-            return (sid if isinstance(sid, str) and sid else None), str(ev["dg_result"])[
-                :MAX_RESULT_CHARS
-            ]
-    return session_id, raw_tail
+            return (sid if isinstance(sid, str) and sid else None), shell_policy.scrub_egress_text(
+                str(ev["dg_result"])[:MAX_RESULT_CHARS]
+            )
+    return session_id, shell_policy.scrub_egress_text(raw_tail)
 
 
-# --- live progress & failure classification ------------------------------------------
+# --- Live Progress & Failure Classification ----------------------------------------
 
 _PROGRESS_TAIL_BYTES = 32 * 1024
 _FAILURE_TAIL_BYTES = 4 * 1024
@@ -348,7 +355,6 @@ _QUOTA_INDICATORS = (
     "quota exceeded",
     "usage limit",
 )
-# Numeric HTTP status codes only in explicit context (not bare "401"/"429" substrings).
 _HTTP_401_RE = re.compile(
     r"\b(?:http(?:/\d(?:\.\d)?)?|status(?:\s+code)?|error(?:\s+code)?|code)"
     r"\s*[:=]?\s*401\b|\b401\s+unauthorized\b",
@@ -359,10 +365,13 @@ _HTTP_429_RE = re.compile(
     r"\s*[:=]?\s*429\b|\b429\s+(?:too\s+many\s+requests|rate)",
     re.IGNORECASE,
 )
+_AVAILABLE_CLAUSE_RE = re.compile(
+    r"((?:available:|expected one of\b|choose from\b)[^\r\n]+)",
+    re.IGNORECASE,
+)
 
 
 def _read_tail(path_str: str, max_bytes: int) -> str:
-    """Read up to `max_bytes` from end; drop severed leading partial line if truncated."""
     try:
         with open(path_str, "rb") as fh:
             fh.seek(0, os.SEEK_END)
@@ -412,7 +421,6 @@ def _tool_name(*sources: dict[str, Any]) -> str:
 
 
 def _kind_milestones(src: dict[str, Any], kind: str) -> list[str]:
-    """Map one normalized event/sub-event to `<=80`-char milestone(s)."""
     kind = kind.strip()
     if kind == "command_execution":
         return [_clip("cmd: " + str(src.get("command") or src.get("cmd") or ""))]
@@ -431,11 +439,6 @@ def _kind_milestones(src: dict[str, Any], kind: str) -> list[str]:
 
 
 def _event_milestones(agent: str, ev: dict[str, Any]) -> list[str]:
-    """Map one raw JSON event to ordered `<=80`-char progress milestones.
-
-    Sequential inspection: codex `item`, opencode `part`, Claude `message.content`
-    blocks in exact order; top-level `ev` only when no sub-container matched.
-    """
     _ = agent
     out: list[str] = []
     consumed = False
@@ -467,13 +470,6 @@ def _event_milestones(agent: str, ev: dict[str, Any]) -> list[str]:
 def extract_job_progress(
     cfg: Config, row: dict[str, Any], max_items: int = 5
 ) -> list[str]:
-    """Distill a sanitized live-progress trail from the tail of a job log.
-
-    Returns up to `max_items` concise `<=80`-char milestones; consecutive duplicates
-    are collapsed. JSONL events (codex/opencode/claude/...) map to `cmd:`/`tool:`/
-    `msg:`/`step`/`reasoning`/`file_change` milestones; otherwise stripped non-empty
-    text lines are used. `cfg` is accepted for caller symmetry/agent resolution.
-    """
     _ = cfg
     log_path = str(row.get("log_path") or "")
     tail = _read_tail(log_path, _PROGRESS_TAIL_BYTES)
@@ -492,13 +488,13 @@ def extract_job_progress(
                 items.append(stripped[:_MILESTONE_LIMIT])
     deduped: list[str] = []
     for item in items:
-        if not deduped or deduped[-1] != item:
-            deduped.append(item)
+        clean_item = shell_policy.scrub_egress_text(item)
+        if not deduped or deduped[-1] != clean_item:
+            deduped.append(clean_item)
     return deduped[-max_items:] if max_items > 0 else []
 
 
 def _json_error_strings(events: list[dict[str, Any]]) -> list[str]:
-    """Collect error/message strings from JSON error events."""
     out: list[str] = []
     for ev in events:
         etype = str(ev.get("type") or "").lower()
@@ -514,12 +510,6 @@ def _json_error_strings(events: list[dict[str, Any]]) -> list[str]:
                 if isinstance(msg, str) and msg.strip():
                     out.append(msg)
     return out
-
-
-_AVAILABLE_CLAUSE_RE = re.compile(
-    r"((?:available:|expected one of\b|choose from\b)[^\r\n]+)",
-    re.IGNORECASE,
-)
 
 
 def _extract_available_efforts(lines: list[str]) -> str:
@@ -552,14 +542,16 @@ def _is_unsupported_effort_error(haystack: str) -> bool:
     return any(k in haystack for k in cli_kw) and any(b in haystack for b in cli_bad)
 
 
+def _concise_snippet(text: str, limit: int = _MILESTONE_LIMIT) -> str:
+    lines = [ln.strip() for ln in str(text).splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    return _clip(shell_policy.scrub_egress_text(lines[-1]), limit)
+
+
 def classify_job_failure(
     cfg: Config, row: dict[str, Any], exit_code: int
 ) -> tuple[str, str, str]:
-    """Classify a failed job -> `(error_kind, error, hint)`.
-
-    `error_kind` is `auth_required`, `quota_exceeded`, `invalid_request`, or
-    `runtime_error`. Inspects JSON error events plus the trailing 4 KB of the job log.
-    """
     _ = cfg
     agent = str(row.get("agent") or "agent")
     log_path = str(row.get("log_path") or "")
@@ -602,13 +594,6 @@ def classify_job_failure(
     if snippet:
         msg += f": {snippet}"
     return ("runtime_error", msg, "inspect job.output for full logs.")
-
-
-def _concise_snippet(text: str, limit: int = _MILESTONE_LIMIT) -> str:
-    lines = [ln.strip() for ln in str(text).splitlines() if ln.strip()]
-    if not lines:
-        return ""
-    return _clip(lines[-1], limit)
 
 
 def extract_json_value(text: str) -> tuple[bool, Any, str]:
@@ -670,3 +655,295 @@ def validate_json_schema(value: Any, schema: Mapping[str, Any], path: str = "$")
             if err := validate_json_schema(item, schema["items"], f"{path}[{i}]"):
                 return err
     return None
+
+
+# --- Agent Profiles, SKILL.md Discovery & Host Brain Instructions ------------------
+
+
+@dataclass(frozen=True)
+class AgentProfile:
+    name: str
+    agent: str
+    description: str
+    model: str | None
+    mode: str | None
+    instructions: str
+    path: str
+    effort: str | None = None
+    args: tuple[str, ...] = ()
+    args_error: str | None = None
+
+
+def scan_profiles(cfg: Config, cwd: str | None = None) -> list[AgentProfile]:
+    """Scan `<cwd>/.agents/*.md` then `DG_HOME/agents/*.md`; project-local wins on collision."""
+    _ = cfg
+    dirs: list[Path] = []
+    if cwd:
+        dirs.append(Path(cwd) / ".agents")
+    dirs.append(paths.agents_dir())
+    found: list[AgentProfile] = []
+    seen: set[str] = set()
+    for base in dirs:
+        if not base.is_dir():
+            continue
+        for md in sorted(base.glob("*.md")):
+            if md.name.startswith(".") or not md.is_file():
+                continue
+            try:
+                text = md.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            meta, body = parse_frontmatter(text)
+            underlying = meta.get("agent") or meta.get("provider")
+            if not underlying:
+                continue
+            name = meta.get("name") or md.stem
+            if name in seen:
+                continue
+            seen.add(name)
+            raw_mode = meta.get("mode")
+            mode = raw_mode if raw_mode in ("read_only", "workspace_write") else None
+            raw_effort = meta.get("effort")
+            effort = raw_effort if is_valid_effort(raw_effort) else None
+            parsed_args, args_err = parse_profile_args(meta.get("args"))
+            found.append(
+                AgentProfile(
+                    name=name,
+                    agent=underlying,
+                    description=meta.get("description", ""),
+                    model=meta.get("model"),
+                    mode=mode,
+                    instructions=body.strip(),
+                    path=str(md.resolve()),
+                    effort=effort,
+                    args=parsed_args,
+                    args_error=args_err,
+                )
+            )
+    return found
+
+
+def _parse_skill_md(md_path: Path) -> tuple[str, str]:
+    text = md_path.read_text(encoding="utf-8", errors="replace")
+    meta, body = parse_frontmatter(text)
+    description = meta.get("description")
+    if not description:
+        for line in body.splitlines():
+            s = line.strip()
+            if s and not s.startswith("---"):
+                description = s[:200]
+                break
+    return meta.get("name") or md_path.parent.name, description or ""
+
+
+def scan_skills(cfg: Config) -> tuple[list[dict[str, Any]], list[str]]:
+    dirs = cfg.resolved_skills_dirs()
+    skills: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for base in dirs:
+        bp = Path(base)
+        if not bp.is_dir():
+            continue
+        for entry in sorted(bp.iterdir()):
+            md = entry / "SKILL.md"
+            if not entry.is_dir() or not md.is_file() or entry.name.startswith("."):
+                continue
+            try:
+                name, desc = _parse_skill_md(md)
+            except OSError:
+                continue
+            if name not in seen:
+                seen.add(name)
+                skills.append({"name": name, "description": desc, "dir": str(entry.resolve())})
+    return skills, dirs
+
+
+def _default_agent(templates: dict[str, str]) -> str | None:
+    preferred = list(DEFAULT_AGENT_TEMPLATES)
+    ordered = preferred + sorted(set(templates) - set(preferred))
+    return next(
+        (n for n in ordered if n in templates and shutil.which(template_binary(templates[n]))),
+        None,
+    )
+
+
+def list_skills(cfg: Config, name: str = "") -> dict[str, Any]:
+    skills, dirs = scan_skills(cfg)
+    if target := name.strip():
+        match = next(
+            (s for s in skills if s["name"] == target or Path(s["dir"]).name == target), None
+        )
+        if match is None:
+            return {
+                "ok": False,
+                "error": f"skill not found: {name}",
+                "available": [s["name"] for s in skills],
+                "hint": "call skill.list() without name to see installed skills.",
+            }
+        skill_dir = Path(match["dir"])
+        content = (skill_dir / "SKILL.md").read_text(encoding="utf-8", errors="replace")
+        files: list[str] = []
+        for p in sorted(skill_dir.rglob("*")):
+            parts = p.relative_to(skill_dir).parts
+            if p.is_file() and not any(part.startswith(".") for part in parts):
+                rel = p.relative_to(skill_dir).as_posix()
+                if rel != "SKILL.md":
+                    files.append(rel)
+                    if len(files) >= 60:
+                        break
+        return {"ok": True, "skill": {**match, "content": content, "files": files}}
+
+    profs = [
+        {
+            "name": p.name,
+            "agent": p.agent,
+            "model": p.model,
+            "mode": p.mode,
+            "description": p.description,
+            "effort": p.effort,
+            "args": list(p.args),
+        }
+        for p in scan_profiles(cfg)
+    ]
+    return {"ok": True, "skills": skills, "dirs": dirs, "profiles": profs}
+
+
+def build_gateway_instructions(cfg: Config, base_instructions: str) -> str:
+    """Append Host Brain rules (`AGENTS.md`) and global skill catalog to MCP instructions."""
+    parts = [base_instructions.strip()]
+    for raw_rule in cfg.resolved_rules_files():
+        rp = Path(raw_rule)
+        if not rp.is_file():
+            continue
+        try:
+            text = rp.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if text:
+            if len(text) > 6000:
+                text = text[:6000] + "\n...(truncated)"
+            parts.append(f"## Host Rules ({rp.name})\n{text}")
+    skills, _ = scan_skills(cfg)
+    if skills:
+        lines = [f"- `{s['name']}`: {s['description'][:180]}" for s in skills]
+        parts.append(
+            "## Available Host Skills (call `skill.list(name=...)` to read full SKILL.md)\n"
+            + "\n".join(lines)
+        )
+    return "\n\n".join(parts)
+
+
+def run_skill(
+    cfg: Config, manager: Any, name: str, args: str | None = None, cwd: str | None = None
+) -> dict[str, Any]:
+    skills, _ = scan_skills(cfg)
+    match = next((s for s in skills if s["name"] == name or Path(s["dir"]).name == name), None)
+    if match is None:
+        return {
+            "ok": False,
+            "error": f"skill not found: {name}",
+            "available": [s["name"] for s in skills],
+            "hint": "pick one of `available` (see skill.list) and retry.",
+        }
+    prompt = (Path(match["dir"]) / "SKILL.md").read_text(encoding="utf-8", errors="replace")
+    prompt += "\n\n## User request\n" + (args or "")
+    agent = _default_agent(cfg.resolved_agents())
+    if agent is None:
+        return {
+            "ok": False,
+            "error": "no agent CLI is available on this machine",
+            "hint": "install opencode/codex/claude.",
+        }
+    payload = manager.start(agent, prompt, cwd=cwd, skill=match["name"])
+    if payload.get("ok"):
+        payload.update(skill=match["name"], agent=agent)
+    return payload
+
+
+def register_skills(server: Any, cfg: Config, manager: Any) -> None:
+    server.register_tool(
+        list_skills,
+        cfg,
+        name="skill.list",
+        title="List skills",
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+        description=(
+            "List installed SKILL.md skills & agent profiles, or pass `name` to read the full "
+            "SKILL.md content & helper files read-only."
+        ),
+    )
+    server.register_tool(
+        run_skill,
+        cfg,
+        manager,
+        name="skill.run",
+        title="Run skill",
+        annotations=ToolAnnotations(
+            read_only_hint=False, destructive_hint=True, open_world_hint=False
+        ),
+        description=(
+            "Run a skill as an async agent job (injects SKILL.md + args). "
+            "Returns job.start payload."
+        ),
+    )
+
+
+# --- Git Worktree Isolation --------------------------------------------------------
+
+
+def _git(*args: str, cwd: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603
+        ["git", "-C", cwd, *args],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def create_job_worktree(workdir: str, job_id: str) -> tuple[str, str, str, str | None]:
+    """Create `<DG_HOME>/worktrees/<job_id>` on branch `dg/<job_id>` from `HEAD`."""
+    top = _git("rev-parse", "--show-toplevel", cwd=workdir)
+    if top.returncode != 0:
+        return "", "", "", f"worktree=true requires a git repository (cwd={workdir})"
+    repo_root = os.path.realpath(top.stdout.strip())
+    if _git("rev-parse", "--verify", "HEAD", cwd=repo_root).returncode != 0:
+        return (
+            "",
+            "",
+            "",
+            "git repository has no HEAD commit yet; commit before using worktree=true",
+        )
+
+    wt_root = paths.worktrees_dir() / job_id
+    wt_root.parent.mkdir(parents=True, exist_ok=True)
+    branch = f"dg/{job_id}"
+    res = _git("worktree", "add", "-b", branch, str(wt_root), "HEAD", cwd=repo_root)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()
+        return "", "", "", f"git worktree add failed: {detail}"
+
+    rel = Path(os.path.realpath(workdir)).relative_to(Path(repo_root))
+    wt_real = Path(os.path.realpath(wt_root))
+    eff_cwd = str(wt_real / rel) if str(rel) != "." else str(wt_real)
+    return eff_cwd, str(wt_real), branch, None
+
+
+def cleanup_worktree_if_clean(wt_path: str | None) -> bool:
+    """Remove a managed worktree only when its working tree has no uncommitted changes."""
+    if not wt_path or not os.path.isdir(wt_path):
+        return False
+    status = _git("status", "--porcelain", cwd=wt_path)
+    if status.returncode != 0 or status.stdout.strip():
+        return False
+    common = _git("rev-parse", "--git-common-dir", cwd=wt_path)
+    if common.returncode != 0:
+        return False
+    repo_dir = str(Path(common.stdout.strip()).resolve().parent)
+    rm = _git("worktree", "remove", wt_path, cwd=repo_dir)
+    return rm.returncode == 0

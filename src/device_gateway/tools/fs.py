@@ -1,12 +1,14 @@
-"""fs.read / fs.write / fs.edit / fs.list / fs.search: file tools inside allowed roots."""
+"""fs.read (+Apple Vision OCR) / fs.write / fs.edit / fs.undo / fs.list / fs.search."""
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -14,9 +16,10 @@ from typing import Any
 
 from mcp.types import ToolAnnotations
 
+from ..core import config as paths
 from ..core.config import Config
-from ..core.markdown import atomic_write
-from ..guard import fs_guard
+from ..core.utils import atomic_write
+from ..guard import paths as fs_guard
 from ..guard.snapshots import SnapshotStore
 
 MAX_READ_BYTES = 262144
@@ -27,6 +30,59 @@ SEARCH_TIMEOUT = 30
 _RG_CANDIDATES = ("/opt/homebrew/bin/rg", "/usr/local/bin/rg")
 _SKIP_TREE_DIRS = fs_guard.CACHE_DIR_NAMES | {".git"}
 
+_VISION_OCR_SWIFT = """\
+import Darwin
+import Dispatch
+import Foundation
+import ImageIO
+import Vision
+
+let args = CommandLine.arguments
+guard args.count >= 2 else {
+    FileHandle.standardError.write("usage: dg-ocr <image>\\n".data(using: .utf8)!)
+    Darwin.exit(2)
+}
+let url = URL(fileURLWithPath: args[1]) as CFURL
+guard let src = CGImageSourceCreateWithURL(url, nil),
+      let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+    FileHandle.standardError.write("cannot load image: \\(args[1])\\n".data(using: .utf8)!)
+    Darwin.exit(1)
+}
+
+func runOCR(level: VNRequestTextRecognitionLevel) -> [String]? {
+    let req = VNRecognizeTextRequest()
+    req.recognitionLevel = level
+    if level == .accurate {
+        req.automaticallyDetectsLanguage = true
+        req.usesLanguageCorrection = true
+    }
+    do {
+        try VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
+    } catch {
+        return nil
+    }
+    return (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+}
+
+let sem = DispatchSemaphore(value: 0)
+nonisolated(unsafe) var lines: [String]? = nil
+DispatchQueue.global(qos: .userInitiated).async {
+    lines = runOCR(level: .accurate)
+    sem.signal()
+}
+let result: [String]
+if sem.wait(timeout: .now() + .seconds(3)) == .success, let acc = lines {
+    result = acc
+} else {
+    result = runOCR(level: .fast) ?? []
+}
+for line in result {
+    print(line)
+}
+Darwin.exit(0)
+"""
+_OCR_LOCK = threading.Lock()
+
 
 def _err(error: str, hint: str = "") -> dict[str, Any]:
     return {"ok": False, "error": error, **({"hint": hint} if hint else {})}
@@ -34,6 +90,79 @@ def _err(error: str, hint: str = "") -> dict[str, Any]:
 
 def _rg_binary() -> str | None:
     return shutil.which("rg") or next((p for p in _RG_CANDIDATES if os.path.isfile(p)), None)
+
+
+def _ensure_ocr_helper() -> tuple[Path | None, str | None]:
+    """Compile the embedded 27-line Apple Vision OCR helper into `<DG_HOME>/libexec/dg-ocr`."""
+    if sys.platform != "darwin":
+        return None, "Apple Vision OCR is only supported on macOS"
+    exe = paths.ocr_bin_path()
+    stamp_file = exe.with_suffix(".sha256")
+    expected = hashlib.sha256(_VISION_OCR_SWIFT.encode("utf-8")).hexdigest()
+    with _OCR_LOCK:
+        if (
+            exe.is_file()
+            and os.access(exe, os.X_OK)
+            and stamp_file.is_file()
+            and stamp_file.read_text(encoding="utf-8").strip() == expected
+        ):
+            return exe, None
+        swiftc = shutil.which("swiftc") or (
+            "/usr/bin/swiftc" if os.path.isfile("/usr/bin/swiftc") else None
+        )
+        if swiftc is None:
+            return None, "swiftc not found (install Xcode Command Line Tools)"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        src_tmp = exe.with_suffix(".swift")
+        atomic_write(src_tmp, _VISION_OCR_SWIFT)
+        try:
+            res = subprocess.run(  # noqa: S603
+                [swiftc, "-O", str(src_tmp), "-o", str(exe)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        finally:
+            src_tmp.unlink(missing_ok=True)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()[:300]
+            return None, f"failed to compile dg-ocr: {detail}"
+        exe.chmod(0o755)
+        atomic_write(stamp_file, expected + "\n")
+        return exe, None
+
+
+def _run_image_ocr(resolved: Path, cap: int) -> dict[str, Any]:
+    exe, err = _ensure_ocr_helper()
+    if exe is None:
+        return _err(err or "OCR unavailable")
+    try:
+        res = subprocess.run(  # noqa: S603
+            [str(exe), str(resolved)],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return _err("Vision OCR timed out after 30s")
+    except OSError as exc:
+        return _err(f"Vision OCR failed: {exc}")
+    if res.returncode != 0:
+        detail = res.stderr.decode("utf-8", "replace").strip() or f"exit {res.returncode}"
+        return _err(f"Vision OCR failed: {detail}", "pass a valid PNG/JPEG/TIFF/WebP image path")
+    raw = res.stdout
+    truncated = len(raw) > cap
+    text = raw[:cap].decode("utf-8", "replace")
+    return {
+        "ok": True,
+        "path": str(resolved),
+        "ocr": True,
+        "content": text,
+        "line_count": len(text.splitlines()),
+        "size_bytes": resolved.stat().st_size,
+        "truncated": truncated,
+    }
 
 
 def _resolve_existing_file(
@@ -113,10 +242,13 @@ def _read_single(
     offset: int,
     start_line: int | None,
     end_line: int | None,
+    ocr: bool = False,
 ) -> dict[str, Any]:
     resolved, err = _resolve_existing_file(cfg, path, write=False)
     if resolved is None:
         return err or _err("path denied")
+    if ocr:
+        return _run_image_ocr(resolved, cap)
     try:
         off = int(offset)
     except (TypeError, ValueError):
@@ -152,6 +284,7 @@ def fs_read(
     start_line: int | None = None,
     end_line: int | None = None,
     paths: list[str] | None = None,
+    ocr: bool = False,
 ) -> dict[str, Any]:
     try:
         cap = max(1, min(int(max_bytes), 4 * MAX_READ_BYTES))
@@ -181,6 +314,7 @@ def fs_read(
                 offset=offset,
                 start_line=start_line,
                 end_line=end_line,
+                ocr=ocr,
             )
             if res.get("ok"):
                 remaining -= len(str(res.get("content", "")).encode("utf-8"))
@@ -197,7 +331,7 @@ def fs_read(
         }
 
     return _read_single(
-        cfg, path, cap=cap, offset=offset, start_line=start_line, end_line=end_line
+        cfg, path, cap=cap, offset=offset, start_line=start_line, end_line=end_line, ocr=ocr
     )
 
 
@@ -606,7 +740,7 @@ def register(server: Any, cfg: Config, *, snapshots: SnapshotStore | None = None
         description=(
             f"Read UTF-8 file(s) (default max_bytes={MAX_READ_BYTES}; negative `offset` tails "
             "from EOF; `start_line`/`end_line` slices 1-indexed lines; `paths` batch-reads up to "
-            f"{MAX_BATCH_FILES} files)."
+            f"{MAX_BATCH_FILES} files; `ocr=true` runs macOS Apple Vision OCR on image files)."
         ),
     )
     server.register_tool(
