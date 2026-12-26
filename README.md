@@ -54,6 +54,8 @@ dg up
 | `dg node unlock <NODE> [--ttl 15m]` | 为锁定或只读节点授予限时解锁租约（到期自动回退常态档位，传 `--revoke` 立即收回） |
 | `dg node lock <NODE>` | 立即锁定指定节点并清除活跃租约 |
 | `dg node remove <NODE>` | 从 Hub 移除已注册的工作节点 |
+| `dg tls issue --domain <HOST> --token-file <PATH>` | 通过内置 ACME DNS-01（Cloudflare）签发或续期 Tailscale 内网控制台证书，并开启公私双平面隔离 |
+| `dg tls status` | 查看内网控制台 TLS 证书剩余有效期与访问边界配置 |
 | `dg open [--home] [--copy-url]` | 本机签发单次短时解锁票据并直接打开 Web 控制台（或打开 `DG_HOME`、复制 MCP 地址） |
 | `dg pair [--ttl 90] [--copy]` | 签发一次性短时配对码，供跨设备在审批页与控制台免输长密码登录 |
 | `dg mode [normal\|read_only\|paused]` | 查询或即时切换本机全局安全档位（正常模式、全局只读、紧急暂停） |
@@ -74,8 +76,9 @@ dg up
 | `/<pathSecret>/nodes/enroll` | 单次短时节点接入码（带失败限流） | `dg join` 节点首次注册换取专属长连接凭据 |
 | `/<pathSecret>/nodes/ws` | 节点专属 Bearer 凭据 | 工作节点出站反向 WebSocket RPC 与状态同步长连接 |
 | `/<pathSecret>/nodes/<node>/shots/<name>` | 能力 URL | 跨节点只读截图透明中继路由 |
-| `/<pathSecret>/audit` | Owner 密码或单次配对码 Cookie | Web 控制台（多机编排与限时租约、安全档位、目录权限热配置、快照行级 Diff、作业编排与审计时间线） |
-| `/<pathSecret>/approve` | Owner 密码或单次配对码 | OAuth 浏览器授权审批页（多机场景下默认全部禁止，按设备显式勾选授权范围） |
+| `/` | Owner 密码或单次配对码 Cookie | 根路径全页面自服务总控台（支持 `console.tailnetOnly=true` 锁定仅限 Tailscale 内网与本机回环可达，公网返回 `404`） |
+| `/approve` 与 `/<pathSecret>/approve` | Owner 登录态免密或密码配对码 | OAuth 浏览器授权审批页（开启双平面隔离时自动跳转至 Tailscale 内网总控台域名并复用登录态免密一键批准） |
+| `/<pathSecret>/audit` | Owner 密码或单次配对码 Cookie | 兼容控制台入口（提供添加机器一键命令向导、AI 连接器地址复制、已授权客户端一键吊销、在线改密与审计时间线） |
 | `/<pathSecret>/shots/<name>` | 能力 URL | 本机只读扁平截图分发路由 |
 | `/<pathSecret>/status` | 仅限本机回环 | 供 `dg status` 读取的本机实时状态快照（携带代理转发头一律拒绝） |
 | `/healthz` | 公开探活 | 返回 `{ok, deviceName, version}` |
@@ -93,7 +96,7 @@ dg up
 
 ## 分层目录结构
 
-源码遵循严格自上而下的单向依赖：`cli`、`server`、`console` → `nodes`、`tools`、`mounts`、`orchestration` → `guard`、`auth` → `core`。运行态数据统一遵循 XDG 规范收敛于 `DG_HOME`（默认 `~/.config/device-gateway/`）。
+源码遵循严格自上而下的单向依赖：`cli`、`server`、`console` → `tls`、`nodes`、`tools`、`mounts`、`orchestration` → `guard`、`auth` → `core`。运行态数据统一遵循 XDG 规范收敛于 `DG_HOME`（默认 `~/.config/device-gateway/`）。
 
 ## 安全提示
 

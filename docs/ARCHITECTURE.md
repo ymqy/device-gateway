@@ -16,7 +16,8 @@ DeviceGateway 支持「单机直连」与「统一单域名 Hub + 多机反向�
 src/device_gateway/
 ├── core/                  # 基础层：配置与 HubLink 契约（config.py）、SQLite WAL 状态与节点租约库（db.py）、纯函数（utils.py）
 ├── guard/                 # 防护层：四区与目录 ACL 引擎（paths.py）、Shell 策略与出口脱敏（shell.py）、快照与 Diff（snapshots.py）
-├── auth.py                # 鉴权层：OAuth 2.1 DCR + PKCE、按节点默认全禁 Scope 矩阵、Refresh 权限钳制与 /approve 审批路由
+├── auth.py                # 鉴权层：OAuth 2.1 DCR + PKCE、公私平面网络门控、按节点默认全禁 Scope 矩阵与 /approve 审批路由
+├── tls.py                 # 证书层：内置 ACME v2 Cloudflare DNS-01 自动签发、后台静默续期与免重启热重载 SSLContext
 ├── nodes.py               # 多机网格层：Hub WebSocket 注册中心（NodeRegistry）、单次接入码兑换与节点出站长连接（NodeWorker）
 ├── mounts.py              # 挂载层：macOS TCC 责任剥离启动器（-m device_gateway.mounts）、stdio 会话自愈与 mount.* 工具
 ├── tools/                 # 原生工具层：跨平台设备探针与受控终端（system.py）、外科手术文件读写与按需编译 Vision OCR（fs.py）
@@ -27,7 +28,7 @@ src/device_gateway/
 ```
 
 依赖方向严格固定为：
-`cli` · `server` · `console` → `nodes` · `tools` · `mounts` · `orchestration` → `guard` · `auth` → `core`。
+`cli` · `server` · `console` → `tls` · `nodes` · `tools` · `mounts` · `orchestration` → `guard` · `auth` → `core`。
 
 ## 3. 状态分层与运行态布局（`DG_HOME`）
 
@@ -66,7 +67,11 @@ src/device_gateway/
 - **双向密钥脱敏**：`GatewayMCPServer` 与编码 Agent 结果提取器在出口统一执行 JSON 感知的 `scrub_egress_text`，自动掩码常见 API Key、`Bearer` 令牌、URL 凭据、JWT 与 PEM 私钥块，且绝不破坏结构化 JSON 报文。
 - **macOS TCC 权限归属隔离**：macOS 端在 `<DG_HOME>/libexec/DeviceGateway.app` 自动维护无头 `LSBackgroundOnly` 启动桩供 `launchd` 监管，下游 GUI 挂载（如 `lcu mcp`）通过 `-m device_gateway.mounts` 剥离父进程责任链独立承载录屏与辅助功能授权。
 
-## 5. 统一域名 Hub 与跨平台节点部署拓扑
+## 5. 公私双平面硬隔离与统一域名 Hub 部署拓扑
+
+支持将网关拆分为**公网纯 API 数据平面**与**Tailscale 内网专属控制平面**：
+- **公网数据平面（如 `https://dg.example.com`，经 Cloudflare Tunnel）**：仅暴露 MCP 协议路径、OAuth 令牌端点、截图与工作节点反向 WebSocket；公网访问根路径 `/`、控制台或 `/approve` 在隧道边缘规则与网关代码层双重返回 `404`。
+- **Tailscale 内网控制平面（如 `https://dg-admin.example.com` -> Tailscale 内网 IP，经 `tailscale serve --tcp=443` 转发至本地 `dg serve` 热重载 TLS 端口）**：根路径 `/` 直达全页面自服务总控台，一站式点按钮完成新机器接入码与一键安装命令生成、各节点公网 MCP 地址复制、已授权客户端吊销与 Owner 密码轮换；云端客户端发起 `/authorize` 时自动 `302` 跳转至内网 `/approve` 并复用控制台已登录会话免密一键批准。
 
 ```text
 云端或桌面 MCP 客户端（Gemini / Claude / IDE）

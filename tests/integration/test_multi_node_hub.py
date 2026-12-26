@@ -489,3 +489,225 @@ def test_linux_systemd_user_lifecycle_unit(
     calls = ctl_log.read_text(encoding="utf-8")
     assert "systemctl --user daemon-reload" in calls
     assert "systemctl --user enable --now device-gateway.service" in calls
+
+
+async def test_tailnet_console_self_service_and_dual_plane_e2e(tmp_path: Path) -> None:
+    import datetime as dt
+    import socket
+    import ssl
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    from device_gateway.tls import HotReloadSSLManager, cert_expiry_info
+
+    # 1. Verify HotReloadSSLManager hot-swaps renewed certs on disk without restart.
+    def _write_self_signed(cn: str, cert_p: Path, key_p: Path) -> None:
+        k = ec.generate_private_key(ec.SECP256R1())
+        now = dt.datetime.now(dt.UTC)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)]))
+            .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)]))
+            .public_key(k.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(minutes=5))
+            .not_valid_after(now + dt.timedelta(days=60))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName(cn)]), critical=False)
+            .sign(k, hashes.SHA256())
+        )
+        key_p.write_bytes(
+            k.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        cert_p.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+
+    cert_file, key_file = tmp_path / "cert.pem", tmp_path / "key.pem"
+    _write_self_signed("v1.dg-admin.test", cert_file, key_file)
+    assert cert_expiry_info(cert_file)["domains"] == ["v1.dg-admin.test"]
+    mgr = HotReloadSSLManager(cert_file, key_file)
+
+    def _handshake_cn() -> str:
+        c_sock, s_sock = socket.socketpair()
+        client_ctx = ssl.create_default_context()
+        client_ctx.check_hostname = False
+        client_ctx.verify_mode = ssl.CERT_NONE
+        import threading
+
+        peer_der: list[bytes] = []
+
+        def _srv() -> None:
+            with s_sock, mgr.ssl_context.wrap_socket(s_sock, server_side=True) as tls_s:
+                tls_s.recv(4)
+
+        t = threading.Thread(target=_srv)
+        t.start()
+        with c_sock, client_ctx.wrap_socket(
+            c_sock, server_hostname="dg-admin.test"
+        ) as tls_c:
+            peer_der.append(tls_c.getpeercert(binary_form=True) or b"")
+            tls_c.sendall(b"ping")
+        t.join(timeout=5)
+        parsed = x509.load_der_x509_certificate(peer_der[0])
+        return str(parsed.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value)
+
+    assert _handshake_cn() == "v1.dg-admin.test"
+    time.sleep(0.01)
+    _write_self_signed("v2.dg-admin.test", cert_file, key_file)
+    assert _handshake_cn() == "v2.dg-admin.test"
+
+    # 2. Verify Dual-Plane Isolation + Root Console `/` Self-Service + Passwordless `/approve`.
+    hub_home = tmp_path / "dual_plane_hub"
+    with running_gateway(
+        hub_home,
+        config_extra={
+            "deviceName": "macmini",
+            "console": {"tailnetOnly": True},
+        },
+    ) as hub:
+        # Update console.url dynamically to hub.base so loopback simulates Tailnet Console origin.
+        cfg_p = hub_home / "config.jsonc"
+        cfg_d = json.loads(cfg_p.read_text(encoding="utf-8"))
+        cfg_d["console"]["url"] = hub.base
+
+        with httpx.Client(base_url=hub.base, timeout=15.0) as pub_sim:
+            # Cloudflare / public Host traffic to Console & /approve MUST return 404!
+            for blocked_path in (
+                "/",
+                "/api/state",
+                f"/{SECRET}/audit",
+                "/approve?ticket=abc",
+                f"/{SECRET}/approve?ticket=abc",
+            ):
+                r_cf = pub_sim.get(
+                    blocked_path, headers={"CF-Connecting-IP": "203.0.113.9"}
+                )
+                assert r_cf.status_code == 404, (blocked_path, r_cf.status_code)
+                r_host = pub_sim.get(
+                    blocked_path, headers={"Host": "dg.anondev.tech"}
+                )
+                assert r_host.status_code == 404, (blocked_path, r_host.status_code)
+
+            # Public Agent / OAuth endpoints remain accessible even with Cloudflare headers!
+            assert (
+                pub_sim.get(
+                    "/healthz", headers={"CF-Connecting-IP": "203.0.113.9"}
+                ).status_code
+                == 200
+            )
+            assert (
+                pub_sim.get(
+                    "/.well-known/oauth-authorization-server",
+                    headers={"CF-Connecting-IP": "203.0.113.9"},
+                ).status_code
+                == 200
+            )
+
+        # Tailnet / Loopback Console Plane: root `/` login, self-service APIs, & 1-click /approve!
+        with httpx.Client(base_url=hub.base, timeout=15.0) as admin:
+            login_get = admin.get("/")
+            assert login_get.status_code == 200
+            assert "Tailnet 总控台" in login_get.text
+
+            login_post = admin.post("/", data={"password": PASSWORD}, follow_redirects=False)
+            assert login_post.status_code == 303
+
+            dash = admin.get("/")
+            assert dash.status_code == 200
+            assert "+ 添加机器" in dash.text
+            assert "接入 AI 客户端" in dash.text
+            assert "授权与密码" in dash.text
+
+            # Self-service: issue node enrollment command from browser API
+            ss_node = admin.post(
+                "/api/self-service",
+                json={
+                    "action": "issue_node_enroll",
+                    "node_name": "vps-tw",
+                    "hub_mode": "read_only",
+                    "max_mode": "read_only",
+                    "ttl_seconds": 600,
+                },
+            )
+            assert ss_node.status_code == 200
+            nd = ss_node.json()
+            assert nd["ok"] is True and nd["node_name"] == "vps-tw"
+            assert "dg join" in nd["mise_install_cmd"]
+            assert "/nodes/vps-tw/mcp" in nd["isolated_mcp_url"]
+
+            # Enroll vps-tw using the browser-issued enrollment code!
+            enr = admin.post(
+                f"/{SECRET}/nodes/enroll",
+                json={"code": nd["code"], "node_name": "vps-tw"},
+            )
+            assert enr.status_code == 200 and enr.json()["ok"] is True
+
+            # Self-service: issue 90s pairing code
+            ss_pair = admin.post(
+                "/api/self-service",
+                json={"action": "issue_pair_code", "ttl_seconds": 90},
+            )
+            assert ss_pair.status_code == 200 and len(ss_pair.json()["code"]) >= 8
+
+            # Passwordless OAuth `/approve` using active Console session cookie!
+            cid = oauth_register(admin)
+            ticket, verifier = _authorize_for_resource(
+                admin, cid, f"{hub.base}/{SECRET}/nodes/macmini/mcp"
+            )
+            ap_page = admin.get(f"/approve?ticket={ticket}")
+            assert ap_page.status_code == 200
+            assert "内网已登录 · 免密批准" in ap_page.text
+            ap_post = admin.post(
+                "/approve",
+                data={"ticket": ticket, "grant_macmini": "read_only"},
+                follow_redirects=False,
+            )
+            assert ap_post.status_code == 302
+            code = urllib.parse.parse_qs(
+                urllib.parse.urlparse(ap_post.headers["location"]).query
+            )["code"][0]
+            tok = oauth_token(admin, cid, code, verifier)
+
+            # Verify token works, shows up in Console OAuth grants, and 1-click revoke kills it!
+            async with _mcp_at_url(
+                f"{hub.base}/{SECRET}/nodes/macmini/mcp", tok["access_token"]
+            ) as sess:
+                info = await call_tool_json(sess, "device.info", {})
+                assert info["ok"] is True
+
+            dash_after = admin.get("/")
+            assert "pytest-gemini" in dash_after.text
+
+            rev_post = admin.post(
+                "/",
+                data={
+                    "action": "revoke_oauth_client",
+                    "client_id": cid,
+                    "client_name": "pytest-gemini",
+                },
+                follow_redirects=False,
+            )
+            assert rev_post.status_code == 303
+            dead_probe = admin.post(
+                f"/{SECRET}/nodes/macmini/mcp",
+                headers={"Authorization": f"Bearer {tok['access_token']}"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            )
+            assert dead_probe.status_code == 401
+
+            # Self-service: live Owner password rotation keeps current session alive
+            rot = admin.post(
+                "/api/self-service",
+                json={
+                    "action": "change_owner_password",
+                    "current_password": PASSWORD,
+                    "new_password": "new-super-strong-pw-2026",
+                },
+            )
+            assert rot.status_code == 200 and rot.json()["ok"] is True
+            assert admin.get("/api/state").status_code == 200
