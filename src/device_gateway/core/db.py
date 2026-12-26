@@ -26,6 +26,24 @@ HUB_LEASE_MODES = frozenset({"normal", "read_only"})
 _NODE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
+
+def resolve_client_display_name(payload: Mapping[str, Any] | None, client_id: str = "") -> str:
+    """Resolve user-friendly OAuth client display name (custom alias > Gemini auto-detect > raw)."""
+    if isinstance(payload, Mapping):
+        if custom := str(payload.get("custom_label") or "").strip():
+            return custom
+        raw_name = str(payload.get("client_name") or "").strip()
+        redirects = payload.get("redirect_uris") or []
+        if (
+            raw_name.lower() == "google"
+            and isinstance(redirects, list)
+            and any("googleusercontent.com" in str(u) or "custom-mcp" in str(u) for u in redirects)
+        ):
+            return "Gemini"
+        if raw_name:
+            return raw_name
+    return client_id[:12] if client_id else ""
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS oauth_records (
   kind TEXT NOT NULL,
@@ -382,6 +400,52 @@ class GatewayDB:
         )
         return json.loads(row["payload"]) if row else None
 
+    def resolve_oauth_client_name(self, client_id: str) -> str:
+        if not client_id:
+            return ""
+        payload = self.get_oauth("client", client_id)
+        return resolve_client_display_name(payload, client_id)
+
+    def resolve_oauth_client_for_token(self, access_token: str) -> tuple[str, str]:
+        """Resolve `(real_client_id, display_name)` for an active access token."""
+        if not access_token:
+            return "", ""
+        row = self._one(
+            "SELECT client_id FROM oauth_records WHERE kind = 'access' AND key = ?",
+            (access_token,),
+        )
+        if not row or not row.get("client_id"):
+            return "", ""
+        cid = str(row["client_id"])
+        return cid, self.resolve_oauth_client_name(cid)
+
+    def set_oauth_client_label(self, client_id: str, label: str) -> str:
+        if not client_id:
+            return ""
+        clean = label.strip()[:48]
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT payload FROM oauth_records WHERE kind = 'client' AND key = ?",
+                (client_id,),
+            ).fetchone()
+            if row is None:
+                return ""
+            try:
+                parsed = json.loads(row["payload"])
+            except (ValueError, TypeError):
+                parsed = {}
+            if not isinstance(parsed, dict):
+                parsed = {}
+            if clean:
+                parsed["custom_label"] = clean
+            else:
+                parsed.pop("custom_label", None)
+            conn.execute(
+                "UPDATE oauth_records SET payload = ? WHERE kind = 'client' AND key = ?",
+                (json.dumps(parsed, ensure_ascii=False), client_id),
+            )
+            return resolve_client_display_name(parsed, client_id)
+
     def put_oauth(
         self,
         kind: str,
@@ -576,12 +640,19 @@ class GatewayDB:
         client_meta: dict[str, dict[str, Any]] = {}
         for cr in client_rows:
             cid = str(cr["client_id"])
-            meta: dict[str, Any] = {"client_name": cid[:12], "redirect_uris": []}
+            meta: dict[str, Any] = {
+                "client_name": cid[:12],
+                "display_name": cid[:12],
+                "custom_label": "",
+                "redirect_uris": [],
+            }
             with contextlib.suppress(ValueError, TypeError):
                 parsed = json.loads(cr["payload"])
                 if isinstance(parsed, dict):
                     if cname := str(parsed.get("client_name") or "").strip():
                         meta["client_name"] = cname
+                    meta["custom_label"] = str(parsed.get("custom_label") or "").strip()
+                    meta["display_name"] = resolve_client_display_name(parsed, cid)
                     if isinstance(parsed.get("redirect_uris"), list):
                         meta["redirect_uris"] = [str(u) for u in parsed["redirect_uris"][:2]]
             client_meta[cid] = meta
@@ -592,11 +663,19 @@ class GatewayDB:
             g = grouped.get(cid)
             if g is None:
                 cmeta = client_meta.get(
-                    cid, {"client_name": cid[:12], "redirect_uris": []}
+                    cid,
+                    {
+                        "client_name": cid[:12],
+                        "display_name": cid[:12],
+                        "custom_label": "",
+                        "redirect_uris": [],
+                    },
                 )
                 g = {
                     "client_id": cid,
                     "client_name": cmeta["client_name"],
+                    "display_name": cmeta["display_name"],
+                    "custom_label": cmeta["custom_label"],
                     "redirect_uris": cmeta["redirect_uris"],
                     "access_count": 0,
                     "refresh_count": 0,

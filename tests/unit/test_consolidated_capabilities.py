@@ -110,7 +110,7 @@ def test_shell_path_guards_redirections_and_spillover(
     assert res_long["ok"] and res_long["stdout"].strip() == "350"
 
     # Large stdout spills full copy to DG_HOME/outputs/ while capping inline stdout
-    big = run_shell(Config(), "python3 -c \"print('A' * 90000)\"")
+    big = run_shell(Config(), "python3 -c \"print('A' * 90000)\"", cwd=str(home / "dev"))
     assert big["ok"] and big["stdout_truncated"] is True
     assert len(big["stdout"].encode("utf-8")) == MAX_OUTPUT_BYTES
     spill = Path(big["full_output_path"])

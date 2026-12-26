@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from datetime import datetime
 
 import httpx2 as httpx
 import pytest
@@ -108,6 +109,44 @@ def test_approve_security_guards_and_audit_web_ui(dg_home):
             f"/{SECRET}/audit", data={"password": PASSWORD}, follow_redirects=False
         )
         assert login.status_code == 303
+        assert "day=" not in (login.headers.get("location") or "")
+
+        # Non-activity POST even with a stale ?day= query must not carry ?day= into redirect
+        non_act = c2.post(
+            f"/{SECRET}/audit?day=2026-12-14",
+            data={"action": "set_safety_mode", "view": "fleet", "mode": "normal"},
+            follow_redirects=False,
+        )
+        assert non_act.status_code == 303
+        assert "day=" not in (non_act.headers.get("location") or "")
+
+        # Activity POST on a historical day preserves ?day=, while today omits ?day=
+        hist_act = c2.post(
+            f"/{SECRET}/audit?day=2026-12-14",
+            data={
+                "action": "undo_snapshot",
+                "view": "sessions",
+                "day": "2026-12-14",
+                "snapshot_id": "nonexistent",
+            },
+            follow_redirects=False,
+        )
+        assert hist_act.status_code == 303
+        assert "day=2026-12-14" in (hist_act.headers.get("location") or "")
+
+        today_day = datetime.now().astimezone().strftime("%Y-%m-%d")
+        today_act = c2.post(
+            f"/{SECRET}/audit?day={today_day}",
+            data={
+                "action": "undo_snapshot",
+                "view": "sessions",
+                "day": today_day,
+                "snapshot_id": "nonexistent",
+            },
+            follow_redirects=False,
+        )
+        assert today_act.status_code == 303
+        assert "day=" not in (today_act.headers.get("location") or "")
         page = c2.get(f"/{SECRET}/audit")
         assert page.status_code == 200 and f"DeviceGateway — {DEVICE}" in page.text
         assert "lang='zh-CN'" in page.text
@@ -306,7 +345,7 @@ async def test_mcp_auth_and_dg_auth_disable(dg_home):
 @pytest.mark.asyncio
 async def test_audit_local_vs_remote_shell_visibility(dg_home):
     with running_gateway(dg_home) as gw, httpx.Client(base_url=gw.base, timeout=5) as c:
-        tok, _ = full_oauth_flow(c)
+        tok, client_id = full_oauth_flow(c)
         async with mcp_session(gw, tok["access_token"]) as session:
             res = await session.call_tool(
                 "shell.exec",
@@ -314,12 +353,33 @@ async def test_audit_local_vs_remote_shell_visibility(dg_home):
             )
             assert json.loads(res.content[0].text)["ok"] is True
 
+        audit_recs = read_audit_lines(dg_home)
+        assert any(
+            r.get("tool") == "shell.exec"
+            and r.get("client") == "pytest-gemini"
+            and r.get("actor") == "agent"
+            and r.get("node") == DEVICE
+            for r in audit_recs
+        )
+
         assert (
             c.post(
                 f"/{SECRET}/audit", data={"password": PASSWORD}, follow_redirects=False
             ).status_code
             == 303
         )
+        rename_resp = c.post(
+            f"/{SECRET}/audit",
+            data={
+                "action": "rename_oauth_client",
+                "view": "security",
+                "client_id": client_id,
+                "custom_label": "Gemini Lab",
+            },
+            follow_redirects=False,
+        )
+        assert rename_resp.status_code == 303
+        assert "Gemini Lab" in c.get(f"/{SECRET}/audit").text
 
         # Direct loopback view shows command with secrets locally redacted
         local_html = c.get(f"/{SECRET}/audit").text

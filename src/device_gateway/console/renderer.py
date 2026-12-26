@@ -408,7 +408,7 @@ def _render_safety_segmented(safety_mode: str, day: str, lang: str) -> str:
             segs.append(f"<span class='seg-item active {tone_cls}'>{_esc(label)}</span>")
         else:
             segs.append(
-                f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
+                "<form method='post' action='' class='inline-form'>"
                 "<input type='hidden' name='action' value='set_safety_mode'>"
                 "<input type='hidden' name='view' value='fleet'>"
                 f"<input type='hidden' name='mode' value='{mode_val}'>"
@@ -519,7 +519,6 @@ def _render_launcher(snapshot: dict[str, Any], day: str, lang: str) -> str:
         "</div><form method='post' action=''>"
         "<input type='hidden' name='action' value='run_workflow'>"
         "<input type='hidden' name='view' value='workflows'>"
-        f"<input type='hidden' name='day' value='{_esc(day)}'>"
         "<div style='margin-top:10px'>"
         f"<textarea id='wf-script' name='script' placeholder='{_esc(t(lang, 'wf_ph'))}'>"
         f"{_esc(preset_schema)}</textarea></div>"
@@ -537,7 +536,6 @@ def _render_launcher(snapshot: dict[str, Any], day: str, lang: str) -> str:
         "<form method='post' action=''>"
         "<input type='hidden' name='action' value='start_job'>"
         "<input type='hidden' name='view' value='jobs'>"
-        f"<input type='hidden' name='day' value='{_esc(day)}'>"
         "<div class='form-row' style='margin-top:0'>"
         f"<select name='agent'>{target_opts}{prof_opts}</select>"
         f"<select name='mode'><option value=''>{_esc(t(lang, 'def_mode'))}</option>"
@@ -685,7 +683,6 @@ def _render_workflows_section(workflows: list[dict[str, Any]], day: str, lang: s
                 f"data-confirm='{_esc(t(lang, 'confirm_cancel_wf'))}'>"
                 "<input type='hidden' name='action' value='cancel_workflow'>"
                 "<input type='hidden' name='view' value='workflows'>"
-                f"<input type='hidden' name='day' value='{_esc(day)}'>"
                 f"<input type='hidden' name='workflow_id' value='{_esc(w['id'])}'>"
                 f"<button type='submit' class='btn btn-danger btn-sm'>{_esc(t(lang, 'cancel'))}"
                 "</button></form>"
@@ -695,7 +692,6 @@ def _render_workflows_section(workflows: list[dict[str, Any]], day: str, lang: s
                 "<form method='post' action='' class='inline-form'>"
                 "<input type='hidden' name='action' value='resume_workflow'>"
                 "<input type='hidden' name='view' value='workflows'>"
-                f"<input type='hidden' name='day' value='{_esc(day)}'>"
                 f"<input type='hidden' name='workflow_id' value='{_esc(w['id'])}'>"
                 f"<button type='submit' class='btn btn-primary btn-sm'>"
                 f"{_esc(t(lang, 'resume_wf'))}</button></form>"
@@ -840,7 +836,6 @@ def _render_jobs_section(jobs: list[dict[str, Any]], day: str, lang: str) -> str
                 f"data-confirm='{_esc(t(lang, 'confirm_cancel_job'))}'>"
                 "<input type='hidden' name='action' value='cancel_job'>"
                 "<input type='hidden' name='view' value='jobs'>"
-                f"<input type='hidden' name='day' value='{_esc(day)}'>"
                 f"<input type='hidden' name='job_id' value='{_esc(j['id'])}'>"
                 f"<button type='submit' class='btn btn-danger btn-sm'>{_esc(t(lang, 'cancel'))}"
                 "</button></form>"
@@ -1012,25 +1007,46 @@ def _render_telemetry_strip(summary: dict[str, Any], lang: str) -> str:
 
 
 def _render_date_nav(day: str, available_days: list[str], lang: str) -> str:
-    _ = available_days
+    zh = lang != "en"
     today = datetime.now().astimezone().strftime("%Y-%m-%d")
     prev_day, next_day = _adjacent_day(day, -1), _adjacent_day(day, 1)
+    prev_href = "?view=sessions" if prev_day == today else f"?day={_esc(prev_day)}&view=sessions"
+    next_href = "?view=sessions" if next_day == today else f"?day={_esc(next_day)}&view=sessions"
     today_btn = (
-        f"<a class='btn btn-sm btn-ghost' href='?day={_esc(today)}&view=sessions'>"
+        f"<a class='btn btn-sm btn-primary' href='?view=sessions'>"
         f"{_esc(t(lang, 'today'))}</a>"
         if day != today
         else ""
     )
+    jump_html = ""
+    if available_days:
+        days_list = [today, *[d for d in available_days if d != today]]
+        if day not in days_list:
+            days_list = sorted({*days_list, day}, reverse=True)
+        opts: list[str] = []
+        for d in days_list:
+            val = "?view=sessions" if d == today else f"?day={_esc(d)}&view=sessions"
+            lbl = f"{d} ({t(lang, 'today')})" if d == today else d
+            sel = " selected" if d == day else ""
+            opts.append(f"<option value='{val}'{sel}>{_esc(lbl)}</option>")
+        jump_lbl = "有记录日期" if zh else "Recorded days"
+        jump_html = (
+            f"<select aria-label='{_esc(jump_lbl)}' "
+            "onchange='if(this.value)location.href=this.value' "
+            "style='height:28px;padding:0 8px;font-size:12px'>"
+            f"{''.join(opts)}</select>"
+        )
     return (
         "<div class='actions' style='gap:5px'>"
-        f"<a class='btn btn-sm' href='?day={_esc(prev_day)}&view=sessions' "
+        f"{jump_html}"
+        f"<a class='btn btn-sm' href='{prev_href}' "
         f"title='{_esc(t(lang, 'prev'))}'>&lsaquo;</a>"
         "<form method='get' action='' class='inline-form'>"
         "<input type='hidden' name='view' value='sessions'>"
         f"<input type='date' name='day' value='{_esc(day)}' onchange='this.form.submit()' "
         "style='height:28px;padding:0 10px;font-size:12px'>"
         "</form>"
-        f"<a class='btn btn-sm' href='?day={_esc(next_day)}&view=sessions' "
+        f"<a class='btn btn-sm' href='{next_href}' "
         f"title='{_esc(t(lang, 'next'))}'>&rsaquo;</a>"
         f"{today_btn}</div>"
     )
@@ -1048,6 +1064,8 @@ def _render_audit_section(
     show_date_nav: bool = False,
     restored_snapshots: set[str] | None = None,
     job_sid_map: dict[str, str] | None = None,
+    known_nodes: list[str] | None = None,
+    known_clients: list[str] | None = None,
 ) -> str:
     zh = lang != "en"
     tz_lbl = _local_tz_label()
@@ -1124,9 +1142,13 @@ def _render_audit_section(
         prev_epoch = cur_epoch
 
         ok_flag = item["ok"]
+        is_hint = bool(item.get("is_hint"))
+        is_hard_fail = bool(item.get("is_hard_fail", not ok_flag))
         cat = item["category"]
         tool = item["tool"]
-        rule_html = _pill(f"rule: {item['rule']}", "bad") if item["rule"] else ""
+        rule_html = (
+            _pill(f"rule: {item['rule']}", "warn" if is_hint else "bad") if item["rule"] else ""
+        )
         chips_html: list[str] = []
         for kind, lbl, fval in item["chips"]:
             if kind == "session":
@@ -1134,6 +1156,18 @@ def _render_audit_section(
                     f"<button type='button' class='pill-btn' data-asession='{_esc(fval)}'>"
                     f"{_esc(lbl)}</button>"
                 )
+            elif kind in ("client", "client_console"):
+                chips_html.append(
+                    f"<button type='button' class='pill-btn' data-aclient='{_esc(fval)}'>"
+                    f"{_esc(lbl)}</button>"
+                )
+            elif kind == "node":
+                chips_html.append(
+                    f"<button type='button' class='pill-btn active' data-anode='{_esc(fval)}'>"
+                    f"{_esc(lbl)}</button>"
+                )
+            elif kind == "node_unset":
+                chips_html.append(_pill(lbl, "warn"))
             elif kind == "job":
                 target_sid = sid_map.get(fval)
                 if target_sid:
@@ -1162,8 +1196,9 @@ def _render_audit_section(
 
         err_box = ""
         if not ok_flag and (item["error_headline"] or rule_html):
+            box_cls = "hint-inline" if is_hint else "err-inline"
             err_box = (
-                "<div class='err-inline'>"
+                f"<div class='{box_cls}'>"
                 f"{rule_html} {_esc(item['error_headline'])}</div>"
             )
 
@@ -1195,12 +1230,20 @@ def _render_audit_section(
         )
 
         hr_attr = str(item["hour"]) if item["hour"] is not None else ""
-        status_html = (
-            "" if ok_flag else f"<div style='margin-top:4px'>{_state_pill('False', lang)}</div>"
-        )
+        if ok_flag:
+            status_html = ""
+        elif is_hint:
+            hint_lbl = "参数提示" if zh else "Param Hint"
+            status_html = f"<div style='margin-top:4px'>{_pill(hint_lbl, 'warn')}</div>"
+        else:
+            status_html = f"<div style='margin-top:4px'>{_state_pill('False', lang)}</div>"
+        row_cls = " hint" if is_hint else (" fail" if is_hard_fail else "")
         rows.append(
-            f"<tr class='audit-row{'' if ok_flag else ' fail'}' "
-            f"data-tool='{_esc(tool)}' data-ok='{'1' if ok_flag else '0'}' "
+            f"<tr class='audit-row{row_cls}' "
+            f"data-tool='{_esc(tool)}' data-ok='{'0' if is_hard_fail else '1'}' "
+            f"data-hint='{'1' if is_hint else '0'}' "
+            f"data-node='{_esc(item.get('node') or '')}' "
+            f"data-client='{_esc(item.get('client') or '')}' "
             f"data-cat='{_esc(cat)}' data-hour='{_esc(hr_attr)}' "
             f"data-dur='{item['duration_ms']:.1f}' "
             f"data-session='{_esc(item['session'])}' data-ckey='{_esc(item['collapse_key'])}'>"
@@ -1227,10 +1270,56 @@ def _render_audit_section(
         "<button type='button' id='audit-empty-reset' class='btn btn-sm' style='margin-top:8px'>"
         f"{_esc(t(lang, 'clear_filters'))}</button></td></tr>"
     )
-    empty_audit = f"<tr><td colspan='3' class='empty-cell'>{_esc(t(lang, 'no_audit'))}</td></tr>"
+    today = datetime.now().astimezone().strftime("%Y-%m-%d")
+    empty_audit_msg = (
+        f"{_esc(day)} · {_esc(t(lang, 'no_audit'))}" if day != today else _esc(t(lang, "no_audit"))
+    )
+    empty_audit_btn = (
+        "<div style='margin-top:10px'>"
+        "<a class='btn btn-sm btn-primary' href='?view=sessions'>"
+        f"{'回到今天' if lang != 'en' else 'Back to Today'}</a></div>"
+        if day != today
+        else ""
+    )
+    empty_audit = (
+        f"<tr><td colspan='3' class='empty-cell'><div>{empty_audit_msg}</div>"
+        f"{empty_audit_btn}</td></tr>"
+    )
     tbody = ("".join(rows) + empty_filter_row) if rows else empty_audit
     cats = summary["categories"]
     nav_html = _render_date_nav(day, available_days, lang) if show_date_nav else ""
+
+    audit_dim_parts: list[str] = []
+    if known_nodes and len(known_nodes) >= 2:
+        n_btns = "".join(
+            f"<button type='button' class='pill-btn' data-anode-filter='{_esc(n)}'>"
+            f"{_esc(n)}</button>"
+            for n in known_nodes
+        )
+        audit_dim_parts.append(
+            "<div class='actions' style='gap:4px'>"
+            f"<span class='muted xs'>{'设备' if zh else 'Device'}:</span>"
+            "<button type='button' class='pill-btn active' data-anode-filter='all'>"
+            f"{'全部' if zh else 'All'}</button>{n_btns}</div>"
+        )
+    if known_clients:
+        c_btns = "".join(
+            f"<button type='button' class='pill-btn' data-aclient-filter='{_esc(c)}'>"
+            f"{_esc(c)}</button>"
+            for c in known_clients
+        )
+        audit_dim_parts.append(
+            "<div class='actions' style='gap:4px'>"
+            f"<span class='muted xs'>{'来源' if zh else 'Caller'}:</span>"
+            "<button type='button' class='pill-btn active' data-aclient-filter='all'>"
+            f"{'全部' if zh else 'All'}</button>{c_btns}</div>"
+        )
+    audit_dim_bar = (
+        "<div class='actions' style='gap:12px;margin-bottom:10px;flex-wrap:wrap'>"
+        f"{''.join(audit_dim_parts)}</div>"
+        if audit_dim_parts
+        else ""
+    )
 
     return (
         "<div class='panel hide' id='audit-panel' data-view-panel='audit'>"
@@ -1260,6 +1349,7 @@ def _render_audit_section(
         "<button type='button' id='sort-dur-btn' class='btn'>"
         f"{_esc(t(lang, 'sort_dur'))}</button>"
         "</div>"
+        f"{audit_dim_bar}"
         "<div class='filter-meta'>"
         "<div id='audit-active-filters' class='actions'></div>"
         f"<span id='audit-count' class='muted sm'>{summary['total']}</span>"
@@ -1455,16 +1545,27 @@ def _render_timeline_item(
     job_sid_map: dict[str, str] | None = None,
     restored_snapshots: set[str] | None = None,
 ) -> str:
+    zh = lang != "en"
     ok_flag = item["ok"]
+    is_hint = bool(item.get("is_hint"))
+    is_hard_fail = bool(item.get("is_hard_fail", not ok_flag))
     cat = item["category"]
     tool = item["tool"]
     sid_map = job_sid_map or {}
-    rule_html = _pill(f"rule: {item['rule']}", "bad") if item["rule"] else ""
+    rule_html = (
+        _pill(f"rule: {item['rule']}", "warn" if is_hint else "bad") if item["rule"] else ""
+    )
     chip_parts: list[str] = []
     for kind, lbl, fval in item["chips"]:
         if kind in ("session", "win", "pid"):
             continue
-        if kind == "masked":
+        if kind == "client":
+            chip_parts.append(_pill(lbl, "info"))
+        elif kind == "client_console":
+            chip_parts.append(_pill(lbl, "pill-muted"))
+        elif kind == "node":
+            chip_parts.append(_pill(lbl, "acc"))
+        elif kind in ("node_unset", "masked"):
             chip_parts.append(_pill(lbl, "warn"))
         elif kind == "secret_masked":
             chip_parts.append(_pill(lbl, "info"))
@@ -1487,8 +1588,9 @@ def _render_timeline_item(
                 )
             )
     chips_html = "".join(chip_parts)
+    box_cls = "hint-inline" if is_hint else "err-inline"
     err_box = (
-        f"<div class='err-inline'>{rule_html} {_esc(item['error_headline'])}</div>"
+        f"<div class='{box_cls}'>{rule_html} {_esc(item['error_headline'])}</div>"
         if not ok_flag and (item["error_headline"] or rule_html)
         else ""
     )
@@ -1506,9 +1608,15 @@ def _render_timeline_item(
     dur_tone = item["duration_tone"]
     dur_cls = f" style='color:var(--{dur_tone})'" if dur_tone else ""
     _ = max_ms
-    fail_pill = "" if ok_flag else _state_pill("False", lang)
+    if ok_flag:
+        fail_pill = ""
+    elif is_hint:
+        fail_pill = _pill("参数提示" if zh else "Param Hint", "warn")
+    else:
+        fail_pill = _state_pill("False", lang)
+    item_cls = " hint" if is_hint else (" fail" if is_hard_fail else "")
     return (
-        f"<div class='tl-item{'' if ok_flag else ' fail'}' "
+        f"<div class='tl-item{item_cls}' "
         f"data-ckey='{_esc(item['collapse_key'])}'>"
         "<div class='tl-item-top'>"
         "<div class='act-head'>"
@@ -1592,19 +1700,30 @@ def _render_session_detail(
             )
 
     spot = s["latest_step"]
-    spot_cls = " err" if not spot["ok"] else (" live" if s["is_live"] else "")
+    spot_is_hint = bool(spot.get("is_hint"))
+    spot_cls = (
+        " live"
+        if s["is_live"]
+        else ("" if (spot["ok"] or spot_is_hint) else " err")
+    )
     spot_lbl = t(lang, "spot_live") if s["is_live"] else t(lang, "spot_latest")
     spot_extra = ""
     if spot.get("error_headline"):
-        spot_extra = f"<div class='err-inline'>{_esc(spot['error_headline'])}</div>"
+        s_box_cls = "hint-inline" if spot_is_hint else "err-inline"
+        spot_extra = f"<div class='{s_box_cls}'>{_esc(spot['error_headline'])}</div>"
     elif spot.get("result_snippet"):
         spot_extra = (
             f"<div class='muted sm' style='margin-top:4px'>{_esc(spot['result_snippet'])}</div>"
         )
+    spot_tone = (
+        "ok"
+        if s["is_live"]
+        else ("warn" if spot_is_hint else ("bad" if not spot["ok"] else "acc"))
+    )
     spotlight = (
         f"<div class='spotlight-box{spot_cls}'>"
         "<div class='act-head'>"
-        f"{_pill(spot_lbl, 'ok' if s['is_live'] else ('bad' if not spot['ok'] else 'acc'))}"
+        f"{_pill(spot_lbl, spot_tone)}"
         f"<code>{_esc(spot['time_str'])}</code>"
         f"<strong>{_esc(spot['action_label'])}</strong>"
         f"<code class='tool-code'>{_esc(spot['tool'])}</code></div>"
@@ -1613,7 +1732,7 @@ def _render_session_detail(
     )
 
     history_html = ""
-    if s["kind"] in ("gui_session", "direct_burst"):
+    if s["kind"] in ("gui_session", "direct_burst", "console_admin"):
         steps = s["steps"]
         max_ms = max([1.0, *(float(st["duration_ms"] or 0.0) for st in steps)])
         tl_nodes = "".join(
@@ -1798,14 +1917,29 @@ def _render_session_detail(
         f"{s['step_count']} {'步' if zh else 'steps'} · "
         f"{'成功率' if zh else 'ok'} {s['ok_rate']}% · {dur_lbl}"
     )
+    prov_pills: list[str] = []
+    if s_clients := (s.get("clients") or []):
+        c_sep = "、" if zh else ", "
+        c_tone = "pill-muted" if s["kind"] == "console_admin" else "info"
+        prov_pills.append(
+            _pill(f"{'调用方' if zh else 'Caller'}: {c_sep.join(s_clients)}", c_tone)
+        )
+    if s_nodes := (s.get("nodes") or []):
+        n_sep = "、" if zh else ", "
+        prov_pills.append(
+            _pill(f"{'目标设备' if zh else 'Devices'}: {n_sep.join(s_nodes)}", "acc")
+        )
+    if hint_n := int(s.get("hint_count") or 0):
+        prov_pills.append(_pill(f"{hint_n} {'参数提示' if zh else 'param hints'}", "warn"))
     return (
         f"<div class='sess-detail{'' if visible else ' hide'}' data-sid-panel='{_esc(s['id'])}'>"
         "<div class='sess-detail-head'><div>"
         "<div class='act-head'>"
-        f"{_pill(s['kind_label'], 'acc')}"
+        f"{_pill(s['kind_label'], 'pill-muted' if s['kind'] == 'console_admin' else 'acc')}"
         f"<h3>{_esc(s['title'])}</h3>"
         f"{_pill(status_label, status_tone)}</div>"
-        f"<div class='meta-pills'>{_pill(s['time_range'], 'pill-muted')}"
+        f"<div class='meta-pills'>{''.join(prov_pills)}"
+        f"{_pill(s['time_range'], 'pill-muted')}"
         f"{_pill(step_meta, 'pill-muted')}{ctx_pills}</div></div>"
         f"<div class='actions'>{''.join(ctrl_btns)}</div></div>"
         f"{spotlight}{history_html}</div>"
@@ -1821,6 +1955,8 @@ def _render_session_explorer(
     lang: str,
     *,
     restored_snapshots: set[str] | None = None,
+    known_nodes: list[str] | None = None,
+    known_clients: list[str] | None = None,
 ) -> str:
     zh = lang != "en"
     active_n = sum(1 for s in sessions if s["status"] == "active")
@@ -1850,11 +1986,24 @@ def _render_session_explorer(
     )
 
     if not sessions:
+        today = datetime.now().astimezone().strftime("%Y-%m-%d")
+        empty_msg = (
+            f"{_esc(day)} · {_esc(t(lang, 'no_sessions'))}"
+            if day != today
+            else _esc(t(lang, "no_sessions"))
+        )
+        back_btn = (
+            "<div style='margin-top:10px'>"
+            "<a class='btn btn-sm btn-primary' href='?view=sessions'>"
+            f"{'回到今天' if zh else 'Back to Today'}</a></div>"
+            if day != today
+            else ""
+        )
         return (
             "<div data-view-panel='sessions'>"
             f"{kpis}"
             "<div style='text-align:center;padding:36px 12px'>"
-            f"<div class='muted'>{_esc(t(lang, 'no_sessions'))}</div></div></div>"
+            f"<div class='muted'>{empty_msg}</div>{back_btn}</div></div>"
         )
 
     cards_html: list[str] = []
@@ -1865,15 +2014,29 @@ def _render_session_explorer(
             *(st["tool"] for st in s.get("steps") or []),
             *(st["tool"] for st in s.get("audit_steps") or []),
         }
+        s_nodes = list(s.get("nodes") or [])
+        s_clients = list(s.get("clients") or [])
         search_blob = " ".join(
-            [s["title"], s["summary"], s["kind_label"], *s["context_chips"], *tools_used]
+            [
+                s["title"],
+                s["summary"],
+                s["kind_label"],
+                *s["context_chips"],
+                *s_nodes,
+                *s_clients,
+                *tools_used,
+            ]
         )
         fail_badge = _pill(f"{s['failed_count']}!", "bad") if s["failed_count"] > 0 else ""
+        snodes_attr = f"|{'|'.join(s_nodes)}|" if s_nodes else ""
+        sclients_attr = f"|{'|'.join(s_clients)}|" if s_clients else ""
         cards_html.append(
             f"<button type='button' class='sess-card st-{_esc(s['status'])}"
             f"{' active' if idx == 0 else ''}' "
             f"data-sid='{_esc(s['id'])}' data-skind='{_esc(s['kind'])}' "
-            f"data-sstatus='{_esc(s['status'])}' data-stext='{_esc(search_blob)}'>"
+            f"data-sstatus='{_esc(s['status'])}' "
+            f"data-snodes='{_esc(snodes_attr)}' data-sclients='{_esc(sclients_attr)}' "
+            f"data-stext='{_esc(search_blob)}'>"
             "<div class='sess-card-top'>"
             "<div class='sess-card-title'>"
             f"<span class='sess-dot {_esc(s['status'])}'></span>"
@@ -1896,6 +2059,13 @@ def _render_session_explorer(
             )
         )
 
+    has_console = any(s["kind"] == "console_admin" for s in sessions)
+    console_pill = (
+        f"<button type='button' class='pill-btn' data-sf='console_admin'>"
+        f"{'控制台' if zh else 'Console'}</button>"
+        if has_console
+        else ""
+    )
     filter_pills = (
         "<div class='actions' style='gap:4px'>"
         f"<button type='button' class='pill-btn active' data-sf='all'>"
@@ -1910,10 +2080,35 @@ def _render_session_explorer(
         f"{_esc(t(lang, 'sf_wf'))}</button>"
         f"<button type='button' class='pill-btn' data-sf='direct_burst'>"
         f"{_esc(t(lang, 'sf_burst'))}</button>"
+        f"{console_pill}"
         f"<button type='button' class='pill-btn' data-sf='error'>"
         f"{_esc(t(lang, 'sf_err'))}</button>"
         "</div>"
     )
+    node_filter_bar = ""
+    if known_nodes and (len(known_nodes) >= 2 or any(s.get("nodes") for s in sessions)):
+        n_pills = "".join(
+            f"<button type='button' class='pill-btn' data-snode-filter='{_esc(n)}'>"
+            f"{_esc(n)}</button>"
+            for n in known_nodes
+        )
+        node_filter_bar = (
+            "<div class='actions' style='gap:4px'>"
+            "<button type='button' class='pill-btn active' data-snode-filter='all'>"
+            f"{'全部设备' if zh else 'All Devices'}</button>{n_pills}</div>"
+        )
+    client_filter_bar = ""
+    if known_clients:
+        c_pills = "".join(
+            f"<button type='button' class='pill-btn' data-sclient-filter='{_esc(c)}'>"
+            f"{_esc(c)}</button>"
+            for c in known_clients
+        )
+        client_filter_bar = (
+            "<div class='actions' style='gap:4px'>"
+            "<button type='button' class='pill-btn active' data-sclient-filter='all'>"
+            f"{'全部来源' if zh else 'All Callers'}</button>{c_pills}</div>"
+        )
 
     return (
         "<div data-view-panel='sessions'>"
@@ -1921,7 +2116,7 @@ def _render_session_explorer(
         "<div class='session-workspace'>"
         "<div class='session-list-pane'>"
         f"<input id='sess-q' type='text' placeholder='{_esc(t(lang, 'sess_search_ph'))}'>"
-        f"{filter_pills}"
+        f"{node_filter_bar}{client_filter_bar}{filter_pills}"
         f"<div class='session-scroll'>{''.join(cards_html)}</div></div>"
         f"<div class='session-detail-pane'>{''.join(details_html)}</div>"
         "</div></div>"
@@ -1940,7 +2135,7 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
     baseline = f"{'根目录' if zh else 'Roots'}: " + (", ".join(roots) if roots else unset_lbl)
 
     add_form = (
-        f"<form method='post' action='?day={_esc(day)}' class='row' "
+        "<form method='post' action='' class='row' "
         "style='gap:8px;align-items:center;margin-bottom:14px;flex-wrap:wrap'>"
         "<input type='hidden' name='action' value='upsert_path_rule'>"
         "<input type='hidden' name='view' value='permissions'>"
@@ -1970,7 +2165,7 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
         if target_acc == cur_acc:
             return ""
         return (
-            f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
+            "<form method='post' action='' class='inline-form'>"
             "<input type='hidden' name='action' value='upsert_path_rule'>"
             "<input type='hidden' name='view' value='permissions'>"
             f"<input type='hidden' name='path' value='{_esc(path_val)}'>"
@@ -1992,7 +2187,7 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
                 _switch_btn(p, "read_write", t(lang, "perm_rw"), acc),
                 _switch_btn(p, "read", t(lang, "perm_read"), acc),
                 _switch_btn(p, "none", t(lang, "perm_none"), acc),
-                f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
+                "<form method='post' action='' class='inline-form'>"
                 "<input type='hidden' name='action' value='delete_path_rule'>"
                 "<input type='hidden' name='view' value='permissions'>"
                 f"<input type='hidden' name='path' value='{_esc(p)}'>"
@@ -2054,7 +2249,7 @@ def _render_security_section(snapshot: dict[str, Any], day: str, lang: str) -> s
             else "Revoke ALL active OAuth tokens across every client?"
         )
         revoke_all_btn = (
-            f"<form method='post' action='?day={_esc(day)}' class='inline-form' "
+            "<form method='post' action='' class='inline-form' "
             f"data-confirm='{_esc(conf_all)}'>"
             "<input type='hidden' name='action' value='revoke_all_oauth'>"
             "<input type='hidden' name='view' value='security'>"
@@ -2066,6 +2261,13 @@ def _render_security_section(snapshot: dict[str, Any], day: str, lang: str) -> s
     for g in grants:
         cid = str(g.get("client_id") or "")
         cname = str(g.get("client_name") or cid[:12])
+        disp_name = str(g.get("display_name") or cname)
+        custom_lbl = str(g.get("custom_label") or "")
+        raw_hint = (
+            f" <span class='muted xs'>({_esc(cname)})</span>"
+            if cname and cname != disp_name
+            else ""
+        )
         ng_list = g.get("node_grants") or []
         if g.get("scoped_to_nodes"):
             pills_list: list[str] = []
@@ -2084,23 +2286,34 @@ def _render_security_section(snapshot: dict[str, Any], day: str, lang: str) -> s
             "%Y-%m-%d %H:%M"
         )
         conf_one = (
-            f"确认吊销客户端 {cname} 的访问权限？"
+            f"确认吊销客户端 {disp_name} 的访问权限？"
             if zh
-            else f"Revoke OAuth tokens for {cname}?"
+            else f"Revoke OAuth tokens for {disp_name}?"
+        )
+        rename_form = (
+            "<form method='post' action='' class='inline-form' "
+            "style='margin-top:4px;display:flex;gap:4px;align-items:center'>"
+            "<input type='hidden' name='action' value='rename_oauth_client'>"
+            "<input type='hidden' name='view' value='security'>"
+            f"<input type='hidden' name='client_id' value='{_esc(cid)}'>"
+            f"<input type='text' name='custom_label' value='{_esc(custom_lbl or disp_name)}' "
+            f"maxlength='48' placeholder='{'客户端备注' if zh else 'Client alias'}' "
+            "style='width:120px;height:26px;padding:0 7px;font-size:12px'>"
+            f"<button type='submit' class='btn btn-sm'>{'改名' if zh else 'Rename'}</button></form>"
         )
         grant_rows.append(
             "<tr>"
-            f"<td><strong>{_esc(cname)}</strong> "
-            f"<code class='muted xs'>{_esc(cid[:12])}</code></td>"
+            f"<td><div><strong>{_esc(disp_name)}</strong>{raw_hint} "
+            f"<code class='muted xs'>{_esc(cid[:12])}</code></div>{rename_form}</td>"
             f"<td><div class='actions'>{scope_pills}</div></td>"
             f"<td class='muted xs'>{_esc(tok_meta)} · {_esc(issued_str)}</td>"
             "<td>"
-            f"<form method='post' action='?day={_esc(day)}' class='inline-form' "
+            "<form method='post' action='' class='inline-form' "
             f"data-confirm='{_esc(conf_one)}'>"
             "<input type='hidden' name='action' value='revoke_oauth_client'>"
             "<input type='hidden' name='view' value='security'>"
             f"<input type='hidden' name='client_id' value='{_esc(cid)}'>"
-            f"<input type='hidden' name='client_name' value='{_esc(cname)}'>"
+            f"<input type='hidden' name='client_name' value='{_esc(disp_name)}'>"
             "<button type='submit' class='btn btn-sm btn-danger'>"
             f"{'吊销授权' if zh else 'Revoke'}</button></form></td></tr>"
         )
@@ -2552,7 +2765,7 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
             lease_banner = (
                 "<div class='lease-banner'>"
                 f"<span>{_esc(lease_txt)}</span>"
-                f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
+                "<form method='post' action='' class='inline-form'>"
                 "<input type='hidden' name='action' value='clear_node_lease'>"
                 "<input type='hidden' name='view' value='fleet'>"
                 f"<input type='hidden' name='node_name' value='{_esc(nname)}'>"
@@ -2570,7 +2783,7 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
                 mode_segs.append(f"<span class='seg-item active {m_tone}'>{_esc(m_lbl)}</span>")
             else:
                 mode_segs.append(
-                    f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
+                    "<form method='post' action='' class='inline-form'>"
                     "<input type='hidden' name='action' value='set_node_mode'>"
                     "<input type='hidden' name='view' value='fleet'>"
                     f"<input type='hidden' name='node_name' value='{_esc(nname)}'>"
@@ -2605,7 +2818,7 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         menu_items: list[str] = []
         if not n.get("lease_active") and eff_m in ("locked", "read_only"):
             menu_items.append(
-                f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
+                "<form method='post' action='' class='inline-form'>"
                 "<input type='hidden' name='action' value='unlock_node_lease'>"
                 "<input type='hidden' name='view' value='fleet'>"
                 f"<input type='hidden' name='node_name' value='{_esc(nname)}'>"
@@ -2625,7 +2838,7 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
             else f"Remove node {nname} from Hub?"
         )
         menu_items.append(
-            f"<form method='post' action='?day={_esc(day)}' class='inline-form' "
+            "<form method='post' action='' class='inline-form' "
             f"data-confirm='{_esc(del_confirm)}'>"
             "<input type='hidden' name='action' value='delete_node'>"
             "<input type='hidden' name='view' value='fleet'>"
@@ -2816,7 +3029,23 @@ def _render_activity_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
 
     restored_raw = snapshot.get("restored_snapshots") or ()
     restored_set = {str(s) for s in restored_raw}
-    failed_calls = sum(1 for e in entries if e.get("ok") is not True)
+    formatted_for_dims = [format_audit_entry(e, lang) for e in entries]
+    failed_calls = sum(1 for it in formatted_for_dims if it.get("is_hard_fail"))
+    fleet_nodes = snapshot.get("fleet_nodes") or []
+    raw_nodes: list[str] = []
+    if fleet_nodes:
+        if hub_name := str(snapshot.get("hub_self_name") or "").strip():
+            raw_nodes.append(hub_name)
+        for fn in fleet_nodes:
+            if nm := str(fn.get("name") or "").strip():
+                raw_nodes.append(nm)
+    for it in formatted_for_dims:
+        if it.get("node"):
+            raw_nodes.append(str(it["node"]))
+    known_nodes = list(dict.fromkeys(raw_nodes))
+    known_clients = list(
+        dict.fromkeys(str(it["client"]) for it in formatted_for_dims if it.get("client"))
+    )
 
     explorer_html = _render_session_explorer(
         sessions,
@@ -2826,6 +3055,8 @@ def _render_activity_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         failed_calls,
         lang,
         restored_snapshots=restored_set,
+        known_nodes=known_nodes,
+        known_clients=known_clients,
     )
     audit_html = _render_audit_section(
         entries,
@@ -2838,6 +3069,8 @@ def _render_activity_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         show_date_nav=False,
         restored_snapshots=restored_set,
         job_sid_map=job_sid_map,
+        known_nodes=known_nodes,
+        known_clients=known_clients,
     )
 
     tabs = (
@@ -2932,7 +3165,17 @@ def render_audit_dashboard(
         if dev_label
         else _esc(t(lang, "console_title"))
     )
-    brand_h1 = f"DeviceGateway — {_esc(dev_label)}" if dev_label else "DeviceGateway"
+    fleet_nodes = snapshot.get("fleet_nodes") or []
+    if fleet_nodes:
+        brand_h1 = "DeviceGateway"
+        hub_badge = (
+            f"<span class='brand-ver'>{'中枢' if zh else 'Hub'}: {_esc(dev_label)}</span>"
+            if dev_label
+            else ""
+        )
+    else:
+        brand_h1 = f"DeviceGateway — {_esc(dev_label)}" if dev_label else "DeviceGateway"
+        hub_badge = ""
 
     if static_base:
         style_tag = (
@@ -2944,7 +3187,6 @@ def render_audit_dashboard(
         style_tag = f"<style>{_CSS_BYTES.decode('utf-8')}</style>"
         script_tag = f"<script>{_JS_BYTES.decode('utf-8')}</script>"
 
-    fleet_nodes = snapshot.get("fleet_nodes") or []
     device_total = 1 + len(fleet_nodes)
     audit_total = snapshot.get("audit_total")
     entries = snapshot.get("audit_entries") or []
@@ -2976,16 +3218,18 @@ def render_audit_dashboard(
         "</nav>"
     )
 
+    today = datetime.now().astimezone().strftime("%Y-%m-%d")
     sig_attr = f" data-state-sig='{_esc(state_sig)}'" if state_sig else ""
     return (
-        f"<!doctype html><html lang='{html_lang}'{sig_attr}><head><meta charset='utf-8'>"
+        f"<!doctype html><html lang='{html_lang}' data-today='{_esc(today)}'{sig_attr}>"
+        "<head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>{page_title}</title><script>{_THEME_HEAD_JS}</script>"
         f"{style_tag}</head><body>"
         "<header class='topbar'><div class='topbar-inner'>"
         "<div class='top-left'>"
         f"<div class='brand'><span class='brand-logo'>{_BRAND_MARK_SVG}</span>"
-        f"<h1>{brand_h1}</h1>"
+        f"<h1>{brand_h1}</h1>{hub_badge}"
         f"<span class='brand-ver'>v{_esc(snapshot['version'])}</span></div></div>"
         f"{primary_nav}"
         "<div class='top-right'>"

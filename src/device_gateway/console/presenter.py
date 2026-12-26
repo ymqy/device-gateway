@@ -16,6 +16,8 @@ _REDACTED_CMD_RE = re.compile(r"^<\d+\s+words>$")
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.DOTALL)
 _FM_NAME_RE = re.compile(r"^name:\s*['\"]?([^\n'\"]+)['\"]?\s*$", re.MULTILINE)
 
+_PARAM_HINT_RULES = frozenset({"hub_node:ambiguous_target"})
+
 _POLL_TOOLS = frozenset(
     {
         "device.info",
@@ -420,6 +422,22 @@ def format_audit_entry(entry: dict[str, Any], lang: str = "zh") -> dict[str, Any
         summary = _generic_summary(args)
 
     chips: list[tuple[str, str, str]] = []
+    rule = str(entry.get("rule") or "")
+    is_hint = (not ok) and (rule in _PARAM_HINT_RULES)
+    is_hard_fail = (not ok) and (not is_hint)
+    is_console = tool.startswith("console.") or entry.get("actor") == "console"
+    actor = "console" if is_console else "agent"
+    raw_client = str(entry.get("client") or "").strip()
+    client = ("控制台" if zh else "Console") if is_console else raw_client
+    node_name = str(
+        entry.get("node") or (args.get("node") if isinstance(args, dict) else "") or ""
+    ).strip()
+    if client:
+        chips.append(("client_console" if is_console else "client", client, client))
+    if node_name:
+        chips.append(("node", node_name, node_name))
+    elif is_hint:
+        chips.append(("node_unset", "未指定节点" if zh else "node unset", ""))
     session = str(args.get("session") or "").strip()
     if session:
         chips.append(("session", f"session:{session}", session))
@@ -467,6 +485,11 @@ def format_audit_entry(entry: dict[str, Any], lang: str = "zh") -> dict[str, Any
         "category_label": category_label(cat, lang),
         "action_label": _action_label(tool, lang),
         "summary": _clip(summary, 130),
+        "actor": actor,
+        "client": client,
+        "node": node_name,
+        "is_hint": is_hint,
+        "is_hard_fail": is_hard_fail,
         "chips": chips,
         "session": session,
         "snapshot_id": snapshot_id,
@@ -509,7 +532,8 @@ def summarize_audit_day(
 ) -> dict[str, Any]:
     items = formatted if formatted is not None else [format_audit_entry(e, lang) for e in entries]
     total = len(items)
-    failed = sum(1 for it in items if not it["ok"])
+    failed = sum(1 for it in items if it.get("is_hard_fail", not it["ok"]))
+    hints = sum(1 for it in items if it.get("is_hint"))
     ok_rate = round((total - failed) / total * 100) if total else 100
 
     hours = [{"hour": h, "total": 0, "ok": 0, "fail": 0} for h in range(24)]
@@ -521,17 +545,18 @@ def summarize_audit_day(
     failure_samples: list[dict[str, str]] = []
 
     for it in items:
+        hard_fail = bool(it.get("is_hard_fail", not it["ok"]))
         h = it["hour"]
         if isinstance(h, int) and 0 <= h < 24:
             hours[h]["total"] += 1
-            if it["ok"]:
-                hours[h]["ok"] += 1
-            else:
+            if hard_fail:
                 hours[h]["fail"] += 1
+            else:
+                hours[h]["ok"] += 1
 
         cat_counts[it["category"]] += 1
         tool_totals[it["tool"]] += 1
-        if not it["ok"]:
+        if hard_fail:
             tool_fails[it["tool"]] += 1
             if len(failure_samples) < 3:
                 failure_samples.append(
@@ -568,6 +593,7 @@ def summarize_audit_day(
     return {
         "total": total,
         "failed": failed,
+        "hints": hints,
         "ok_rate": ok_rate,
         "hours": hours,
         "max_hour_total": max_hour_total,
@@ -825,10 +851,19 @@ def _summarize_audit_steps(
     return " · ".join(parts) if parts else ("-" if lang == "en" else "无操作")
 
 
+def _collect_unique(steps: list[dict[str, Any]], key: str) -> list[str]:
+    return [v for v in dict.fromkeys(str(st.get(key) or "").strip() for st in steps) if v]
+
+
 def _extract_context_chips(steps: list[dict[str, Any]]) -> list[str]:
     chips: list[str] = []
     seen: set[str] = set()
     for st in steps:
+        if st.get("node"):
+            lbl = str(st["node"])
+            if lbl and lbl not in seen:
+                seen.add(lbl)
+                chips.append(lbl)
         if st.get("bundle_id"):
             lbl = _short_app_name(st["bundle_id"])
             if lbl and lbl not in seen:
@@ -960,7 +995,10 @@ def build_sessions(
                 ),
                 "step_count": len(non_ws),
                 "failed_count": fail_n,
+                "hint_count": sum(1 for st in audit_steps if st.get("is_hint")),
                 "ok_rate": wf_ok_rate,
+                "nodes": _collect_unique(audit_steps, "node"),
+                "clients": _collect_unique(audit_steps, "client"),
                 "start_epoch": created,
                 "last_epoch": last_ep,
                 "time_range": tr,
@@ -997,7 +1035,7 @@ def build_sessions(
         title = f"{agent_lbl} · #{str(latest['id'])[:8]}"
         audit_steps = sorted(job_audits.get(root_id, []), key=lambda x: x["ts_epoch"] or 0.0)
         fail_n = sum(1 for t in chain if t.get("state") in ("failed", "cancelled")) + sum(
-            1 for a in audit_steps if not a["ok"]
+            1 for a in audit_steps if a.get("is_hard_fail", not a["ok"])
         )
         total_steps = len(chain) + len(audit_steps)
         start_ep = float(chain[0].get("created_at") or 0.0) or None
@@ -1046,7 +1084,10 @@ def build_sessions(
                 "summary": latest_prompt or "-",
                 "step_count": total_steps,
                 "failed_count": fail_n,
+                "hint_count": sum(1 for a in audit_steps if a.get("is_hint")),
                 "ok_rate": job_ok_rate,
+                "nodes": _collect_unique(audit_steps, "node"),
+                "clients": _collect_unique(audit_steps, "client"),
                 "start_epoch": start_ep,
                 "last_epoch": last_ep,
                 "time_range": tr,
@@ -1071,7 +1112,8 @@ def build_sessions(
 
     for sname, raw_steps in gui_groups.items():
         steps = sorted(raw_steps, key=lambda x: x["ts_epoch"] or 0.0)
-        fail_n = sum(1 for st in steps if not st["ok"])
+        fail_n = sum(1 for st in steps if st.get("is_hard_fail", not st["ok"]))
+        hint_n = sum(1 for st in steps if st.get("is_hint"))
         start_ep = steps[0]["ts_epoch"]
         last_ep = steps[-1]["ts_epoch"]
         is_live = last_ep is not None and (now - last_ep) <= 180
@@ -1092,7 +1134,10 @@ def build_sessions(
                 "summary": _summarize_audit_steps(steps, lang, include_app=True),
                 "step_count": len(steps),
                 "failed_count": fail_n,
+                "hint_count": hint_n,
                 "ok_rate": round((len(steps) - fail_n) / len(steps) * 100) if steps else 100,
+                "nodes": _collect_unique(steps, "node"),
+                "clients": _collect_unique(steps, "client"),
                 "start_epoch": start_ep,
                 "last_epoch": last_ep,
                 "time_range": tr,
@@ -1105,6 +1150,7 @@ def build_sessions(
                     "tool": latest["tool"],
                     "summary": latest["summary"],
                     "ok": latest["ok"],
+                    "is_hint": bool(latest.get("is_hint")),
                     "error_headline": latest["error_headline"],
                     "result_snippet": "",
                 },
@@ -1119,15 +1165,23 @@ def build_sessions(
         chrono = sorted(direct_entries, key=lambda x: x["ts_epoch"] or 0.0)
         bursts: list[list[dict[str, Any]]] = [[chrono[0]]]
         for item in chrono[1:]:
-            prev_ep = bursts[-1][-1]["ts_epoch"]
+            prev_item = bursts[-1][-1]
+            prev_ep = prev_item["ts_epoch"]
             cur_ep = item["ts_epoch"]
-            if prev_ep is not None and cur_ep is not None and (cur_ep - prev_ep) >= 300:
+            same_actor = (item.get("actor"), item.get("client")) == (
+                prev_item.get("actor"),
+                prev_item.get("client"),
+            )
+            if not same_actor or (
+                prev_ep is not None and cur_ep is not None and (cur_ep - prev_ep) >= 300
+            ):
                 bursts.append([item])
             else:
                 bursts[-1].append(item)
 
         for idx, b_steps in enumerate(bursts, start=1):
-            fail_n = sum(1 for st in b_steps if not st["ok"])
+            fail_n = sum(1 for st in b_steps if st.get("is_hard_fail", not st["ok"]))
+            hint_n = sum(1 for st in b_steps if st.get("is_hint"))
             start_ep = b_steps[0]["ts_epoch"]
             last_ep = b_steps[-1]["ts_epoch"]
             is_live = last_ep is not None and (now - last_ep) <= 180
@@ -1136,20 +1190,49 @@ def build_sessions(
             start_hm = b_steps[0]["time_str"][:5] if b_steps[0]["time_str"] != "-" else f"#{idx}"
             dur_ms = sum(float(st["duration_ms"] or 0.0) for st in b_steps)
             latest = b_steps[-1]
+            b_nodes = _collect_unique(b_steps, "node")
+            b_clients = _collect_unique(b_steps, "client")
+            is_console_burst = b_steps[0].get("actor") == "console"
+            if is_console_burst:
+                s_kind = "console_admin"
+                kind_lbl = "控制台" if zh else "Console"
+                title = f"控制台操作 · {start_hm}" if zh else f"Console Actions · {start_hm}"
+            else:
+                s_kind = "direct_burst"
+                caller = b_clients[0] if b_clients else ""
+                sep = "、" if zh else ", "
+                nodes_lbl = sep.join(b_nodes[:3]) + (
+                    f" +{len(b_nodes) - 3}" if len(b_nodes) > 3 else ""
+                )
+                if caller and nodes_lbl:
+                    kind_lbl = "MCP 会话" if zh else "MCP Session"
+                    title = f"{caller} → {nodes_lbl}"
+                elif caller:
+                    kind_lbl = "MCP 会话" if zh else "MCP Session"
+                    title = f"{caller} · {start_hm}"
+                elif nodes_lbl:
+                    kind_lbl = "MCP 会话" if zh else "MCP Session"
+                    title = f"{'AI 调用' if zh else 'MCP Calls'} → {nodes_lbl}"
+                else:
+                    kind_lbl = "直连批次" if zh else "Direct Burst"
+                    title = f"直连操作 · {start_hm}" if zh else f"Direct Calls · {start_hm}"
             sessions.append(
                 {
                     "id": f"burst:{idx}",
                     "raw_id": f"burst-{idx}",
-                    "kind": "direct_burst",
-                    "kind_label": "直连批次" if zh else "Direct Burst",
-                    "title": (f"直连操作 · {start_hm}" if zh else f"Direct Calls · {start_hm}"),
+                    "kind": s_kind,
+                    "kind_label": kind_lbl,
+                    "title": title,
                     "status": status,
                     "status_raw": "live" if is_live else ("error" if fail_n else "idle"),
                     "is_live": is_live,
                     "summary": _summarize_audit_steps(b_steps, lang, include_app=False),
                     "step_count": len(b_steps),
                     "failed_count": fail_n,
+                    "hint_count": hint_n,
                     "ok_rate": round((len(b_steps) - fail_n) / len(b_steps) * 100),
+                    "nodes": b_nodes,
+                    "clients": b_clients,
                     "start_epoch": start_ep,
                     "last_epoch": last_ep,
                     "time_range": tr,
@@ -1162,6 +1245,7 @@ def build_sessions(
                         "tool": latest["tool"],
                         "summary": latest["summary"],
                         "ok": latest["ok"],
+                        "is_hint": bool(latest.get("is_hint")),
                         "error_headline": latest["error_headline"],
                         "result_snippet": "",
                     },

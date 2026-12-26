@@ -637,3 +637,139 @@ def test_render_audit_dashboard_ux_enhancements():
     assert "data-open-sid='job:job_run_1'" in html
     assert "data-tl-fail='1'" in html
 
+
+def test_render_audit_dashboard_date_nav_and_node_chips():
+    entries = [
+        {
+            "ts": "2026-12-02T14:40:00+08:00",
+            "tool": "device.info",
+            "node": "macbook",
+            "args": {"node": "macbook"},
+            "ok": True,
+            "duration_ms": 42.0,
+        }
+    ]
+    snap = _sample_snapshot(entries, audit_total=1)
+    snap["available_days"] = ["2026-12-26", "2026-12-02"]
+    html = render_audit_dashboard(snap, day="2026-12-02", show_logout=False, lang="zh")
+    assert "data-today='" in html
+    assert "aria-label='有记录日期'" in html
+    assert "?day=2026-12-02&amp;view=sessions" in html or "?day=2026-12-02&view=sessions" in html
+    assert "<a class='btn btn-sm btn-primary' href='?view=sessions'>今天</a>" in html
+    assert "macbook" in html
+    # Non-activity forms must not carry ?day=2026-12-02
+    assert "action='?day=2026-12-02'" not in html or html.count("action='?day=2026-12-02'") == 0
+
+    # Empty historical day displays clear date + Back to Today link
+    empty_snap = _sample_snapshot([], audit_total=0)
+    empty_snap["jobs"] = []
+    empty_snap["workflows"] = []
+    empty_snap["available_days"] = ["2026-12-26"]
+    empty_html = render_audit_dashboard(
+        empty_snap, day="2026-12-14", show_logout=False, lang="zh"
+    )
+    assert "2026-12-14 · " in empty_html
+    assert "回到今天" in empty_html
+    assert "href='?view=sessions'" in empty_html
+
+
+def test_agent_device_attribution_console_split_and_soft_hints(tmp_path):
+    from device_gateway.core.db import GatewayDB, resolve_client_display_name
+
+    # 1. Google custom-mcp auto-resolves to Gemini and supports custom alias override
+    google_payload = {
+        "client_name": "Google",
+        "redirect_uris": [
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abc"
+        ],
+    }
+    assert resolve_client_display_name(google_payload, "cid-1") == "Gemini"
+    db = GatewayDB(tmp_path / "gw.db")
+    try:
+        db.put_oauth("client", "cid-1", "cid-1", google_payload)
+        assert db.resolve_oauth_client_name("cid-1") == "Gemini"
+        assert db.set_oauth_client_label("cid-1", "Gemini Work") == "Gemini Work"
+        assert db.resolve_oauth_client_name("cid-1") == "Gemini Work"
+        assert db.set_oauth_client_label("cid-1", "") == "Gemini"
+    finally:
+        db.close()
+
+    # 2. Agent calls and Owner console actions split into distinct sessions; ambiguous_target is
+    # a soft hint (does not turn session red or increment failed_count)
+    entries = [
+        {
+            "ts": "2026-12-26T20:40:42+08:00",
+            "actor": "agent",
+            "client": "Gemini",
+            "node": "macmini",
+            "tool": "device.info",
+            "args": {},
+            "ok": True,
+            "duration_ms": 44.0,
+        },
+        {
+            "ts": "2026-12-26T20:40:43+08:00",
+            "actor": "agent",
+            "client": "Gemini",
+            "tool": "job.list",
+            "args": {"limit": 10},
+            "ok": False,
+            "rule": "hub_node:ambiguous_target",
+            "error": "multiple nodes are authorized for this token; specify `node` explicitly",
+            "duration_ms": 0.4,
+        },
+        {
+            "ts": "2026-12-26T20:40:55+08:00",
+            "actor": "agent",
+            "client": "Gemini",
+            "node": "macbook",
+            "tool": "device.info",
+            "args": {"node": "macbook"},
+            "ok": True,
+            "duration_ms": 120.0,
+        },
+        {
+            "ts": "2026-12-26T20:42:22+08:00",
+            "actor": "console",
+            "client": "控制台",
+            "tool": "console.oauth_client_revoke",
+            "args": {"client_name": "Google", "revoked": 2},
+            "ok": True,
+            "duration_ms": 0.0,
+        },
+    ]
+    sessions = build_sessions(entries, [], [], day="2026-12-26", lang="zh", now_epoch=1798290000.0)
+    assert len(sessions) == 2
+    by_kind = {s["kind"]: s for s in sessions}
+    assert "direct_burst" in by_kind and "console_admin" in by_kind
+
+    agent_s = by_kind["direct_burst"]
+    assert agent_s["title"] == "Gemini → macmini、macbook"
+    assert agent_s["status"] == "done"
+    assert agent_s["failed_count"] == 0
+    assert agent_s["hint_count"] == 1
+    assert agent_s["nodes"] == ["macmini", "macbook"]
+    assert agent_s["clients"] == ["Gemini"]
+
+    console_s = by_kind["console_admin"]
+    assert console_s["title"].startswith("控制台操作")
+    assert console_s["clients"] == ["控制台"]
+
+    # 3. Rendered Hub dashboard shows Hub badge, device/client filter bars, and soft hint pill
+    snap = _sample_snapshot(entries, audit_total=len(entries))
+    snap["device_label"] = "macmini"
+    snap["hub_self_name"] = "macmini"
+    snap["fleet_nodes"] = [
+        {"name": "macbook", "online": True, "effective_mode": "normal", "hub_mode": "normal"}
+    ]
+    html = render_audit_dashboard(snap, day="2026-12-26", show_logout=True, lang="zh")
+    assert "<h1>DeviceGateway</h1><span class='brand-ver'>中枢: macmini</span>" in html
+    assert "Gemini → macmini、macbook" in html
+    assert "调用方: Gemini" in html
+    assert "目标设备: macmini、macbook" in html
+    assert "参数提示" in html
+    assert "data-snode-filter='macbook'" in html
+    assert "data-sclient-filter='Gemini'" in html
+    assert "data-anode-filter='macmini'" in html
+    assert "data-aclient-filter='控制台'" in html
+

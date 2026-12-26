@@ -300,9 +300,15 @@ class AuditWriter:
 
 
 class AuditMiddleware:
-    def __init__(self, writer: AuditWriter, shell_full: bool = False):
+    def __init__(
+        self,
+        writer: AuditWriter,
+        shell_full: bool = False,
+        resolve_token_client_fn: Callable[[str], tuple[str, str]] | None = None,
+    ):
         self._writer = writer
         self._shell_full = shell_full
+        self._resolve_token_client_fn = resolve_token_client_fn
 
     async def __call__(
         self, ctx: ServerRequestContext[Any, Any], call_next: CallNext
@@ -317,6 +323,20 @@ class AuditMiddleware:
             "tool": tool,
             "args": summarize_args(tool, args, self._shell_full) if isinstance(args, dict) else {},
         }
+        tok = get_access_token()
+        if tok is not None:
+            real_cid, cname = "", ""
+            if self._resolve_token_client_fn is not None and tok.token:
+                real_cid, cname = await anyio.to_thread.run_sync(
+                    self._resolve_token_client_fn, tok.token
+                )
+            if not real_cid and tok.client_id and tok.client_id != "owner":
+                real_cid = tok.client_id
+            if real_cid:
+                entry["client_id"] = real_cid[:16]
+            entry["actor"] = "agent"
+            if cname:
+                entry["client"] = cname
         if (
             tool == "shell.exec"
             and not self._shell_full
@@ -762,6 +782,7 @@ class GatewayMCPServer(MCPServer[None]):
     ) -> types.CallToolResult | types.InputRequiredResult:
         pinned = _PINNED_NODE_CTX.get()
         if pinned is None and not self._has_fleet():
+            _TARGET_NODE_CTX.set(self._hub_self_name)
             return await self.local_call_tool(name, arguments, context)
 
         grants = self._token_grants()
@@ -1106,7 +1127,13 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
         instructions=adapters.build_gateway_instructions(cfg, _INSTRUCTIONS),
         auth=auth_settings,
         auth_server_provider=provider,
-        middleware=[AuditMiddleware(audit_writer, shell_full=cfg.logging.shellCommands)],
+        middleware=[
+            AuditMiddleware(
+                audit_writer,
+                shell_full=cfg.logging.shellCommands,
+                resolve_token_client_fn=db.resolve_oauth_client_for_token,
+            )
+        ],
         lifespan=lifespan,
     )
     node_registry.attach(server.notify_tools_changed)

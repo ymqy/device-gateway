@@ -176,7 +176,7 @@ def build_console_snapshot(
         if isinstance(e.get("args"), dict)
     } - {""}
 
-    recent_jobs = db.recent_jobs(30)
+    recent_jobs = db.recent_jobs(30 if day == today_str else 300)
     if day != today_str:
         job_by_id = {str(j["id"]): j for j in recent_jobs}
         keep_jobs: set[str] = set()
@@ -385,6 +385,8 @@ async def handle_console_action(
                 record_audit_fn,
                 {
                     "ts": now_iso(),
+                    "actor": "console",
+                    "client": "控制台",
                     "tool": "console.safety_mode_set",
                     "args": {"mode": updated},
                     "ok": True,
@@ -482,6 +484,8 @@ async def handle_console_action(
                     record_audit_fn,
                     {
                         "ts": now_iso(),
+                        "actor": "console",
+                        "client": "控制台",
                         "tool": "console.path_rule_set",
                         "args": {"path": raw_path, "access": access, "note": note},
                         "ok": False,
@@ -498,6 +502,8 @@ async def handle_console_action(
                 record_audit_fn,
                 {
                     "ts": now_iso(),
+                    "actor": "console",
+                    "client": "控制台",
                     "tool": "console.path_rule_set",
                     "args": {"path": rule.path, "access": rule.access.value, "note": rule.note},
                     "ok": True,
@@ -521,6 +527,8 @@ async def handle_console_action(
                 record_audit_fn,
                 {
                     "ts": now_iso(),
+                    "actor": "console",
+                    "client": "控制台",
                     "tool": "console.path_rule_delete",
                     "args": {"path": raw_path},
                     "ok": deleted,
@@ -546,6 +554,8 @@ async def handle_console_action(
                 record_audit_fn,
                 {
                     "ts": now_iso(),
+                    "actor": "console",
+                    "client": "控制台",
                     "tool": "console.node_mode_set",
                     "args": {"node": node_name, "hub_mode": hub_mode},
                     "ok": True,
@@ -574,6 +584,8 @@ async def handle_console_action(
                 record_audit_fn,
                 {
                     "ts": now_iso(),
+                    "actor": "console",
+                    "client": "控制台",
                     "tool": "console.node_lease_unlock",
                     "args": {"node": node_name, "lease_mode": lease_mode, "ttl_seconds": ttl},
                     "ok": True,
@@ -598,6 +610,8 @@ async def handle_console_action(
                 record_audit_fn,
                 {
                     "ts": now_iso(),
+                    "actor": "console",
+                    "client": "控制台",
                     "tool": "console.node_lease_clear",
                     "args": {"node": node_name},
                     "ok": True,
@@ -619,6 +633,8 @@ async def handle_console_action(
                 record_audit_fn,
                 {
                     "ts": now_iso(),
+                    "actor": "console",
+                    "client": "控制台",
                     "tool": "console.node_delete",
                     "args": {"node": node_name},
                     "ok": True,
@@ -626,6 +642,32 @@ async def handle_console_action(
                 },
             )
         return f"{'已移除节点' if zh else 'Removed node'}: {node_name}", ""
+
+    if action == "rename_oauth_client":
+        cid = str(get_f("client_id") or "").strip()
+        label = str(get_f("custom_label") or "").strip()
+        if not cid:
+            return "", "缺少客户端 ID。" if zh else "Missing client_id."
+        resolved = await anyio.to_thread.run_sync(db.set_oauth_client_label, cid, label)
+        if not resolved:
+            return "", "未找到该客户端记录。" if zh else "Client not found."
+        if record_audit_fn is not None:
+            await anyio.to_thread.run_sync(
+                record_audit_fn,
+                {
+                    "ts": now_iso(),
+                    "actor": "console",
+                    "client": "控制台",
+                    "tool": "console.oauth_client_rename",
+                    "args": {"client_id": cid[:16], "label": resolved},
+                    "ok": True,
+                    "duration_ms": 0.0,
+                },
+            )
+        msg = (
+            f"已更新客户端名称为 {resolved}" if zh else f"Updated client alias to {resolved}"
+        )
+        return msg, ""
 
     if action == "revoke_oauth_client":
         cid = str(get_f("client_id") or "").strip()
@@ -638,6 +680,8 @@ async def handle_console_action(
                 record_audit_fn,
                 {
                     "ts": now_iso(),
+                    "actor": "console",
+                    "client": "控制台",
                     "tool": "console.oauth_client_revoke",
                     "args": {"client_id": cid[:16], "client_name": cname, "revoked": removed},
                     "ok": True,
@@ -658,6 +702,8 @@ async def handle_console_action(
                 record_audit_fn,
                 {
                     "ts": now_iso(),
+                    "actor": "console",
+                    "client": "控制台",
                     "tool": "console.oauth_revoke_all",
                     "args": {"revoked": removed},
                     "ok": True,
@@ -818,32 +864,34 @@ def register_console_routes(
                 return HTMLResponse(login_page(lang, err), status_code=403, headers=no_index_hdrs)
             form = await request.form()
             action = str(form.get("action") or "")
-            day = _safe_day(str(form.get("day") or request.query_params.get("day") or ""))
-            q: dict[str, str] = {"day": day}
+            today_str = datetime.now().astimezone().strftime("%Y-%m-%d")
+            url_day_raw = str(request.query_params.get("day") or "").strip()
+            form_day_raw = str(form.get("day") or "").strip()
+            q: dict[str, str] = {}
             if "lang" in request.query_params:
                 q["lang"] = lang
 
+            def _redir_target(params: dict[str, str]) -> str:
+                return f"{entry_path}?{urlencode(params)}" if params else entry_path
+
             if action == "logout":
-                loc = (
-                    f"{entry_path}?lang={lang}"
-                    if "lang" in request.query_params
-                    else entry_path
-                )
-                resp = RedirectResponse(loc, status_code=303)
+                resp = RedirectResponse(_redir_target(q), status_code=303)
                 resp.delete_cookie(auth.COOKIE_NAME, path="/")
                 resp.delete_cookie(auth.COOKIE_NAME, path=audit_path)
                 return resp
 
             if not action:
+                if _DAY_RE.match(url_day_raw) and url_day_raw != today_str:
+                    q["day"] = url_day_raw
                 if provider is None:
-                    return RedirectResponse(f"{entry_path}?{urlencode(q)}", status_code=303)
+                    return RedirectResponse(_redir_target(q), status_code=303)
                 password = str(form.get("password") or "")
                 ok, status, err = await auth.verify_post_owner(request, provider, password, lang)
                 if not ok:
                     return HTMLResponse(
                         login_page(lang, err), status_code=status, headers=no_index_hdrs
                     )
-                resp = RedirectResponse(f"{entry_path}?{urlencode(q)}", status_code=303)
+                resp = RedirectResponse(_redir_target(q), status_code=303)
                 _attach_session_cookie(resp, request)
                 return resp
 
@@ -861,13 +909,21 @@ def register_console_routes(
                 node_registry=node_registry,
                 lang=lang,
             )
-            if view := str(form.get("view") or "").strip():
+            view = str(form.get("view") or "").strip()
+            if view:
                 q["view"] = view
+            cand_day = form_day_raw or url_day_raw
+            if (
+                _DAY_RE.match(cand_day)
+                and cand_day != today_str
+                and (view in ("sessions", "audit") or action == "undo_snapshot")
+            ):
+                q["day"] = cand_day
             if flash_ok:
                 q["msg"] = flash_ok
             if flash_err:
                 q["err"] = flash_err
-            return RedirectResponse(f"{entry_path}?{urlencode(q)}", status_code=303)
+            return RedirectResponse(_redir_target(q), status_code=303)
 
         if not _is_authenticated(request):
             resp = HTMLResponse(login_page(lang), headers=no_index_hdrs)

@@ -302,6 +302,16 @@ class OAuthProvider:
         entry = await self._bg(self._db.get_oauth, "ticket", ticket)
         return entry if isinstance(entry, dict) else None
 
+    async def resolve_client_name(self, client_id: str) -> str:
+        if not client_id:
+            return ""
+        return str(await self._bg(self._db.resolve_oauth_client_name, client_id))
+
+    async def set_client_label(self, client_id: str, label: str) -> str:
+        if not client_id:
+            return ""
+        return str(await self._bg(self._db.set_oauth_client_label, client_id, label))
+
     async def approve(self, ticket: str, *, extra_scopes: list[str] | None = None) -> str:
         now = time.time()
         entry, expired = await self._bg(self._db.pop_oauth, "ticket", ticket, now=now)
@@ -795,14 +805,16 @@ def register_approval_route(
 
     async def _resolve_ticket_context(
         ticket: str,
-    ) -> tuple[str | None, list[dict[str, Any]]]:
+    ) -> tuple[str | None, list[dict[str, Any]], str, str]:
         entry = await provider.peek_ticket(ticket)
         res_url = (entry.get("params") or {}).get("resource") if isinstance(entry, dict) else None
         pinned = extract_pinned_node_from_resource(res_url, secret)
+        client_id = str(entry.get("client_id") or "") if isinstance(entry, dict) else ""
+        client_label = (await provider.resolve_client_name(client_id)) if client_id else ""
         devices: list[dict[str, Any]] = []
         if list_fleet_devices_fn is not None:
             devices = await anyio.to_thread.run_sync(list_fleet_devices_fn)
-        return pinned, devices
+        return pinned, devices, client_id, client_label
 
     def page(
         lang: str,
@@ -813,6 +825,8 @@ def register_approval_route(
         devices: list[dict[str, Any]] | None = None,
         selected: dict[str, str] | None = None,
         session_unlocked: bool = False,
+        client_id: str = "",
+        client_label: str = "",
     ) -> str:
         zh = lang != "en"
         hidden = f'<input type="hidden" name="ticket" value="{escape(ticket, quote=True)}">'
@@ -864,7 +878,21 @@ def register_approval_route(
                         "Enter the Owner password or a <code>dg pair</code> code to approve."
                     )
                 )
-        extra_html = _render_fleet_scope_selector(
+        alias_lbl = (
+            "客户端备注名称（用于审计区分来源）" if zh else "Client Alias (shown in Audit logs)"
+        )
+        alias_html = (
+            "<div style='margin-bottom:12px;text-align:left'>"
+            f"<label style='display:block;font-size:12px;margin-bottom:4px;opacity:.8'>"
+            f"{escape(alias_lbl)}</label>"
+            f"<input type='text' name='client_label' value='{escape(client_label, quote=True)}' "
+            "maxlength='48' placeholder='Gemini / Claude / Antigravity' "
+            "style='width:100%;box-sizing:border-box'>"
+            "</div>"
+            if client_id
+            else ""
+        )
+        extra_html = alias_html + _render_fleet_scope_selector(
             fleet_list, pinned_node=pinned_node, selected=selected, lang=lang
         )
         badge_lbl = (
@@ -900,7 +928,7 @@ def register_approval_route(
 
         if request.method == "GET":
             ticket = request.query_params.get("ticket", "")
-            pinned_node, devices = await _resolve_ticket_context(ticket)
+            pinned_node, devices, client_id, client_label = await _resolve_ticket_context(ticket)
             resp = HTMLResponse(
                 page(
                     lang,
@@ -908,13 +936,19 @@ def register_approval_route(
                     pinned_node=pinned_node,
                     devices=devices,
                     session_unlocked=sess_ok,
+                    client_id=client_id,
+                    client_label=client_label,
                 )
             )
             return maybe_set_lang_cookie(resp, request, lang)
 
         form = await request.form()
         ticket, password = str(form.get("ticket") or ""), str(form.get("password") or "")
-        pinned_node, devices = await _resolve_ticket_context(ticket)
+        pinned_node, devices, client_id, default_client_label = await _resolve_ticket_context(
+            ticket
+        )
+        submitted_label = str(form.get("client_label") or "").strip()
+        shown_label = submitted_label or default_client_label
         selected: dict[str, str] = {}
         for k, v in form.items():
             if k.startswith("grant_"):
@@ -933,6 +967,8 @@ def register_approval_route(
                         devices=devices,
                         selected=selected,
                         session_unlocked=True,
+                        client_id=client_id,
+                        client_label=shown_label,
                     ),
                     status_code=403,
                 )
@@ -948,6 +984,8 @@ def register_approval_route(
                         devices=devices,
                         selected=selected,
                         session_unlocked=False,
+                        client_id=client_id,
+                        client_label=shown_label,
                     ),
                     status_code=status,
                 )
@@ -969,6 +1007,8 @@ def register_approval_route(
                         pinned_node=pinned_node,
                         devices=devices,
                         session_unlocked=sess_ok,
+                        client_id=client_id,
+                        client_label=shown_label,
                     ),
                     status_code=404,
                 )
@@ -998,10 +1038,15 @@ def register_approval_route(
                         devices=devices,
                         selected=selected,
                         session_unlocked=sess_ok,
+                        client_id=client_id,
+                        client_label=shown_label,
                     ),
                     status_code=400,
                 )
             extra_scopes = grants
+
+        if client_id and submitted_label:
+            await provider.set_client_label(client_id, submitted_label)
 
         try:
             redirect_url = await provider.approve(ticket, extra_scopes=extra_scopes)
@@ -1015,6 +1060,8 @@ def register_approval_route(
                     devices=devices,
                     selected=selected,
                     session_unlocked=sess_ok,
+                    client_id=client_id,
+                    client_label=shown_label,
                 ),
                 status_code=400,
             )

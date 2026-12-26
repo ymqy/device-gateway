@@ -37,10 +37,20 @@
 
   const curUrl = new URL(location.href);
   const urlView = curUrl.searchParams.get('view');
-  const hasExplicitDay = curUrl.searchParams.has('day');
+  const todayStr = root.getAttribute('data-today') || '';
+  const rawDay = curUrl.searchParams.get('day') || '';
+  const hasExplicitDay = Boolean(rawDay && rawDay !== todayStr);
+  let urlDirty = false;
+  if (rawDay && rawDay === todayStr) {
+    curUrl.searchParams.delete('day');
+    urlDirty = true;
+  }
   if (curUrl.searchParams.has('msg') || curUrl.searchParams.has('err')) {
     curUrl.searchParams.delete('msg');
     curUrl.searchParams.delete('err');
+    urlDirty = true;
+  }
+  if (urlDirty) {
     history.replaceState(null, '', curUrl.toString());
   }
   document.querySelectorAll('.flash-close').forEach((btn) => {
@@ -327,9 +337,10 @@
 
   // Audit & Session Filtering
   const state = {
-    cat: 'all', hour: null, tool: null, session: null, fold: false, sortDur: false,
+    cat: 'all', hour: null, tool: null, session: null, node: null, client: null,
+    fold: false, sortDur: false,
   };
-  const sessState = { filter: 'all', q: '' };
+  const sessState = { filter: 'all', node: 'all', client: 'all', q: '' };
   const qInput = document.getElementById('audit-q');
   const sessSearch = document.getElementById('sess-q');
   const foldBtn = document.getElementById('collapse-polls-btn');
@@ -354,6 +365,8 @@
         }
         if (parsed.sess) {
           sessState.filter = parsed.sess.filter || 'all';
+          sessState.node = parsed.sess.node || 'all';
+          sessState.client = parsed.sess.client || 'all';
           if (sessSearch && typeof parsed.sess.q === 'string') sessSearch.value = parsed.sess.q;
         }
         if (typeof parsed.scrollY === 'number') pendingScrollY = parsed.scrollY;
@@ -367,6 +380,8 @@
     state.hour = null;
     state.tool = null;
     state.session = null;
+    state.node = null;
+    state.client = null;
     state.fold = false;
     state.sortDur = false;
     filterRows();
@@ -375,6 +390,14 @@
   const syncControlStates = () => {
     document.querySelectorAll('[data-af]').forEach((b) => {
       b.classList.toggle('active', b.getAttribute('data-af') === state.cat);
+    });
+    document.querySelectorAll('[data-anode-filter]').forEach((b) => {
+      const v = b.getAttribute('data-anode-filter') || 'all';
+      b.classList.toggle('active', (state.node === null && v === 'all') || v === state.node);
+    });
+    document.querySelectorAll('[data-aclient-filter]').forEach((b) => {
+      const v = b.getAttribute('data-aclient-filter') || 'all';
+      b.classList.toggle('active', (state.client === null && v === 'all') || v === state.client);
     });
     document.querySelectorAll('[data-ahour]').forEach((b) => {
       const match = state.hour !== null && b.getAttribute('data-ahour') === state.hour;
@@ -403,6 +426,12 @@
       btn.addEventListener('click', onClear);
       activeBox.appendChild(btn);
     };
+    if (state.node !== null) {
+      addPill(`${isZh ? '设备' : 'Device'}: ${state.node}`, () => { state.node = null; filterRows(); });
+    }
+    if (state.client !== null) {
+      addPill(`${isZh ? '来源' : 'Caller'}: ${state.client}`, () => { state.client = null; filterRows(); });
+    }
     if (state.hour !== null) {
       const h = state.hour.padStart(2, '0');
       addPill(`${isZh ? '时段' : 'Hour'} ${h}:00`, () => { state.hour = null; filterRows(); });
@@ -480,6 +509,8 @@
       const rowCat = row.getAttribute('data-cat') || '';
       const rowHour = row.getAttribute('data-hour') || '';
       const rowSess = row.getAttribute('data-session') || '';
+      const rowNode = row.getAttribute('data-node') || '';
+      const rowClient = row.getAttribute('data-client') || '';
       const ok = row.getAttribute('data-ok') === '1';
       const txt = row.textContent.toLowerCase();
 
@@ -492,8 +523,10 @@
       const matchHour = state.hour === null || rowHour === state.hour;
       const matchTool = state.tool === null || rawTool === state.tool;
       const matchSess = state.session === null || rowSess === state.session;
+      const matchNode = state.node === null || rowNode === state.node;
+      const matchClient = state.client === null || rowClient === state.client;
       const matchQ = !q || txt.includes(q);
-      const show = matchCat && matchHour && matchTool && matchSess && matchQ;
+      const show = matchCat && matchHour && matchTool && matchSess && matchNode && matchClient && matchQ;
 
       if (!show) {
         row.classList.add('hide');
@@ -521,7 +554,9 @@
 
     const hasFilter = Boolean(
       q || state.cat !== 'all' || state.hour !== null ||
-      state.tool !== null || state.session !== null || state.fold || state.sortDur
+      state.tool !== null || state.session !== null ||
+      state.node !== null || state.client !== null ||
+      state.fold || state.sortDur
     );
     document.querySelectorAll('tr.gap-row').forEach((g) => g.classList.toggle('hide', hasFilter));
     if (emptyRow) emptyRow.classList.toggle('hide', !(rows.length > 0 && visibleCount === 0));
@@ -566,6 +601,34 @@
     btn.addEventListener('click', () => {
       const s = btn.getAttribute('data-asession');
       state.session = state.session === s ? null : s;
+      filterRows();
+    });
+  });
+  document.querySelectorAll('[data-anode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const n = btn.getAttribute('data-anode');
+      state.node = state.node === n ? null : n;
+      filterRows();
+    });
+  });
+  document.querySelectorAll('[data-anode-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const v = btn.getAttribute('data-anode-filter') || 'all';
+      state.node = v === 'all' ? null : v;
+      filterRows();
+    });
+  });
+  document.querySelectorAll('[data-aclient]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const c = btn.getAttribute('data-aclient');
+      state.client = state.client === c ? null : c;
+      filterRows();
+    });
+  });
+  document.querySelectorAll('[data-aclient-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const v = btn.getAttribute('data-aclient-filter') || 'all';
+      state.client = v === 'all' ? null : v;
       filterRows();
     });
   });
@@ -664,19 +727,29 @@
     document.querySelectorAll('[data-sf]').forEach((b) => {
       b.classList.toggle('active', b.getAttribute('data-sf') === sessState.filter);
     });
+    document.querySelectorAll('[data-snode-filter]').forEach((b) => {
+      b.classList.toggle('active', b.getAttribute('data-snode-filter') === sessState.node);
+    });
+    document.querySelectorAll('[data-sclient-filter]').forEach((b) => {
+      b.classList.toggle('active', b.getAttribute('data-sclient-filter') === sessState.client);
+    });
     let firstVisibleSid = null;
     let activeStillVisible = false;
     const curSid = sessionStorage.getItem(sidKey);
     document.querySelectorAll('.sess-card[data-sid]').forEach((card) => {
       const kind = card.getAttribute('data-skind') || '';
       const st = card.getAttribute('data-sstatus') || '';
+      const snodes = card.getAttribute('data-snodes') || '';
+      const sclients = card.getAttribute('data-sclients') || '';
       const txt = (card.getAttribute('data-stext') || card.textContent || '').toLowerCase();
       let okKind = true;
       if (sessState.filter === 'active') okKind = st === 'active';
       else if (sessState.filter === 'error') okKind = st === 'error';
       else if (sessState.filter !== 'all') okKind = kind === sessState.filter;
+      const okNode = sessState.node === 'all' || snodes.includes(`|${sessState.node}|`);
+      const okClient = sessState.client === 'all' || sclients.includes(`|${sessState.client}|`);
       const okQ = !q || txt.includes(q);
-      const show = okKind && okQ;
+      const show = okKind && okNode && okClient && okQ;
       card.classList.toggle('hide', !show);
       if (show) {
         const sid = card.getAttribute('data-sid');
@@ -696,6 +769,18 @@
       filterSessions();
     });
   });
+  document.querySelectorAll('[data-snode-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      sessState.node = btn.getAttribute('data-snode-filter') || 'all';
+      filterSessions();
+    });
+  });
+  document.querySelectorAll('[data-sclient-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      sessState.client = btn.getAttribute('data-sclient-filter') || 'all';
+      filterSessions();
+    });
+  });
   sessSearch?.addEventListener('input', filterSessions);
 
   document.querySelectorAll('[data-open-sid]').forEach((el) => {
@@ -705,6 +790,8 @@
       e.preventDefault();
       setView('sessions');
       sessState.filter = 'all';
+      sessState.node = 'all';
+      sessState.client = 'all';
       if (sessSearch) sessSearch.value = '';
       filterSessions();
       selectSession(targetSid);
