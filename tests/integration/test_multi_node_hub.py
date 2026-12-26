@@ -1,0 +1,491 @@
+"""End-to-end integration tests for Unified-Domain Hub, `dg join`, 3-Layer Isolation, & systemd."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import json
+import os
+import re
+import secrets
+import time
+import urllib.parse
+from collections.abc import AsyncIterator
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx2 as httpx
+import pytest
+from click.testing import CliRunner
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+from device_gateway.cli import service
+from device_gateway.cli.main import main
+from helpers import (
+    FAKE_MCP_SERVER,
+    PASSWORD,
+    SECRET,
+    call_tool_json,
+    oauth_register,
+    oauth_token,
+    running_gateway,
+)
+
+_TINY_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+)
+
+FAKE_SYSTEMCTL = """#!/bin/sh
+echo "systemctl $*" >> "$SYSTEMCTL_LOG"
+exit 0
+"""
+
+
+def _invoke_with_home(home: Path, args: list[str], *, input_text: str | None = None):
+    prev = os.environ.get("DG_HOME")
+    os.environ["DG_HOME"] = str(home)
+    try:
+        return CliRunner().invoke(main, args, input=input_text)
+    finally:
+        if prev is None:
+            os.environ.pop("DG_HOME", None)
+        else:
+            os.environ["DG_HOME"] = prev
+
+
+def _authorize_for_resource(
+    client: httpx.Client, client_id: str, resource_url: str
+) -> tuple[str, str]:
+    verifier = secrets.token_urlsafe(48)
+    digest = hashlib.sha256(verifier.encode()).digest()
+    challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+    r = client.get(
+        "/authorize",
+        params={
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": "https://gemini.example/cb",
+            "state": "st-fleet",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "resource": resource_url,
+        },
+        follow_redirects=False,
+    )
+    assert r.status_code == 302, r.text
+    loc = r.headers["location"]
+    ticket = urllib.parse.parse_qs(urllib.parse.urlparse(loc).query)["ticket"][0]
+    return ticket, verifier
+
+
+def _issue_scoped_token(
+    client: httpx.Client,
+    *,
+    resource_url: str,
+    grants: dict[str, str],
+    password: str = PASSWORD,
+) -> tuple[dict, str]:
+    cid = oauth_register(client)
+    ticket, verifier = _authorize_for_resource(client, cid, resource_url)
+    form_data = {"ticket": ticket, "password": password}
+    for dev, mode in grants.items():
+        form_data[f"grant_{dev}"] = mode
+    r = client.post(f"/{SECRET}/approve", data=form_data, follow_redirects=False)
+    assert r.status_code == 302, r.text
+    code = urllib.parse.parse_qs(urllib.parse.urlparse(r.headers["location"]).query)["code"][0]
+    return oauth_token(client, cid, code, verifier), cid
+
+
+@contextlib.asynccontextmanager
+async def _mcp_at_url(url: str, token: str) -> AsyncIterator[ClientSession]:
+    headers = {"Authorization": f"Bearer {token}"}
+    async with (
+        httpx.AsyncClient(headers=headers, timeout=30) as client,
+        streamable_http_client(url, http_client=client) as (read, write),
+        ClientSession(read, write) as session,
+    ):
+        await session.initialize()
+        yield session
+
+
+def _wait_nodes_online(
+    hub: SimpleNamespace,
+    expected: set[str],
+    *,
+    min_tools: dict[str, int] | None = None,
+    timeout: float = 20.0,
+) -> None:
+    deadline = time.time() + timeout
+    reqs = min_tools or {}
+    while time.time() < deadline:
+        res = _invoke_with_home(hub.home, ["node", "list", "--json"])
+        if res.exit_code == 0:
+            rows = {r["name"]: r for r in json.loads(res.output)}
+            online = {n for n, r in rows.items() if r.get("online")}
+            if expected <= online and all(
+                int(rows[n].get("tool_count") or 0) >= cnt for n, cnt in reqs.items()
+            ):
+                return
+        time.sleep(0.25)
+    raise AssertionError(f"nodes {expected} did not come online on Hub within {timeout}s")
+
+
+async def test_dg_join_and_three_layer_isolation_e2e(tmp_path: Path) -> None:
+    hub_home = tmp_path / "hub_home"
+    rw_home = tmp_path / "worker_rw_home"
+    ro_home = tmp_path / "worker_ro_home"
+    rw_workspace = tmp_path / "rw_workspace"
+    ro_workspace = tmp_path / "ro_workspace"
+    rw_workspace.mkdir()
+    ro_workspace.mkdir()
+    (ro_workspace / "readme.txt").write_text("hello from ro node\n", encoding="utf-8")
+
+    with running_gateway(hub_home, config_extra={"deviceName": "hub-mini"}) as hub:
+        # 1. Issue single-use enrollment tokens on Hub and run `dg join` for two workers.
+        tok_rw_out = _invoke_with_home(
+            hub_home, ["node", "token", "--name", "worker-rw", "--mode", "normal"]
+        )
+        assert tok_rw_out.exit_code == 0, tok_rw_out.output
+        code_rw = re.search(r"enrollment code:\s+([A-Z0-9-]+)", tok_rw_out.output).group(1)
+
+        tok_ro_out = _invoke_with_home(
+            hub_home, ["node", "token", "--name", "worker-ro", "--mode", "normal"]
+        )
+        assert tok_ro_out.exit_code == 0, tok_ro_out.output
+        code_ro = re.search(r"enrollment code:\s+([A-Z0-9-]+)", tok_ro_out.output).group(1)
+
+        join_rw = _invoke_with_home(
+            rw_home,
+            [
+                "join",
+                f"{hub.base}/{SECRET}",
+                "--name",
+                "worker-rw",
+                "--token",
+                code_rw,
+                "--max-mode",
+                "normal",
+            ],
+        )
+        assert join_rw.exit_code == 0, join_rw.output
+        assert ((rw_home / "config.jsonc").stat().st_mode & 0o777) == 0o600
+        # Replay of single-use enrollment code must fail.
+        replay = _invoke_with_home(
+            tmp_path / "replay_home",
+            ["join", f"{hub.base}/{SECRET}", "--name", "worker-rw", "--token", code_rw],
+        )
+        assert replay.exit_code != 0
+
+        join_ro = _invoke_with_home(
+            ro_home,
+            [
+                "join",
+                f"{hub.base}/{SECRET}",
+                "--name",
+                "worker-ro",
+                "--token-stdin",
+                "--max-mode",
+                "read_only",
+            ],
+            input_text=code_ro + "\n",
+        )
+        assert join_ro.exit_code == 0, join_ro.output
+
+        rw_cfg = json.loads((rw_home / "config.jsonc").read_text(encoding="utf-8"))
+        ro_cfg = json.loads((ro_home / "config.jsonc").read_text(encoding="utf-8"))
+
+        # Stage a local screenshot on worker-rw to test Hub shot relay over WebSocket.
+        (rw_home / "shots").mkdir(parents=True, exist_ok=True)
+        (rw_home / "shots" / "remote.png").write_bytes(_TINY_PNG)
+
+        rw_extra = {
+            "deviceName": "worker-rw",
+            "roots": [str(rw_workspace)],
+            "hub": rw_cfg["hub"],
+            "mounts": {
+                "fake": {
+                    "command": os.sys.executable,
+                    "args": [str(FAKE_MCP_SERVER)],
+                    "tools": ["alpha"],
+                    "readOnlyTools": ["alpha"],
+                }
+            },
+        }
+        ro_extra = {
+            "deviceName": "worker-ro",
+            "roots": [str(ro_workspace)],
+            "hub": ro_cfg["hub"],
+            "mounts": {},
+        }
+
+        with (
+            running_gateway(rw_home, config_extra=rw_extra),
+            running_gateway(ro_home, config_extra=ro_extra),
+        ):
+            _wait_nodes_online(
+                hub, {"worker-rw", "worker-ro"}, min_tools={"worker-rw": 22}
+            )
+
+            # Remote screenshot relay works over WebSocket without worker inbound exposure.
+            shot_resp = httpx.get(
+                f"{hub.base}/{SECRET}/nodes/worker-rw/shots/remote.png", timeout=10.0
+            )
+            assert shot_resp.status_code == 200
+            assert shot_resp.headers["content-type"] == "image/png"
+            assert shot_resp.content == _TINY_PNG
+
+            with httpx.Client(base_url=hub.base, timeout=15.0) as http:
+                # RFC 9728 Protected Resource Metadata for per-node isolated endpoint.
+                prm = http.get(
+                    f"/.well-known/oauth-protected-resource/{SECRET}/nodes/worker-rw/mcp"
+                )
+                assert prm.status_code == 200
+                assert prm.json()["resource"] == f"{hub.base}/{SECRET}/nodes/worker-rw/mcp"
+
+                # --- Layer 1A: Per-Node Physical Isolated Endpoint ---
+                iso_url = f"{hub.base}/{SECRET}/nodes/worker-rw/mcp"
+                tok_iso, _ = _issue_scoped_token(
+                    http, resource_url=iso_url, grants={"worker-rw": "normal"}
+                )
+                async with _mcp_at_url(iso_url, tok_iso["access_token"]) as sess:
+                    listed = await sess.list_tools()
+                    names = {t.name for t in listed.tools}
+                    assert "fake.alpha" in names
+                    assert all(
+                        "node" not in (t.input_schema.get("properties") or {})
+                        for t in listed.tools
+                    )
+                    dev_info = await call_tool_json(sess, "device.info", {})
+                    assert dev_info["deviceName"] == "worker-rw"
+
+                    alpha_res = await call_tool_json(
+                        sess, "fake.alpha", {"text": "via-hub-ws"}
+                    )
+                    assert alpha_res["ok"] is True
+                    assert alpha_res["echo"] == "via-hub-ws"
+
+                    target_file = rw_workspace / "from_hub.txt"
+                    w_res = await call_tool_json(
+                        sess,
+                        "fs.write",
+                        {"path": str(target_file), "content": "isolated-ok\n"},
+                    )
+                    assert w_res["ok"] is True
+                    assert target_file.read_text(encoding="utf-8") == "isolated-ok\n"
+
+                # Isolated token for worker-rw CANNOT list or call hub-mini or worker-ro!
+                hub_iso_url = f"{hub.base}/{SECRET}/nodes/hub-mini/mcp"
+                async with _mcp_at_url(hub_iso_url, tok_iso["access_token"]) as sess_denied:
+                    denied_tools = await sess_denied.list_tools()
+                    assert denied_tools.tools == []
+                    denied_call = await call_tool_json(sess_denied, "device.info", {})
+                    assert denied_call["ok"] is False
+                    assert denied_call["rule"] == "oauth_scope:node_denied"
+
+                # --- Layer 1B: Root Endpoint Deny-by-Default OAuth Matrix ---
+                root_url = f"{hub.base}/{SECRET}/mcp"
+                cid_matrix = oauth_register(http)
+                ticket_m, verifier_m = _authorize_for_resource(http, cid_matrix, root_url)
+                # Submitting 0 granted devices rejects without consuming ticket.
+                deny_default = http.post(
+                    f"/{SECRET}/approve",
+                    data={"ticket": ticket_m, "password": PASSWORD},
+                    follow_redirects=False,
+                )
+                assert deny_default.status_code == 400
+                # Now grant ONLY worker-rw=read_only on that same unconsumed ticket.
+                ok_approve = http.post(
+                    f"/{SECRET}/approve",
+                    data={
+                        "ticket": ticket_m,
+                        "password": PASSWORD,
+                        "grant_hub-mini": "none",
+                        "grant_worker-rw": "read_only",
+                        "grant_worker-ro": "none",
+                    },
+                    follow_redirects=False,
+                )
+                assert ok_approve.status_code == 302
+                code_m = urllib.parse.parse_qs(
+                    urllib.parse.urlparse(ok_approve.headers["location"]).query
+                )["code"][0]
+                tok_ro_grant = oauth_token(http, cid_matrix, code_m, verifier_m)
+
+                # Refresh token escalation attempt must be rejected (HTTP 400 invalid_scope)!
+                esc_resp = http.post(
+                    "/token",
+                    data={
+                        "grant_type": "refresh_token",
+                        "refresh_token": tok_ro_grant["refresh_token"],
+                        "client_id": cid_matrix,
+                        "scope": "dg_node:hub-mini:normal dg_node:worker-rw:normal",
+                    },
+                )
+                assert esc_resp.status_code == 400
+
+                # Normal refresh preserves the Owner-bound `worker-rw:read_only` scope ceiling.
+                ref_resp = http.post(
+                    "/token",
+                    data={
+                        "grant_type": "refresh_token",
+                        "refresh_token": tok_ro_grant["refresh_token"],
+                        "client_id": cid_matrix,
+                    },
+                )
+                assert ref_resp.status_code == 200
+                refreshed_tok = ref_resp.json()["access_token"]
+
+                async with _mcp_at_url(root_url, refreshed_tok) as sess_ro:
+                    info_ro = await call_tool_json(sess_ro, "device.info", {})
+                    assert info_ro["deviceName"] == "worker-rw"
+                    assert [n["name"] for n in info_ro["fleetNodes"]] == ["worker-rw"]
+
+                    # Read succeeds; write & cross-node call are denied!
+                    rd = await call_tool_json(
+                        sess_ro, "fs.read", {"path": str(rw_workspace / "from_hub.txt")}
+                    )
+                    assert rd["ok"] is True and "isolated-ok" in rd["content"]
+
+                    wr_blocked = await call_tool_json(
+                        sess_ro,
+                        "fs.write",
+                        {"path": str(rw_workspace / "nope.txt"), "content": "x"},
+                    )
+                    assert wr_blocked["ok"] is False
+                    assert wr_blocked["rule"] == "oauth_scope:read_only"
+
+                    cross_blocked = await call_tool_json(
+                        sess_ro, "device.info", {"node": "hub-mini"}
+                    )
+                    assert cross_blocked["ok"] is False
+                    assert cross_blocked["rule"] == "oauth_scope:node_denied"
+
+                # --- Layer 2: Node-Local Sovereignty (`--max-mode read_only` & local `dg mode`) ---
+                tok_for_worker_ro, _ = _issue_scoped_token(
+                    http,
+                    resource_url=f"{hub.base}/{SECRET}/nodes/worker-ro/mcp",
+                    grants={"worker-ro": "normal"},
+                )
+                async with _mcp_at_url(
+                    f"{hub.base}/{SECRET}/nodes/worker-ro/mcp",
+                    tok_for_worker_ro["access_token"],
+                ) as sess_sov:
+                    ro_read = await call_tool_json(
+                        sess_sov, "fs.read", {"path": str(ro_workspace / "readme.txt")}
+                    )
+                    assert ro_read["ok"] is True
+                    # Even with Hub=normal and OAuth=normal, worker-ro rejects writes locally.
+                    sov_write = await call_tool_json(
+                        sess_sov,
+                        "fs.write",
+                        {"path": str(ro_workspace / "hack.txt"), "content": "no"},
+                    )
+                    assert sov_write["ok"] is False
+                    assert sov_write["rule"] == "node_local:max_mode_read_only"
+                    assert not (ro_workspace / "hack.txt").exists()
+
+                # Local `dg mode paused` on worker-rw overrides Hub and blocks immediately.
+                assert _invoke_with_home(rw_home, ["mode", "paused"]).exit_code == 0
+                async with _mcp_at_url(iso_url, tok_iso["access_token"]) as sess:
+                    paused_res = await call_tool_json(sess, "device.info", {})
+                    assert paused_res["ok"] is False
+                    assert paused_res["rule"] == "node_local:paused"
+                assert _invoke_with_home(rw_home, ["mode", "normal"]).exit_code == 0
+
+                # --- Layer 3: Hub `locked` Mode & Time-Bounded Unlock Lease ---
+                assert _invoke_with_home(hub_home, ["node", "lock", "worker-rw"]).exit_code == 0
+                async with _mcp_at_url(iso_url, tok_iso["access_token"]) as sess:
+                    locked_res = await call_tool_json(sess, "device.info", {})
+                    assert locked_res["ok"] is False
+                    assert locked_res["rule"] == "hub_node:locked"
+
+                    assert (
+                        _invoke_with_home(
+                            hub_home, ["node", "unlock", "worker-rw", "--ttl", "15m"]
+                        ).exit_code
+                        == 0
+                    )
+                    unlocked_res = await call_tool_json(sess, "device.info", {})
+                    assert unlocked_res["ok"] is True
+                    assert unlocked_res["deviceName"] == "worker-rw"
+
+                    assert (
+                        _invoke_with_home(
+                            hub_home, ["node", "unlock", "worker-rw", "--revoke"]
+                        ).exit_code
+                        == 0
+                    )
+                    relocked_res = await call_tool_json(sess, "device.info", {})
+                    assert relocked_res["ok"] is False
+                    assert relocked_res["rule"] == "hub_node:locked"
+
+
+def test_linux_systemd_user_lifecycle_unit(
+    dg_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in (
+        ("systemctl", FAKE_SYSTEMCTL),
+        ("cloudflared", "#!/bin/sh\nexit 0\n"),
+    ):
+        f = bin_dir / name
+        f.write_text(body, encoding="utf-8")
+        f.chmod(0o755)
+    home_dir = tmp_path / "linux_home"
+    home_dir.mkdir()
+    ctl_log = tmp_path / "systemctl.log"
+
+    monkeypatch.setattr(os.sys, "platform", "linux")
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home_dir / ".config"))
+    monkeypatch.setenv("SYSTEMCTL_LOG", str(ctl_log))
+    monkeypatch.setenv("PATH", str(bin_dir))
+
+    fake_tok = base64.b64encode(
+        json.dumps({"t": "11111111-2222-3333-4444-555555555555"}).encode()
+    ).decode()
+    init_res = CliRunner().invoke(
+        main,
+        ["init", "--domain", "hub.example.com", "--token-stdin"],
+        input=fake_tok + "\n",
+    )
+    assert init_res.exit_code == 0, init_res.output
+
+    doc_res = CliRunner().invoke(main, ["doctor"])
+    assert doc_res.exit_code == 0, doc_res.output
+    assert "snapshot trash vault" in doc_res.output
+
+    up_res = CliRunner().invoke(main, ["up"])
+    assert up_res.exit_code == 0, up_res.output
+    gw_unit = service.systemd_unit_path()
+    tn_unit = service.systemd_tunnel_unit_path()
+    assert gw_unit.is_file() and tn_unit.is_file()
+    assert 'Environment="TUNNEL_TOKEN_FILE=' in tn_unit.read_text(encoding="utf-8")
+    assert fake_tok not in tn_unit.read_text(encoding="utf-8")
+
+    assert CliRunner().invoke(main, ["restart"]).exit_code == 0
+    assert CliRunner().invoke(main, ["down"]).exit_code == 0
+
+    # When switched to joined worker mode, `dg up` automatically retires `dg-tunnel.service`.
+    cfg_data = json.loads((dg_home / "config.jsonc").read_text(encoding="utf-8"))
+    cfg_data["hub"] = {
+        "url": "https://hub.example.com",
+        "pathSecret": "secret123",
+        "nodeName": "linux-vps",
+        "nodeToken": "t" * 32,
+        "maxMode": "read_only",
+    }
+    (dg_home / "config.jsonc").write_text(json.dumps(cfg_data), encoding="utf-8")
+    up_worker = CliRunner().invoke(main, ["up"])
+    assert up_worker.exit_code == 0, up_worker.output
+    assert not tn_unit.exists()
+    assert "retired local tunnel daemon" in up_worker.output
+
+    assert CliRunner().invoke(main, ["uninstall"]).exit_code == 0
+    assert not gw_unit.exists()
+    calls = ctl_log.read_text(encoding="utf-8")
+    assert "systemctl --user daemon-reload" in calls
+    assert "systemctl --user enable --now device-gateway.service" in calls
