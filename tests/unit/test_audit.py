@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from device_gateway.server.audit import (
+from device_gateway.server import (
     AuditMiddleware,
     AuditWriter,
     inspect_tool_result,

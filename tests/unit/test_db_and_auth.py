@@ -10,7 +10,7 @@ from mcp.server.auth.provider import AccessToken, AuthorizationParams, RefreshTo
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from pydantic import AnyUrl
 
-from device_gateway.auth.provider import (
+from device_gateway.auth import (
     ApproveError,
     OAuthProvider,
     RateLimiter,

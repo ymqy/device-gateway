@@ -21,7 +21,7 @@ import httpx2 as httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from device_gateway.auth.provider import write_auth_file
+from device_gateway.auth import write_auth_file
 
 SECRET = "ittestsecret"
 PASSWORD = "test-owner-pw"

@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from device_gateway.core.config import Config
-from device_gateway.tools.shell import MAX_OUTPUT_BYTES, run_shell
+from device_gateway.tools.system import MAX_OUTPUT_BYTES, run_shell
 
 CFG = Config()
 

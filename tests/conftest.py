@@ -12,8 +12,11 @@ def dg_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "dg-home"
     home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("DG_HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("DG_CONFIG", raising=False)
     monkeypatch.delenv("DG_AUTH", raising=False)
+    monkeypatch.delenv("DG_LABEL", raising=False)
+    monkeypatch.delenv("DG_TUNNEL_LABEL", raising=False)
     return home
 
 

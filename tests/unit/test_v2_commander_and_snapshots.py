@@ -10,13 +10,14 @@ from pathlib import Path
 from click.testing import CliRunner
 
 from device_gateway.cli.main import main
-from device_gateway.core import paths
+from device_gateway.core import config as paths
 from device_gateway.core.config import Config, PolicyConfig
 from device_gateway.core.db import GatewayDB
-from device_gateway.guard import fs_guard, shell_policy
+from device_gateway.guard import paths as fs_guard
+from device_gateway.guard import shell as shell_policy
 from device_gateway.guard.snapshots import SnapshotStore
+from device_gateway.orchestration.adapters import build_gateway_instructions, list_skills
 from device_gateway.orchestration.jobs import JobManager
-from device_gateway.orchestration.profiles import build_gateway_instructions, list_skills
 from device_gateway.tools import fs
 from helpers import git_init_repo
 
@@ -362,12 +363,12 @@ def test_four_zone_green_git_posix_rm_symlinks_and_fallback_vault(
 async def test_native_read_only_tool_annotations_explicitly_non_destructive(dg_home: Path):
     from mcp.types import ToolAnnotations
 
+    from device_gateway import mounts as mounts_mod
     from device_gateway.guard.snapshots import SnapshotStore
-    from device_gateway.mounts.manager import MountManager
-    from device_gateway.orchestration import jobs, profiles, workflows
-    from device_gateway.server.mcp import GatewayMCPServer
-    from device_gateway.tools import device, shell
-    from device_gateway.tools import mounts as mounts_tool
+    from device_gateway.mounts import MountManager
+    from device_gateway.orchestration import adapters, jobs, workflows
+    from device_gateway.server import GatewayMCPServer
+    from device_gateway.tools import system as sys_tools
 
     paths.ensure_dirs()
     cfg = Config()
@@ -376,13 +377,12 @@ async def test_native_read_only_tool_annotations_explicitly_non_destructive(dg_h
         snapshots = SnapshotStore(db)
         mounts = MountManager(cfg)
         server = GatewayMCPServer(mounts=mounts, name="test-gw")
-        device.register(server, cfg, mounts)
-        shell.register(server, cfg)
+        sys_tools.register(server, cfg, mounts, db=db)
         fs.register(server, cfg, snapshots=snapshots)
-        mounts_tool.register(server, mounts)
+        mounts_mod.register(server, mounts)
         jm = jobs.register(server, cfg, db=db)
-        profiles.register(server, cfg, jm)
-        wm = workflows.register(server, cfg, db, jm)
+        adapters.register_skills(server, cfg, jm)
+        wm = workflows.register(server, cfg, db, jm, mounts=mounts, snapshots=snapshots)
 
         try:
             tools = await server.list_tools()

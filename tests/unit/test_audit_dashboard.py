@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from device_gateway.auth.audit_format import (
+from device_gateway.console.presenter import (
     build_capability_domains,
     build_sessions,
     clean_prompt_preview,
@@ -12,7 +12,7 @@ from device_gateway.auth.audit_format import (
     format_duration_ms,
     summarize_audit_day,
 )
-from device_gateway.auth.dashboard import render_audit_dashboard
+from device_gateway.console.renderer import render_audit_dashboard
 from device_gateway.core.db import GatewayDB
 
 

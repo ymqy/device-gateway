@@ -15,8 +15,8 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
-from device_gateway.auth.provider import verify_password
-from device_gateway.cli import launchd
+from device_gateway.auth import verify_password
+from device_gateway.cli import service as launchd
 from device_gateway.cli.main import main
 from device_gateway.core.config import load_config
 from helpers import DEVICE, FAKE_MCP_SERVER, SECRET, free_port, running_gateway
@@ -106,31 +106,19 @@ def test_launchd_render_install_and_uninstall(dg_home, fake_env, monkeypatch):
     assert CliRunner().invoke(main, ["install-launchd"]).exit_code != 0
 
 
-def test_ensure_app_bundle_preserves_signed_menubar_bundle(dg_home, fake_env, monkeypatch):
+def test_ensure_app_bundle_replaces_legacy_menubar_bundle_with_c_wrapper(
+    dg_home, fake_env, monkeypatch
+):
     monkeypatch.delenv("DG_BIN", raising=False)
     launchd.ensure_app_bundle()
     gw_dir = launchd.app_bundle_path() / "Contents" / "Resources" / "gateway"
     gw_dir.mkdir(parents=True, exist_ok=True)
     (gw_dir / "pyproject.toml").write_text('[project]\nname = "device-gateway"\n', encoding="utf-8")
-    # Re-sign bundle cleanly after adding Contents/Resources/gateway/pyproject.toml
-    subprocess.run(  # noqa: S603
-        [
-            "/usr/bin/codesign",
-            "--force",
-            "--sign",
-            "-",
-            "--identifier",
-            launchd.LABEL,
-            str(launchd.app_bundle_path()),
-        ],
-        check=True,
-        capture_output=True,
-    )
-    mtime_before = launchd.app_executable_path().stat().st_mtime_ns
     launchd.ensure_app_bundle()
-    assert launchd.app_executable_path().stat().st_mtime_ns == mtime_before
+    assert not gw_dir.exists()
     pl = launchd.render_plist(port=7799)
-    assert pl["ProgramArguments"] == [str(launchd.app_executable_path()), "--port", "7799"]
+    assert pl["ProgramArguments"][0] == str(launchd.app_executable_path())
+    assert pl["ProgramArguments"][2:] == ["serve", "--port", "7799"]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS only")
@@ -144,7 +132,7 @@ def test_app_wrapper_owns_child_tcc_responsibility_and_forwards_sigterm(dg_home,
         [
             sys.executable,
             "-m",
-            "device_gateway.mounts.disclaim",
+            "device_gateway.mounts",
             str(launchd.app_executable_path()),
             sys.executable,
             "-c",

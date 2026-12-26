@@ -9,6 +9,7 @@ import time
 import httpx2 as httpx
 import pytest
 
+from device_gateway import __version__
 from helpers import (
     DEVICE,
     PASSWORD,
@@ -30,7 +31,11 @@ PNG = bytes.fromhex(
 
 def test_healthz_status_and_discovery(dg_home):
     with running_gateway(dg_home) as gw, httpx.Client(base_url=gw.base) as c:
-        assert c.get("/healthz").json() == {"ok": True, "deviceName": DEVICE, "version": "0.1.0"}
+        assert c.get("/healthz").json() == {
+            "ok": True,
+            "deviceName": DEVICE,
+            "version": __version__,
+        }
 
         st = c.get(f"/{SECRET}/status")
         assert st.status_code == 200

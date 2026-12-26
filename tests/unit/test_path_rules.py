@@ -8,11 +8,11 @@ from pathlib import Path
 import httpx2 as httpx
 import pytest
 
-from device_gateway.auth.audit_format import format_audit_entry
-from device_gateway.core import paths
+from device_gateway.console.presenter import format_audit_entry
+from device_gateway.core import config as paths
 from device_gateway.core.config import Config
 from device_gateway.core.db import GatewayDB
-from device_gateway.guard import fs_guard
+from device_gateway.guard import paths as fs_guard
 from device_gateway.orchestration.jobs import JobManager
 from device_gateway.orchestration.workflows import WorkflowManager
 from device_gateway.tools import fs

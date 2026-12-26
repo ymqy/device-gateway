@@ -283,7 +283,7 @@ def test_list_recursive_depth_skips_caches_and_secrets(tmp_path, dg_home, monkey
 
 
 def test_audit_summary_for_new_fs_params():
-    from device_gateway.auth.audit_format import format_audit_entry
+    from device_gateway.console.presenter import format_audit_entry
 
     r_lines = format_audit_entry(
         {

@@ -1,92 +1,86 @@
 # DeviceGateway
 
-Expose your Mac to Gemini (Web & Desktop "Cloud MCP") as one custom app = one
-device: shell, surgical file tools, GUI (`LCU`), local coding agents
-(`codex` / `opencode` / `claude` with Markdown profiles, session resume, git
-worktrees, fan-in waits, and resumable AST-sandboxed workflows), skills, and
-declaratively mounted stdio MCP servers — behind OAuth 2.1 + DCR on a single
-Streamable HTTP endpoint.
+将一台 Mac 暴露为单个无状态 MCP 端点（OAuth 2.1 + DCR + PKCE），统一提供受策略保护的 Shell、外科手术级文件读写与 Apple Vision OCR、本地编码 Agent 异步编排、AST 沙箱可恢复工作流、桌面操控挂载（`LCU`）以及本机或远端均可访问的 Web 控制台。
 
-- 设计：[docs/DESIGN.md](docs/DESIGN.md)
-- 需求拆分：[docs/REQUIREMENTS.md](docs/REQUIREMENTS.md)
-- 开发指南：[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
-- 部署运维：[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
-- 冒烟用例：[docs/SMOKE.md](docs/SMOKE.md)
+- 架构与部署文档：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- 生态调研与演进路线图：[docs/ROADMAP.md](docs/ROADMAP.md)
 
-## Downloads & Quickstart
-
-### Option A — Prebuilt macOS App (arm64, recommended)
-
-Every push to `main` (or manual `Build & Release` dispatch) runs `ruff check` + `pytest` on `macos-15` and updates the rolling [`latest` Release](https://github.com/ymqy/device-gateway/releases/tag/latest) with fixed download URLs:
-
-- **DMG Installer (arm64)**: `https://github.com/ymqy/device-gateway/releases/download/latest/DeviceGateway-arm64.dmg`
-- **App Archive (arm64)**: `https://github.com/ymqy/device-gateway/releases/download/latest/DeviceGateway-arm64.app.zip`
-- **SHA256 Checksums**: `https://github.com/ymqy/device-gateway/releases/download/latest/SHA256SUMS.txt`
-
-1. Install [`uv`](https://docs.astral.sh/uv/) on your Mac (`brew install uv`), download `.dmg` (or `.app.zip`), and drag `DeviceGateway.app` into `/Applications`.
-2. Since CI builds are ad-hoc signed, clear the macOS Gatekeeper quarantine attribute once before opening:
-   ```sh
-   xattr -dr com.apple.quarantine /Applications/DeviceGateway.app
-   ```
-3. Launch `DeviceGateway.app`. In **Bundled Mode**, it automatically creates an isolated runtime under `~/.device-gateway/runtime` via `uv`, generates initial `config.jsonc` and Owner password, and provides a native Menu Bar controller (see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) to expose `127.0.0.1:7788` via Cloudflare named tunnel).
-
-### Option B — Run from source (dev)
+## 快速上手（安装 · 配置 · 运行三步解耦）
 
 ```bash
-uv sync
-uv run dg init --dev          # creates .dev/{config.jsonc,config.schema.json,auth.json} + prints Owner password
-DG_HOME=.dev uv run dg serve --port 7788
-curl -s http://127.0.0.1:7788/healthz
-uv run dg doctor              # verifies config, auth.json, trash, mounts, agents, profiles
-uv run dg set-password        # rotate Owner password (interactive, --generate, or --stdin)
-uv run pytest -q && uv run ruff check
+# 1. 安装：只装命令行程序，不改配置、不起服务
+uv tool install git+https://github.com/ymqy/device-gateway
+
+# 2. 配置：只生成 ~/.config/device-gateway 配置与密码（加 --domain 可一并生成 0600 隧道配置）
+dg init --domain my-mac.example.com
+
+# 3. 运行：按现有配置启动常驻服务（若已配公网隧道则自动一并拉起）
+dg up
 ```
 
-## HTTP Endpoints
+启动后执行 `dg url --copy` 复制接入地址粘贴至 Gemini 自定义 MCP，执行 `dg open` 可在本机免密打开 Web 控制台。
 
-| Path | Auth | Purpose |
+### 源码克隆与本地开发调试
+
+```bash
+git clone https://github.com/ymqy/device-gateway.git
+cd device-gateway && uv sync
+uv run dg init --dev
+DG_HOME=.dev uv run dg serve --port 7788
+```
+
+## CLI 命令一览
+
+| 命令 | 说明 |
+| :--- | :--- |
+| `dg init [--domain HOST] [--dev]` | 初始化 `~/.config/device-gateway` 配置与 Owner 密码（传 `--domain` 时按提示一并生成 `0600` 隧道配置，绝不启动服务） |
+| `dg up` | 按现有配置安装并启动后台常驻服务（若已配置公网隧道则自动一并拉起，可用 `--no-tunnel` 跳过） |
+| `dg down` | 停止运行中的后台常驻服务（保留配置与审计库） |
+| `dg restart` | 通过 `launchctl kickstart` 热重启运行中的常驻服务 |
+| `dg uninstall [--remove-app]` | 卸载 `launchd` 服务定义（可选将无头 `DeviceGateway.app` 移入废纸篓） |
+| `dg open [--home] [--copy-url]` | 本机签发单次短时解锁票据并直接打开 Web 控制台（或打开 `DG_HOME`、复制 MCP 地址） |
+| `dg pair [--ttl 90] [--copy]` | 签发一次性短时配对码（`XXXX-XXXX`），供手机或跨设备在审批页与控制台免输长密码登录 |
+| `dg mode [normal\|read_only\|paused]` | 查询或即时切换全局安全档位（正常模式、全局只读、紧急暂停） |
+| `dg status [--public] [--json]` | 查看网关运行态、全局安全档位、挂载状态、后台作业与可选公网隧道连通性探测 |
+| `dg doctor [--grant] [--open PANE]` | 自检运行环境；`--grant` 触发归属于 `DeviceGateway.app` 的 TCC 授权弹窗，`--open` 直达系统隐私设置面板 |
+| `dg logs [-f] [--tunnel] [--all] [-n N]` | 查看或实时追踪网关与隧道日志 |
+| `dg undo [SNAPSHOT_ID] [--path P] [--list] [--diff]` | 列出写前快照、预览行级 Unified Diff 或一键还原文件内容与误删项 |
+| `dg url [--console] [--copy]` | 输出（并可选复制到剪贴板）MCP 接入地址或 Web 控制台地址 |
+| `dg set-password [--generate] [--stdin] [--copy]` | 轮换 Owner 密码（`0600` 加盐 `scrypt`，即时生效并使旧会话失效） |
+| `dg serve [--host H] [--port N]` | 在前台直接运行 ASGI 网关进程 |
+
+## HTTP 路由契约
+
+| 路由 | 鉴权方式 | 用途 |
 | :--- | :--- | :--- |
-| `/<pathSecret>/mcp` | Bearer | MCP Streamable HTTP endpoint |
-| `/<pathSecret>/audit` | Owner password cookie | Server-rendered activity, audit review & online per-directory permissions (`none` / `read` / `read_write`) page |
-| `/<pathSecret>/approve` | Owner password | OAuth browser approval page (5 failed attempts/min per-IP limit + cross-origin guard) |
-| `/<pathSecret>/shots/<name>` | none (capability URL) | Read-only flat PNG/JPG drop-zone with 7-day retention |
-| `/<pathSecret>/status` | loopback only | Local status snapshot for `dg status` (proxy headers rejected with 403) |
-| `/healthz` | none | `{ok, deviceName, version}` |
-| `/register`, `/authorize`, `/token`, `/revoke`, `/.well-known/*` | OAuth 2.1 | DCR, PKCE, refresh rotation, RFC 7009 revocation |
+| `/<pathSecret>/mcp` | OAuth 2.1 Bearer | 无状态 Streamable HTTP MCP 接入点 |
+| `/<pathSecret>/audit` | Owner 密码或单次配对码 Cookie | Web 控制台（全局安全档位、目录权限热配置、快照行级 Diff 与一键还原、工作流与作业编排、审计时间线） |
+| `/<pathSecret>/approve` | Owner 密码或单次配对码 | OAuth 浏览器授权审批页（带同源校验与按 IP 失败限流） |
+| `/<pathSecret>/shots/<name>` | 能力 URL | 只读扁平截图分发路由（按保留期自动清扫过期图片） |
+| `/<pathSecret>/status` | 仅限本机回环 | 供 `dg status` 读取的本机实时状态快照（携带任何代理转发头一律拒绝） |
+| `/healthz` | 公开探活 | 返回 `{ok, deviceName, version}` |
+| `/register`、`/authorize`、`/token`、`/revoke`、`/.well-known/*` | OAuth 2.1 | 动态客户端注册（DCR）、PKCE、Refresh 轮换与令牌吊销 |
 
-## Tools (21 native + 2 pinned LCU `gui.*` = 23, plus unlimited `mount.call`)
+## MCP 能力域概览
 
-| Tool | Purpose | Annotations |
+| 能力域 | 代表工具 | 核心特性 |
 | :--- | :--- | :--- |
-| `device.info` | Device name, macOS version, uptime, disk, mount statuses, installed skills | read-only |
-| `shell.exec` | Policy-gated bash command (default 60s timeout; `rm` routed via PATH shim to macOS Trash with Red/Yellow/Green zones & batch limit; hard-delete bypasses denied) | destructiveHint |
-| `fs.read` | Read UTF-8 file(s) (full-disk read-only when `roots` is empty; `offset < 0` tails from EOF, `start_line`/`end_line` slices lines, `paths` batch-reads; credential/keychain dirs always off-limits) | read-only |
-| `fs.write` / `fs.edit` | Write/append file with automatic SHA-256 pre-write snapshot; `fs.edit` surgically replaces unique `old_text` → `new_text` with indentation-adaptive fallback | destructiveHint |
-| `fs.undo` | Restore a file or trashed item to its pre-change snapshot (new files move to Trash) | non-destructive |
-| `fs.list` / `fs.search` | Directory listing (optional `depth` recursive tree skipping `.git`/cache/credential dirs); ripgrep/grep regex search excluding credential dirs | read-only |
-| `mount.tools` / `mount.call` | Inspect all mounted MCP tools (including unpinned/advanced tools) & call any mounted tool over the shared backend | `tools`=read-only, `call`=destructive |
-| `job.start` | Start async job (`agent="shell"` policy-gated shell, `codex`/`opencode`/`claude`, profile, or template; `mode`, `model`, `effort` model-native passthrough, `worktree`, `resume_job_id`, `request_id`, `output_schema`; auto-pins Git `refs/dg-snapshots/<job_id>`) | destructiveHint |
-| `job.wait` | Wait (≤ 45s) for 1..16 jobs and return `{result, session_id, branch}` | read-only |
-| `job.status` / `job.output` | Incremental poll with `next_check_seconds`, sanitized `progress`, `error_kind`/`hint`, structured `result`; incremental raw log | read-only |
-| `job.cancel` / `job.list` | Kill process group; list recent jobs | cancel=destructive, list=read-only |
-| `skill.list` / `skill.run` | List `SKILL.md` skills & `.md` agent profiles (or pass `name` to read full `SKILL.md` read-only); launch skill as a job | list=read-only, run=destructive |
-| `workflow.run` | Run AST-sandboxed resumable workflow (`agent`, `parallel`, `pipeline`, `phase`, `shell`, `log`, `args`) | destructiveHint |
-| `workflow.status` | Inspect steps/events (optional `wait_seconds`), or list recent runs | read-only |
-| `workflow.cancel` | Cancel running workflow and active child jobs | destructiveHint |
-| `gui.*` | Pinned LCU (`lcu mcp`) shortcuts (`gui.js`, `gui.js_reset`; auto-resets after 5 min idle; per-app Touch ID approval via `lcu apps allow`) | per source/override |
+| 设备与终端 | `device.info`、`shell.exec` | 汇报设备工况、锁屏状态、隧道状态与安全档位；命令经四区策略引擎、敏感路径守卫与 `rm` 废纸篓垫片保护，超长输出自动落盘保存完整副本 |
+| 文件与视觉 OCR | `fs.read`、`fs.write`、`fs.edit`、`fs.undo`、`fs.list`、`fs.search` | 支持尾部偏移、行区间切片、批量读取与 `ocr=True` 原生 Apple Vision 图片识字；写入与编辑自动留存 SHA-256 快照并支持缩进自适应匹配与回滚 |
+| 下游 MCP 挂载 | `mount.tools`、`mount.call`、`gui.*` | 声明式挂载任意 stdio MCP（默认集成 `lcu mcp` 并在空闲后自动重置 REPL，子进程通过 `responsibility_spawnattrs_setdisclaim` 独立承担 TCC 归属） |
+| 异步作业与技能 | `job.start`、`job.wait`、`job.status`、`job.output`、`job.cancel`、`job.list`、`skill.list`、`skill.run` | 编排 `codex`、`opencode`、`claude` 及内置 `shell`，支持 Git Worktree 隔离、会话续接、隐式 Git 快照引用与运行期自动 `caffeinate` 防休眠 |
+| 可恢复工作流 | `workflow.run`、`workflow.status`、`workflow.cancel` | AST 沙箱化 Python 编排（内置 `agent`、`parallel`、`pipeline`、`phase`、`shell` 以及 Code Mode 原语 `fs_read`、`fs_list`、`fs_search`、`fs_write`、`fs_edit`、`mount_call`），支持步骤级断点缓存续跑 |
 
-## Layered Architecture (`src/device_gateway/`)
+## 分层目录结构
 
-`cli/` · `server/` → `tools/` · `mounts/` · `orchestration/` → `guard/` · `auth/` → `core/`.
-All state lives under `DG_HOME` (default `~/.device-gateway/`): `config.jsonc`, `auth.json` (`scrypt`),
-`gateway.db` (SQLite WAL), `audit/`, `snapshots/`, `jobs/logs/`, `shots/`, `libexec/`, `agents/`, `workflows/`, `worktrees/`.
+源码遵循严格自上而下的单向依赖：`cli`、`server`、`console` → `tools`、`mounts`、`orchestration` → `guard`、`auth` → `core`。运行态数据统一遵循 XDG 规范收敛于 `DG_HOME`（默认 `~/.config/device-gateway/`）。
 
-## Security Notice
+## 安全提示
 
-- Always set a strong **Owner password** (`dg set-password`) and a high-entropy random `pathSecret` before exposing the gateway over a tunnel.
-- Never commit or share anything under `~/.device-gateway/` (`auth.json`, `gateway.db`, `config.jsonc`, `audit/`).
-- Shell/filesystem guardrails and snapshots are defense-in-depth; exposing a workstation via an MCP endpoint carries inherent operational risk and is at the user's own discretion.
+- 通过隧道对公网暴露前，请确保已设置高强度 Owner 密码（`dg set-password`）与高熵随机 `pathSecret`。
+- 切勿提交或分享 `~/.config/device-gateway/` 下的任何运行态文件（`auth.json`、`gateway.db`、`config.jsonc`、`audit/`）。
+- 网关内置的四区目录策略、出口凭据脱敏与写前快照属于纵深防御措施；将个人工作站暴露为远程 MCP 端点仍需机主自行评估操作风险。
 
-## License
+## 许可证
 
 [MIT License](LICENSE) — Copyright (c) 2026 ymqy

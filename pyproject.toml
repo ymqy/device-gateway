@@ -1,6 +1,6 @@
 [project]
 name = "device-gateway"
-version = "0.1.0"
+version = "0.2.0"
 description = "Expose a Mac to Gemini (Cloud MCP) as one device = one MCP endpoint."
 readme = "README.md"
 requires-python = ">=3.12"

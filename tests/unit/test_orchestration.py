@@ -374,7 +374,7 @@ def test_effort_invalid_value_rejected(dg_home, tmp_path, monkeypatch):
 
 
 def test_effort_profile_parsing_and_resume_inheritance(dg_home, tmp_path, monkeypatch):
-    from device_gateway.orchestration import profiles
+    from device_gateway.orchestration import adapters as profiles
 
     proj = tmp_path / "proj"
     (proj / ".agents").mkdir(parents=True)
@@ -811,7 +811,7 @@ def test_native_cli_end_of_options_separator_contract(dg_home, prompt):
 def test_run_skill_frontmatter_with_strict_flag_parsing_native_cli(
     dg_home, tmp_path, monkeypatch, cli
 ):
-    from device_gateway.orchestration import profiles
+    from device_gateway.orchestration import adapters as profiles
 
     skill_md = (
         "---\n"

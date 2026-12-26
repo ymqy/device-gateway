@@ -15,12 +15,12 @@ import pytest
 from mcp.shared.exceptions import MCPError
 
 from device_gateway.core.config import Config, MountConfig
-from device_gateway.mounts.manager import ERR_METHOD_NOT_FOUND, MountManager, _Mount
+from device_gateway.mounts import ERR_METHOD_NOT_FOUND, MountManager, _Mount
 
 
 @pytest.mark.asyncio
 async def test_watch_survives_ping_not_found(monkeypatch):
-    monkeypatch.setattr("device_gateway.mounts.manager.WATCH_INTERVAL", 0.02)
+    monkeypatch.setattr("device_gateway.mounts.WATCH_INTERVAL", 0.02)
     mgr = MountManager(Config())
     mount = _Mount(prefix="noping", cfg=MountConfig(command="echo"))
     session = MagicMock()
@@ -75,17 +75,17 @@ def test_stdio_params_disclaim_toggle(monkeypatch):
         prefix="gui", cfg=MountConfig(command="lcu", args=["mcp"], disclaim=False)
     )
 
-    monkeypatch.setattr("device_gateway.mounts.manager.sys.platform", "darwin")
+    monkeypatch.setattr("device_gateway.mounts.sys.platform", "darwin")
     p_on = MountManager._stdio_params(mount_on)
     assert p_on.command == sys.executable
-    assert p_on.args[0:2] == ["-m", "device_gateway.mounts.disclaim"]
+    assert p_on.args[0:2] == ["-m", "device_gateway.mounts"]
     assert p_on.args[2].endswith("/bin/lcu") and not p_on.args[2].startswith("~")
     assert p_on.args[3:] == ["mcp"]
     p_off = MountManager._stdio_params(mount_off)
     assert p_off.command == "lcu"
     assert p_off.args == ["mcp"]
 
-    monkeypatch.setattr("device_gateway.mounts.manager.sys.platform", "linux")
+    monkeypatch.setattr("device_gateway.mounts.sys.platform", "linux")
     p_linux = MountManager._stdio_params(mount_on)
     assert p_linux.command.endswith("/bin/lcu") and not p_linux.command.startswith("~")
     assert p_linux.args == ["mcp"]
@@ -98,7 +98,7 @@ def test_disclaim_spawns_self_responsible_process():
     lib.responsibility_get_pid_responsible_for_pid.restype = ctypes.c_int
 
     proc = subprocess.Popen(  # noqa: S603
-        [sys.executable, "-m", "device_gateway.mounts.disclaim", "/bin/sleep", "0.4"]
+        [sys.executable, "-m", "device_gateway.mounts", "/bin/sleep", "0.4"]
     )
     try:
         time.sleep(0.15)
@@ -113,7 +113,7 @@ def test_disclaim_preserves_venv_for_python_sys_executable():
         [
             sys.executable,
             "-m",
-            "device_gateway.mounts.disclaim",
+            "device_gateway.mounts",
             sys.executable,
             "-c",
             "import mcp; print('ok')",
@@ -127,7 +127,7 @@ def test_disclaim_preserves_venv_for_python_sys_executable():
 
 
 def test_gateway_instructions_guide_lcu_gui_and_reset():
-    from device_gateway.server.app import _INSTRUCTIONS
+    from device_gateway.server import _INSTRUCTIONS
 
     assert "gui.js" in _INSTRUCTIONS
     assert "gui.js_reset" in _INSTRUCTIONS
@@ -160,7 +160,7 @@ async def test_sync_tools_appends_description_note():
 @pytest.mark.asyncio
 async def test_mount_auto_resets_after_idle_gap(monkeypatch):
     now = [100.0]
-    monkeypatch.setattr("device_gateway.mounts.manager.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("device_gateway.mounts.time.monotonic", lambda: now[0])
 
     cfg = Config(
         mounts={
@@ -214,7 +214,7 @@ async def test_mount_auto_resets_after_idle_gap(monkeypatch):
 
 
 def test_disclaim_resolve_mount_executable_expands_tilde(tmp_path, monkeypatch):
-    from device_gateway.mounts.disclaim import resolve_mount_executable
+    from device_gateway.mounts import resolve_mount_executable
 
     monkeypatch.setenv("HOME", str(tmp_path))
     exe = tmp_path / "my-lcu"

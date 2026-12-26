@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import pytest
 
-from device_gateway.core import paths
+from device_gateway.core import config as paths
 from device_gateway.core.config import Config, PolicyConfig
-from device_gateway.guard import fs_guard
-from device_gateway.guard.shell_policy import _filter_rm_args, evaluate
+from device_gateway.guard import paths as fs_guard
+from device_gateway.guard.shell import _filter_rm_args, evaluate
 
 TABLE: list[tuple[str, str, str]] = [
     ("echo hi", "allow", ""),
