@@ -1,4 +1,4 @@
-"""Server-rendered HTML view builder for the DeviceGateway operations & audit console."""
+"""Server-rendered HTML view builder for the DeviceGateway minimal workspace console."""
 
 from __future__ import annotations
 
@@ -29,40 +29,76 @@ _THEME_HEAD_JS = (
     "document.documentElement.setAttribute('data-theme',localStorage.getItem('dg_theme')||s);})();"
 )
 
+_BRAND_MARK_SVG = (
+    "<svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' "
+    "stroke-width='2' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
+    "<rect x='3' y='4' width='18' height='6' rx='2'/>"
+    "<rect x='3' y='14' width='18' height='6' rx='2'/>"
+    "<circle cx='7' cy='7' r='1' fill='currentColor'/>"
+    "<circle cx='7' cy='17' r='1' fill='currentColor'/>"
+    "</svg>"
+)
+
+_ICON_HUB_SVG = (
+    "<svg width='20' height='20' viewBox='0 0 24 24' fill='none' stroke='currentColor' "
+    "stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
+    "<rect x='2' y='3' width='20' height='7' rx='2'/>"
+    "<rect x='2' y='14' width='20' height='7' rx='2'/>"
+    "<line x1='6' y1='6.5' x2='6.01' y2='6.5'/>"
+    "<line x1='6' y1='17.5' x2='6.01' y2='17.5'/>"
+    "<line x1='11' y1='6.5' x2='18' y2='6.5'/>"
+    "<line x1='11' y1='17.5' x2='18' y2='17.5'/>"
+    "</svg>"
+)
+
+_ICON_LAPTOP_SVG = (
+    "<svg width='20' height='20' viewBox='0 0 24 24' fill='none' stroke='currentColor' "
+    "stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
+    "<rect x='3' y='4' width='18' height='12' rx='2'/>"
+    "<line x1='2' y1='20' x2='22' y2='20'/>"
+    "</svg>"
+)
+
+_ICON_CLOUD_SVG = (
+    "<svg width='20' height='20' viewBox='0 0 24 24' fill='none' stroke='currentColor' "
+    "stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>"
+    "<path d='M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z'/>"
+    "</svg>"
+)
+
 _STRINGS: dict[str, tuple[str, str]] = {
     "console_title": ("DeviceGateway - 控制台", "DeviceGateway - Console"),
     "uptime": ("运行", "uptime"),
     "disk": ("磁盘", "disk"),
     "free": ("可用", "free"),
     "theme_light": ("浅色", "Light"),
-    "auto_off": ("5秒刷新: 关", "Auto 5s: OFF"),
-    "launch_btn": ("+ 派发任务", "+ Launch"),
-    "lock_btn": ("锁定退出", "Lock"),
+    "auto_off": ("自动刷新", "Auto Refresh"),
+    "nav_fleet": ("设备节点", "Devices"),
+    "nav_activity": ("活动审计", "Activity"),
+    "nav_access": ("授权与密码", "Access"),
+    "nav_dispatch": ("任务派发", "Tasks"),
+    "lock_btn": ("退出", "Sign out"),
     "kpi_tools_unit": ("个工具", "tools"),
     "mode_normal": ("正常读写", "Normal"),
     "mode_ro": ("全局只读", "Read-Only"),
     "mode_paused": ("紧急暂停", "Paused"),
-    "launcher_sum": (
-        "Owner 任务派发台 — 手动发起 L4 工作流或 L1–L3 Agent 作业",
-        "Owner Task Launcher — Dispatch L4 Workflow or L1–L3 Agent Job",
-    ),
-    "launcher_wf": ("执行 L4 AST 沙箱工作流", "Run L4 AST-Sandboxed Workflow"),
-    "preset_schema": ("预设: Agent + JSON Schema", "Preset: Agent + JSON Schema"),
-    "preset_par": ("预设: 并行 Shell 扇出", "Preset: Parallel Shell Fan-Out"),
-    "preset_code": ("预设: Code Mode 文件批量检索", "Preset: Code Mode Batch Read"),
+    "launcher_wf": ("执行 L4 沙箱工作流", "Run L4 Sandboxed Workflow"),
+    "preset_schema": ("预设: Agent + JSON", "Preset: Agent + JSON"),
+    "preset_par": ("预设: 并行 Shell", "Preset: Parallel Shell"),
+    "preset_code": ("预设: 批量目录检索", "Preset: Batch FS Read"),
     "wf_ph": (
         "编写支持 agent / parallel / pipeline / phase / shell / fs_* / mount_call 的异步脚本...",
         "Python async body using agent, parallel, pipeline, phase, shell, fs_*, mount_call...",
     ),
-    "cwd_ph": ("可选 cwd（需在 roots 白名单内）", "Optional cwd inside roots"),
+    "cwd_ph": ("可选工作目录 cwd（需在允许目录内）", "Optional cwd inside allowed roots"),
     "wait_s": ("等待(秒)", "wait(s)"),
     "run_wf": ("运行工作流", "Run Workflow"),
-    "launcher_job": ("发起 L1–L3 Agent 作业", "Start L1–L3 Agent Job"),
+    "launcher_job": ("发起异步 Agent 作业", "Start Async Agent Job"),
     "def_mode": ("默认权限模式", "default mode"),
-    "effort_ph": ("可选 effort/variant", "Optional effort/variant"),
+    "effort_ph": ("可选 effort", "Optional effort"),
     "opt_model": (
-        "可选 model（如 gpt-6-luna 或 provider/model#variant）",
-        "Optional model (e.g. gpt-6-luna or provider/model#variant)",
+        "可选模型（如 gpt-6-luna 或 provider/model）",
+        "Optional model (e.g. gpt-6-luna or provider/model)",
     ),
     "builtin_shell": ("策略门控", "policy-gated"),
     "wt_label": ("worktree 隔离分支", "worktree"),
@@ -71,8 +107,8 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "prompt_ph": ("输入交给 codex / opencode / claude 或 Profile 的任务提示词...", "Prompt..."),
     "start_job": ("派发作业", "Dispatch Job"),
     "job_hint": (
-        "后台独立进程组 + SQLite 状态机 + JSON 会话抽取",
-        "Detached SQLite state machine + JSON session extraction",
+        "后台独立进程 + SQLite 状态机持久化",
+        "Detached process + SQLite state machine",
     ),
     "stack_h": ("L1–L4 编排栈与能力总览", "L1–L4 Orchestration Stack & Capability Surface"),
     "l1_tag": ("L1 · 结构化 CLI 适配层", "L1 · Structured CLI Adapters"),
@@ -90,14 +126,12 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "tools_drawer_prefix": ("查看全部", "Inspect full"),
     "tools_drawer_suffix": ("个 MCP 工具签名与只读/破坏性标注", "-tool MCP surface"),
     "wf_h": ("近期工作流", "Recent Workflows"),
-    "empty_wf_t": ("暂无 L4 工作流运行记录。", "No L4 workflows recorded yet."),
+    "empty_wf_t": ("暂无工作流运行记录", "No workflows recorded yet"),
     "empty_wf_d": (
-        "点击上方“Owner 任务派发台”的一键预设，或让 Gemini 调用 workflow.run，"
-        "即可在此查看多阶段步骤树、子作业关联与断点缓存命中。",
-        "Use the Owner Task Launcher above (1-click presets) or call workflow.run "
-        "from Gemini to inspect AST steps and checkpoint hits here.",
+        "可在「新建任务」页一键运行预设脚本，或通过 AI 客户端调用 workflow.run。",
+        "Use New Task presets or call workflow.run from an AI client.",
     ),
-    "empty_wf_btn": ("一键运行预设工作流", "Launch Preset Workflow"),
+    "empty_wf_btn": ("前往新建工作流", "Create Workflow"),
     "jobs_h": ("近期作业", "Recent Jobs"),
     "no_jobs": ("暂无作业记录。", "No jobs recorded yet."),
     "cancel": ("取消", "Cancel"),
@@ -113,7 +147,7 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "next": ("下一天", "Next"),
     "today": ("今天", "Today"),
     "search_ph": (
-        "按动作、路径、session、规则或错误信息检索...",
+        "按动作、路径、会话、规则或错误信息检索...",
         "Filter by action, path, session, rule, error...",
     ),
     "af_all": ("全部", "All"),
@@ -134,7 +168,7 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "steps_lbl": ("步", "steps"),
     "cache_hit": ("缓存命中", "cache hit"),
     "resumed_from": ("续聊自", "resumed from"),
-    "hourly_act": ("24 小时调用分布（点击柱条按小时筛选）", "24h Activity (click bar to filter)"),
+    "hourly_act": ("24 小时调用分布（点击柱条按时段筛选）", "24h Activity (click bar to filter)"),
     "cat_top": ("分类分布与高频工具", "Categories & Top Tools"),
     "lat_lbl": ("耗时分布", "Latency"),
     "sess_lbl": ("活跃会话", "Sessions"),
@@ -152,26 +186,24 @@ _STRINGS: dict[str, tuple[str, str]] = {
     ),
     "confirm_cancel_job": ("确认取消此运行中的作业？", "Cancel this running job?"),
     "confirm_cancel_wf": ("确认取消此运行中的工作流？", "Cancel this running workflow?"),
-    "l01_title": ("接入与协议 · Gateway & Protocol", "Gateway & Protocol"),
-    "l02_title": ("对外能力 · Provided Capabilities", "Provided Capabilities"),
-    "l03_title": ("会话与操作记录 · Sessions & History", "Sessions & Operation History"),
+    "l01_title": ("接入与底层协议详情", "Gateway & Protocol"),
+    "l02_title": ("对外能力与工具清单", "Provided Capabilities"),
     "view_sessions": ("会话工作台", "Sessions"),
     "view_audit": ("审计时间线", "Audit Timeline"),
+    "view_launcher": ("新建任务", "New Task"),
     "view_jobs": ("近期作业", "Recent Jobs"),
     "view_workflows": ("近期工作流", "Recent Workflows"),
-    "view_permissions": ("目录权限", "Permissions"),
-    "view_security": ("授权与密码", "Tokens & Password"),
+    "view_permissions": ("目录读写规则", "Directory Rules"),
+    "view_security": ("已授权客户端与密码", "Clients & Password"),
     "perm_title": (
-        "目录读写权限管理（最长路径优先 · 保存即热生效）",
+        "目录读写权限规则（最长路径前缀优先 · 保存即热生效）",
         "Directory Permissions (Longest-Prefix · Hot Reload)",
     ),
     "perm_scope_note": (
-        "强拦截范围：fs.* 全量工具、rm 废纸篓守卫、shell.exec 路径与重定向参数、"
-        "以及 job/workflow 工作目录与读写模式。~/.ssh、~/.cloudflared、~/.config/device-gateway "
-        "等密钥目录永久锁死不可放开。",
-        "Enforced across fs.* tools, rm trash guard, shell.exec path/redirect checks, "
-        "and job/workflow cwd+mode checks. Secret dirs (~/.ssh, ~/.config/device-gateway) "
-        "stay locked.",
+        "生效范围覆盖文件读写、删除废纸篓守卫、终端执行以及异步作业目录检查。"
+        "~/.ssh、~/.cloudflared、~/.config/device-gateway 等密钥目录永久锁定。",
+        "Enforced across fs.*, rm trash guard, shell.exec, and job/workflow cwd checks. "
+        "Secret dirs (~/.ssh, ~/.config/device-gateway) stay locked.",
     ),
     "perm_add_btn": ("保存规则", "Save Rule"),
     "perm_path_ph": (
@@ -179,24 +211,21 @@ _STRINGS: dict[str, tuple[str, str]] = {
         "Directory path, e.g. ~/dev/my-project",
     ),
     "perm_note_ph": ("备注（可选）", "Note (optional)"),
-    "perm_none": ("禁止", "Deny (none)"),
+    "perm_none": ("禁止", "Deny"),
     "perm_read": ("只读", "Read-only"),
     "perm_rw": ("读写", "Read & Write"),
     "perm_del": ("删除", "Delete"),
     "perm_empty": (
-        "尚未配置自定义目录规则，当前按 config.roots 与默认四区策略"
-        "（~/.ssh 等密钥禁止，~/dev 等可写，~/Documents 等只读）运行。",
-        "No custom directory rules yet. Falling back to config.roots and default 4-zone policy.",
+        "尚未添加自定义目录规则，当前按默认四区安全基线"
+        "（~/dev 可写、~/Documents 只读、密钥目录禁止）运行。",
+        "No custom directory rules yet. Using default 4-zone policy.",
     ),
-    "perm_sim_title": (
-        "路径权限试测（验证最长前缀命中与读/写/删实际结果）",
-        "Path Access Simulator",
-    ),
+    "perm_sim_title": ("路径权限试测", "Path Access Simulator"),
     "perm_sim_ph": (
-        "输入任意文件或目录路径测试，如 ~/Documents/secret.txt",
-        "Test any path, e.g. ~/Documents/secret.txt",
+        "输入任意文件或目录路径测试读/写/删权限，如 ~/Documents/notes.md",
+        "Test any path, e.g. ~/Documents/notes.md",
     ),
-    "perm_sim_btn": ("试测", "Check"),
+    "perm_sim_btn": ("检测权限", "Check"),
     "stack_drawer_p": ("展开 L1–L4 编排栈与全部", "Inspect L1–L4 Stack & All"),
     "stack_drawer_s": ("个工具详情", "Tools"),
     "sess_search_ph": (
@@ -263,6 +292,31 @@ def _state_pill(state: str, lang: str = "zh") -> str:
     if state in ("failed", "cancelled", "False", "MISSING"):
         return _pill(label, "bad")
     return _pill(label, "warn")
+
+
+def _human_os_label(os_obj: dict[str, Any] | None) -> str:
+    if not isinstance(os_obj, dict):
+        return "Remote Host"
+    plat = str(os_obj.get("platform") or "").strip()
+    ver = str(os_obj.get("productVersion") or "").strip()
+    arch = str(os_obj.get("arch") or "").strip()
+    low_p = plat.lower()
+    if low_p == "darwin" or "mac" in low_p:
+        base = f"macOS {ver}".strip() if ver else "macOS"
+        return f"{base} ({arch})" if arch else base
+    if low_p == "linux":
+        return f"Linux ({arch})" if arch else "Linux"
+    parts = [x for x in (plat, ver, arch) if x]
+    return " ".join(parts) if parts else "Host"
+
+
+def _device_icon_svg(os_obj: dict[str, Any] | None, *, is_hub: bool = False) -> str:
+    if is_hub:
+        return _ICON_HUB_SVG
+    plat = str((os_obj or {}).get("platform") or "").lower()
+    if plat == "darwin" or "mac" in plat:
+        return _ICON_LAPTOP_SVG
+    return _ICON_CLOUD_SVG
 
 
 def _local_tz_label() -> str:
@@ -336,28 +390,32 @@ def _step_label(step_key: str) -> tuple[str, int]:
 def _lang_btn(lang: str) -> str:
     nxt = "en" if lang != "en" else "zh"
     lbl = "EN" if lang != "en" else "中文"
-    return f"<button type='button' id='lang-btn' class='btn' data-next-lang='{nxt}'>{lbl}</button>"
+    return (
+        f"<button type='button' id='lang-btn' class='btn btn-ghost' "
+        f"data-next-lang='{nxt}'>{lbl}</button>"
+    )
 
 
-def _render_safety_controls(safety_mode: str, day: str, lang: str) -> str:
+def _render_safety_segmented(safety_mode: str, day: str, lang: str) -> str:
     items = [
-        ("normal", t(lang, "mode_normal"), "btn-primary" if safety_mode == "normal" else ""),
-        ("read_only", t(lang, "mode_ro"), "btn-warn" if safety_mode == "read_only" else ""),
-        ("paused", t(lang, "mode_paused"), "btn-danger" if safety_mode == "paused" else ""),
+        ("normal", t(lang, "mode_normal"), "tone-ok"),
+        ("read_only", t(lang, "mode_ro"), "tone-warn"),
+        ("paused", t(lang, "mode_paused"), "tone-bad"),
     ]
-    btns: list[str] = []
-    for mode_val, label, active_cls in items:
+    segs: list[str] = []
+    for mode_val, label, tone_cls in items:
         if mode_val == safety_mode:
-            btns.append(f"<span class='btn btn-sm {active_cls}'>{_esc(label)}</span>")
+            segs.append(f"<span class='seg-item active {tone_cls}'>{_esc(label)}</span>")
         else:
-            btns.append(
+            segs.append(
                 f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
                 "<input type='hidden' name='action' value='set_safety_mode'>"
+                "<input type='hidden' name='view' value='fleet'>"
                 f"<input type='hidden' name='mode' value='{mode_val}'>"
-                f"<button type='submit' class='btn btn-sm btn-ghost'>{_esc(label)}</button>"
+                f"<button type='submit' class='seg-item'>{_esc(label)}</button>"
                 "</form>"
             )
-    return f"<div class='actions' style='gap:3px'>{''.join(btns)}</div>"
+    return f"<div class='seg-track'>{''.join(segs)}</div>"
 
 
 def _render_snapshot_actions(
@@ -365,6 +423,8 @@ def _render_snapshot_actions(
     day: str,
     lang: str,
     restored_snapshots: set[str] | None,
+    *,
+    return_view: str = "",
 ) -> list[str]:
     zh = lang != "en"
     out = [
@@ -373,10 +433,16 @@ def _render_snapshot_actions(
     if snap_id in (restored_snapshots or ()):
         out.append(_pill("已还原" if zh else "Restored", "ok"))
     else:
+        view_input = (
+            f"<input type='hidden' name='view' value='{_esc(return_view)}'>"
+            if return_view
+            else ""
+        )
         out.append(
             f"<form method='post' action='?day={_esc(day)}' class='inline-form' "
             f"data-confirm='{_esc(t(lang, 'confirm_undo'))}'>"
             "<input type='hidden' name='action' value='undo_snapshot'>"
+            f"{view_input}"
             f"<input type='hidden' name='snapshot_id' value='{_esc(snap_id)}'>"
             "<button type='submit' class='btn btn-sm'>"
             f"{'一键还原' if zh else 'Undo'}</button></form>"
@@ -434,26 +500,27 @@ def _render_launcher(snapshot: dict[str, Any], day: str, lang: str) -> str:
     )
     effort_input = (
         "<input type='text' name='effort' list='effort-list' "
-        f"placeholder='{_esc(t(lang, 'effort_ph'))}' style='width:155px'>"
+        f"placeholder='{_esc(t(lang, 'effort_ph'))}' style='width:145px'>"
         f"<datalist id='effort-list'>{effort_opts}</datalist>"
     )
 
     return (
-        "<details id='launcher' class='panel'>"
-        f"<summary>{_esc(t(lang, 'launcher_sum'))}</summary>"
-        "<div class='split-2' style='margin-top:12px'>"
-        f"<div><h3>{_esc(t(lang, 'launcher_wf'))}</h3>"
-        "<div class='form-row'>"
-        f"<button type='button' class='btn' data-pmode='read_only' "
+        "<div id='launcher' class='split-2'>"
+        "<div class='surface-card' style='margin-bottom:0'>"
+        "<div class='panel-head' style='margin-bottom:10px'>"
+        f"<h2>{_esc(t(lang, 'launcher_wf'))}</h2></div>"
+        "<div class='actions'>"
+        f"<button type='button' class='btn btn-sm' data-pmode='read_only' "
         f"data-preset='{_esc(preset_schema)}'>{_esc(t(lang, 'preset_schema'))}</button>"
-        f"<button type='button' class='btn' data-pmode='workspace_write' "
+        f"<button type='button' class='btn btn-sm' data-pmode='workspace_write' "
         f"data-preset='{_esc(preset_parallel)}'>{_esc(t(lang, 'preset_par'))}</button>"
-        f"<button type='button' class='btn' data-pmode='read_only' "
+        f"<button type='button' class='btn btn-sm' data-pmode='read_only' "
         f"data-preset='{_esc(preset_code)}'>{_esc(t(lang, 'preset_code'))}</button>"
         "</div><form method='post' action=''>"
         "<input type='hidden' name='action' value='run_workflow'>"
+        "<input type='hidden' name='view' value='workflows'>"
         f"<input type='hidden' name='day' value='{_esc(day)}'>"
-        "<div style='margin-top:8px'>"
+        "<div style='margin-top:10px'>"
         f"<textarea id='wf-script' name='script' placeholder='{_esc(t(lang, 'wf_ph'))}'>"
         f"{_esc(preset_schema)}</textarea></div>"
         "<div class='form-row'>"
@@ -464,17 +531,20 @@ def _render_launcher(snapshot: dict[str, Any], day: str, lang: str) -> str:
         f"<span class='muted sm'>{_esc(t(lang, 'wait_s'))}</span>"
         f"<button type='submit' class='btn btn-primary'>{_esc(t(lang, 'run_wf'))}</button>"
         "</div></form></div>"
-        f"<div><h3>{_esc(t(lang, 'launcher_job'))}</h3>"
+        "<div class='surface-card' style='margin-bottom:0'>"
+        "<div class='panel-head' style='margin-bottom:10px'>"
+        f"<h2>{_esc(t(lang, 'launcher_job'))}</h2></div>"
         "<form method='post' action=''>"
         "<input type='hidden' name='action' value='start_job'>"
+        "<input type='hidden' name='view' value='jobs'>"
         f"<input type='hidden' name='day' value='{_esc(day)}'>"
-        "<div class='form-row'>"
+        "<div class='form-row' style='margin-top:0'>"
         f"<select name='agent'>{target_opts}{prof_opts}</select>"
         f"<select name='mode'><option value=''>{_esc(t(lang, 'def_mode'))}</option>"
         "<option value='read_only'>read_only</option>"
         "<option value='workspace_write'>workspace_write</option></select>"
         + effort_input
-        + "<label class='sm' style='display:flex;align-items:center;gap:4px'>"
+        + "<label class='sm' style='display:flex;align-items:center;gap:5px'>"
         f"<input type='checkbox' name='worktree' value='1'> {_esc(t(lang, 'wt_label'))}"
         "</label></div><div class='form-row'>"
         f"<input type='text' name='model' placeholder='{_esc(t(lang, 'opt_model'))}' "
@@ -483,12 +553,12 @@ def _render_launcher(snapshot: dict[str, Any], day: str, lang: str) -> str:
         "<input id='job-resume-input' type='text' name='resume_job_id' "
         f"placeholder='{_esc(t(lang, 'res_id_ph'))}' style='flex:1'>"
         f"<input type='text' name='cwd' placeholder='{_esc(t(lang, 'opt_cwd'))}' style='flex:1'>"
-        "</div><div style='margin-top:8px'><textarea name='prompt' style='min-height:86px' "
+        "</div><div style='margin-top:10px'><textarea name='prompt' style='min-height:110px' "
         f"placeholder='{_esc(t(lang, 'prompt_ph'))}'></textarea></div>"
         f"<div class='form-row'><button type='submit' class='btn btn-primary'>"
         f"{_esc(t(lang, 'start_job'))}</button>"
         f"<span class='muted sm'>{_esc(t(lang, 'job_hint'))}</span>"
-        "</div></form></div></div></details>"
+        "</div></form></div></div>"
     )
 
 
@@ -614,19 +684,21 @@ def _render_workflows_section(workflows: list[dict[str, Any]], day: str, lang: s
                 "<form method='post' action='' class='inline-form' "
                 f"data-confirm='{_esc(t(lang, 'confirm_cancel_wf'))}'>"
                 "<input type='hidden' name='action' value='cancel_workflow'>"
+                "<input type='hidden' name='view' value='workflows'>"
                 f"<input type='hidden' name='day' value='{_esc(day)}'>"
                 f"<input type='hidden' name='workflow_id' value='{_esc(w['id'])}'>"
-                f"<button type='submit' class='btn btn-danger'>{_esc(t(lang, 'cancel'))}"
+                f"<button type='submit' class='btn btn-danger btn-sm'>{_esc(t(lang, 'cancel'))}"
                 "</button></form>"
             )
         elif w["state"] in ("failed", "cancelled"):
             ctrl = (
                 "<form method='post' action='' class='inline-form'>"
                 "<input type='hidden' name='action' value='resume_workflow'>"
+                "<input type='hidden' name='view' value='workflows'>"
                 f"<input type='hidden' name='day' value='{_esc(day)}'>"
                 f"<input type='hidden' name='workflow_id' value='{_esc(w['id'])}'>"
-                f"<button type='submit' class='btn btn-primary'>{_esc(t(lang, 'resume_wf'))}"
-                "</button></form>"
+                f"<button type='submit' class='btn btn-primary btn-sm'>"
+                f"{_esc(t(lang, 'resume_wf'))}</button></form>"
             )
 
         step_nodes: list[str] = []
@@ -711,8 +783,7 @@ def _render_workflows_section(workflows: list[dict[str, Any]], day: str, lang: s
         "gap:12px;flex-wrap:wrap'>"
         f"<div><strong>{_esc(t(lang, 'empty_wf_t'))}</strong>"
         f"<div class='muted sm'>{_esc(t(lang, 'empty_wf_d'))}</div></div>"
-        "<button type='button' class='btn btn-primary' onclick="
-        "\"const l=document.getElementById('launcher');if(l){l.open=true;}\">"
+        "<button type='button' class='btn btn-primary' data-goto-view='launcher_view'>"
         f"{_esc(t(lang, 'empty_wf_btn'))}</button></div></div>"
     )
     return (
@@ -768,14 +839,15 @@ def _render_jobs_section(jobs: list[dict[str, Any]], day: str, lang: str) -> str
                 "<form method='post' action='' class='inline-form' "
                 f"data-confirm='{_esc(t(lang, 'confirm_cancel_job'))}'>"
                 "<input type='hidden' name='action' value='cancel_job'>"
+                "<input type='hidden' name='view' value='jobs'>"
                 f"<input type='hidden' name='day' value='{_esc(day)}'>"
                 f"<input type='hidden' name='job_id' value='{_esc(j['id'])}'>"
-                f"<button type='submit' class='btn btn-danger'>{_esc(t(lang, 'cancel'))}"
+                f"<button type='submit' class='btn btn-danger btn-sm'>{_esc(t(lang, 'cancel'))}"
                 "</button></form>"
             )
         if j.get("session_id"):
             btns.append(
-                f"<button type='button' class='btn' data-resume-job='{_esc(j['id'])}'>"
+                f"<button type='button' class='btn btn-sm' data-resume-job='{_esc(j['id'])}'>"
                 f"{_esc(t(lang, 'resume_job'))}</button>"
             )
 
@@ -855,7 +927,7 @@ def _render_telemetry_strip(summary: dict[str, Any], lang: str) -> str:
                 "<span class='hbar-empty'></span></button>"
             )
             continue
-        tot_h = max(12, round(tot / max_h * 54))
+        tot_h = max(12, round(tot / max_h * 48))
         fail_h = round(fail_n / tot * tot_h) if fail_n else 0
         ok_h = max(0, tot_h - fail_h)
         title = (
@@ -944,19 +1016,21 @@ def _render_date_nav(day: str, available_days: list[str], lang: str) -> str:
     today = datetime.now().astimezone().strftime("%Y-%m-%d")
     prev_day, next_day = _adjacent_day(day, -1), _adjacent_day(day, 1)
     today_btn = (
-        f"<a class='btn btn-sm btn-ghost' href='?day={_esc(today)}'>{_esc(t(lang, 'today'))}</a>"
+        f"<a class='btn btn-sm btn-ghost' href='?day={_esc(today)}&view=sessions'>"
+        f"{_esc(t(lang, 'today'))}</a>"
         if day != today
         else ""
     )
     return (
-        "<div class='actions' style='gap:4px'>"
-        f"<a class='btn btn-sm btn-ghost' href='?day={_esc(prev_day)}' "
+        "<div class='actions' style='gap:5px'>"
+        f"<a class='btn btn-sm' href='?day={_esc(prev_day)}&view=sessions' "
         f"title='{_esc(t(lang, 'prev'))}'>&lsaquo;</a>"
         "<form method='get' action='' class='inline-form'>"
+        "<input type='hidden' name='view' value='sessions'>"
         f"<input type='date' name='day' value='{_esc(day)}' onchange='this.form.submit()' "
-        "style='height:26px;padding:0 8px;font-size:12px'>"
+        "style='height:28px;padding:0 10px;font-size:12px'>"
         "</form>"
-        f"<a class='btn btn-sm btn-ghost' href='?day={_esc(next_day)}' "
+        f"<a class='btn btn-sm' href='?day={_esc(next_day)}&view=sessions' "
         f"title='{_esc(t(lang, 'next'))}'>&rsaquo;</a>"
         f"{today_btn}</div>"
     )
@@ -994,7 +1068,7 @@ def _render_audit_section(
         if len(entries) < 2000:
             next_lim = min(2000, total_day)
             trunc_pill += (
-                f"<a class='btn btn-sm' href='?day={_esc(day)}&limit={next_lim}'>"
+                f"<a class='btn btn-sm' href='?day={_esc(day)}&limit={next_lim}&view=audit'>"
                 f"{'加载更多' if zh else 'Load more'}</a>"
             )
     if shell_commands_logged:
@@ -1078,7 +1152,11 @@ def _render_audit_section(
                 chips_html.append(_pill(lbl, "info"))
             elif kind == "snapshot":
                 chips_html.append(_pill(lbl, "pill-muted"))
-                chips_html.extend(_render_snapshot_actions(fval, day, lang, restored_snapshots))
+                chips_html.extend(
+                    _render_snapshot_actions(
+                        fval, day, lang, restored_snapshots, return_view="audit"
+                    )
+                )
             else:
                 chips_html.append(_pill(lbl, "pill-muted"))
 
@@ -1162,9 +1240,10 @@ def _render_audit_section(
         f"{trunc_pill}{redact_pill}</div>"
         f"{nav_html}</div>"
         f"{telem_html}{alert_html}"
-        "<div class='form-row' style='margin-bottom:8px'>"
+        "<div class='form-row' style='margin-bottom:10px'>"
         f"<input id='audit-q' type='text' placeholder='{_esc(t(lang, 'search_ph'))}' "
         "style='min-width:240px;flex:1'>"
+        "<div class='view-tabs'>"
         f"<button type='button' class='tab active' data-af='all'>"
         f"{_esc(t(lang, 'af_all'))} ({summary['total']})</button>"
         f"<button type='button' class='tab' data-af='fail'>"
@@ -1175,6 +1254,7 @@ def _render_audit_section(
         f"{_esc(t(lang, 'af_fs'))} ({cats['fs_shell']})</button>"
         f"<button type='button' class='tab' data-af='orch'>"
         f"{_esc(t(lang, 'af_orch'))} ({cats['orch']})</button>"
+        "</div>"
         "<button type='button' id='collapse-polls-btn' class='btn'>"
         f"{_esc(t(lang, 'fold_polls'))}</button>"
         "<button type='button' id='sort-dur-btn' class='btn'>"
@@ -1246,7 +1326,7 @@ def _render_protocol_layer(snapshot: dict[str, Any], lang: str) -> str:
     os_info, disk = dev["os"], dev["disk"]
     free_gb = round(disk["freeBytes"] / (1024**3), 1)
     host_meta = (
-        f"{os_info['platform']} {os_info['productVersion']} ({os_info['arch']}) · "
+        f"{_human_os_label(os_info)} · "
         f"{t(lang, 'uptime')} {_fmt_uptime(int(dev['uptimeSeconds']), lang)} · "
         f"{t(lang, 'disk')} {disk['usedPercent']}% ({free_gb} GB {t(lang, 'free')})"
     )
@@ -1261,7 +1341,7 @@ def _render_protocol_layer(snapshot: dict[str, Any], lang: str) -> str:
         "<div class='layer-title'>"
         "<span class='layer-caret'>▸</span>"
         f"<span>{_esc(t(lang, 'l01_title'))}</span>"
-        f"<span class='xs'>· {_esc(client_sum)} · {_esc(local_listen or 'localhost')}</span>"
+        f"<span class='muted xs'>· {_esc(client_sum)} · {_esc(local_listen or 'localhost')}</span>"
         "</div></summary>"
         "<div class='layer-fold-body'><div class='proto-grid'>"
         "<div class='proto-card'>"
@@ -1358,7 +1438,7 @@ def _render_capabilities_layer(snapshot: dict[str, Any], lang: str) -> str:
         "<div class='layer-title'>"
         "<span class='layer-caret'>▸</span>"
         f"<span>{_esc(t(lang, 'l02_title'))}</span>"
-        f"<span class='xs'>· {_esc(cap_summary)}{_esc(dom_sum)}</span>"
+        f"<span class='muted xs'>· {_esc(cap_summary)}{_esc(dom_sum)}</span>"
         "</div></summary>"
         f"<div class='layer-fold-body'><div class='cap-grid'>{''.join(cards)}</div>"
         f"{stack_drawer}</div></details>"
@@ -1401,7 +1481,11 @@ def _render_timeline_item(
                     f"data-open-job='{_esc(fval)}'>{_esc(lbl)}</button>"
                 )
         elif kind == "snapshot" and day:
-            chip_parts.extend(_render_snapshot_actions(fval, day, lang, restored_snapshots))
+            chip_parts.extend(
+                _render_snapshot_actions(
+                    fval, day, lang, restored_snapshots, return_view="sessions"
+                )
+            )
     chips_html = "".join(chip_parts)
     err_box = (
         f"<div class='err-inline'>{rule_html} {_esc(item['error_headline'])}</div>"
@@ -1471,6 +1555,7 @@ def _render_session_detail(
                 "<form method='post' action='' class='inline-form' "
                 f"data-confirm='{_esc(t(lang, 'confirm_cancel_job'))}'>"
                 "<input type='hidden' name='action' value='cancel_job'>"
+                "<input type='hidden' name='view' value='sessions'>"
                 f"<input type='hidden' name='day' value='{_esc(day)}'>"
                 f"<input type='hidden' name='job_id' value='{_esc(latest_j['id'])}'>"
                 f"<button type='submit' class='btn btn-danger btn-sm'>{_esc(t(lang, 'cancel'))}"
@@ -1489,6 +1574,7 @@ def _render_session_detail(
                 "<form method='post' action='' class='inline-form' "
                 f"data-confirm='{_esc(t(lang, 'confirm_cancel_wf'))}'>"
                 "<input type='hidden' name='action' value='cancel_workflow'>"
+                "<input type='hidden' name='view' value='sessions'>"
                 f"<input type='hidden' name='day' value='{_esc(day)}'>"
                 f"<input type='hidden' name='workflow_id' value='{_esc(wf['id'])}'>"
                 f"<button type='submit' class='btn btn-danger btn-sm'>{_esc(t(lang, 'cancel'))}"
@@ -1498,6 +1584,7 @@ def _render_session_detail(
             ctrl_btns.append(
                 "<form method='post' action='' class='inline-form'>"
                 "<input type='hidden' name='action' value='resume_workflow'>"
+                "<input type='hidden' name='view' value='sessions'>"
                 f"<input type='hidden' name='day' value='{_esc(day)}'>"
                 f"<input type='hidden' name='workflow_id' value='{_esc(wf['id'])}'>"
                 f"<button type='submit' class='btn btn-primary btn-sm'>"
@@ -1810,7 +1897,7 @@ def _render_session_explorer(
         )
 
     filter_pills = (
-        "<div class='actions' style='gap:5px'>"
+        "<div class='actions' style='gap:4px'>"
         f"<button type='button' class='pill-btn active' data-sf='all'>"
         f"{_esc(t(lang, 'sf_all'))}</button>"
         f"<button type='button' class='pill-btn' data-sf='active'>"
@@ -1849,14 +1936,12 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
     roots = [str(r) for r in (proto.get("roots") or [])]
 
     datalist_opts = "".join(f"<option value='{_esc(p)}'>" for p in suggested)
-    unset_lbl = "未设置（按四区基线）" if zh else "unset (4-zone baseline)"
-    baseline = f"{'当前' if zh else 'Active'} config.roots: " + (
-        ", ".join(roots) if roots else unset_lbl
-    )
+    unset_lbl = "按默认四区基线" if zh else "4-zone baseline"
+    baseline = f"{'根目录' if zh else 'Roots'}: " + (", ".join(roots) if roots else unset_lbl)
 
     add_form = (
         f"<form method='post' action='?day={_esc(day)}' class='row' "
-        "style='gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap'>"
+        "style='gap:8px;align-items:center;margin-bottom:14px;flex-wrap:wrap'>"
         "<input type='hidden' name='action' value='upsert_path_rule'>"
         "<input type='hidden' name='view' value='permissions'>"
         "<input type='text' name='path' list='dg-suggested-paths' required "
@@ -1932,11 +2017,11 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
         f"<th>{'快捷切换' if zh else 'Actions'}</th>"
         f"</tr></thead><tbody>{''.join(rows_html)}</tbody></table>"
         if rows_html
-        else f"<div class='muted xs' style='padding:10px 0'>{_esc(t(lang, 'perm_empty'))}</div>"
+        else f"<div class='muted sm' style='padding:12px 0'>{_esc(t(lang, 'perm_empty'))}</div>"
     )
 
     sim_html = (
-        "<div class='telem-card' style='margin-top:14px'>"
+        "<div class='telem-card' style='margin-top:16px'>"
         f"<div class='telem-head'><strong>{_esc(t(lang, 'perm_sim_title'))}</strong></div>"
         "<form id='perm-check-form' class='row' style='gap:8px;align-items:center'>"
         f"<input type='text' id='perm-check-input' placeholder='{_esc(t(lang, 'perm_sim_ph'))}' "
@@ -1949,252 +2034,13 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
 
     return (
         "<div class='panel'>"
-        "<div class='telem-head' style='margin-bottom:8px'>"
-        f"<strong>{_esc(t(lang, 'perm_title'))}</strong>"
+        "<div class='panel-head' style='margin-bottom:6px'>"
+        f"<h2>{_esc(t(lang, 'perm_title'))}</h2>"
         f"<span class='muted xs'>{_esc(baseline)}</span>"
         "</div>"
-        f"<div class='muted xs' style='margin-bottom:12px'>{_esc(t(lang, 'perm_scope_note'))}</div>"
+        f"<div class='muted sm' style='margin-bottom:14px'>{_esc(t(lang, 'perm_scope_note'))}</div>"
         f"{add_form}{table_html}{sim_html}</div>"
     )
-
-
-def _render_sessions_layer(snapshot: dict[str, Any], day: str, lang: str) -> str:
-    entries = snapshot["audit_entries"]
-    jobs = snapshot["jobs"]
-    workflows = snapshot["workflows"]
-    audit_total = snapshot.get("audit_total")
-    display_total = audit_total if isinstance(audit_total, int) else len(entries)
-    shell_logged = bool(
-        (snapshot.get("protocol") or {}).get(
-            "shell_commands_logged", snapshot.get("shell_commands_logged", False)
-        )
-    )
-    viewer_local = bool(
-        (snapshot.get("protocol") or {}).get(
-            "viewer_local", snapshot.get("viewer_local", True)
-        )
-    )
-    tz_lbl = _local_tz_label()
-
-    sessions = build_sessions(entries, jobs, workflows, day=day, lang=lang)
-    job_sid_map: dict[str, str] = {}
-    for s in sessions:
-        if s["kind"] == "job":
-            for jid in s.get("all_job_ids") or []:
-                job_sid_map[jid] = str(s["id"])
-
-    restored_raw = snapshot.get("restored_snapshots") or ()
-    restored_set = {str(s) for s in restored_raw}
-    failed_calls = sum(1 for e in entries if e.get("ok") is not True)
-    explorer_html = _render_session_explorer(
-        sessions,
-        job_sid_map,
-        day,
-        display_total,
-        failed_calls,
-        lang,
-        restored_snapshots=restored_set,
-    )
-    audit_html = _render_audit_section(
-        entries,
-        day,
-        snapshot["available_days"],
-        lang,
-        audit_total=audit_total,
-        shell_commands_logged=shell_logged,
-        viewer_local=viewer_local,
-        show_date_nav=False,
-        restored_snapshots=restored_set,
-        job_sid_map=job_sid_map,
-    )
-    jobs_html = (
-        f"<div data-view-panel='jobs' class='hide'>"
-        f"{_render_jobs_section(jobs, day, lang)}</div>"
-    )
-    wfs_html = (
-        f"<div data-view-panel='workflows' class='hide'>"
-        f"{_render_workflows_section(workflows, day, lang)}</div>"
-    )
-    rules_n = len(snapshot.get("path_rules") or [])
-    perms_html = (
-        f"<div data-view-panel='permissions' class='hide'>"
-        f"{_render_permissions_section(snapshot, day, lang)}</div>"
-    )
-    has_ss = isinstance(snapshot.get("self_service"), dict)
-    grants = snapshot.get("oauth_grants") or []
-    sec_tab_btn = (
-        "<button type='button' role='tab' aria-selected='false' class='tab' "
-        "data-view='security'>"
-        f"{_esc(t(lang, 'view_security'))} ({len(grants)})</button>"
-        if has_ss
-        else ""
-    )
-    sec_html = (
-        f"<div data-view-panel='security' class='hide'>"
-        f"{_render_security_section(snapshot, day, lang)}</div>"
-        if has_ss
-        else ""
-    )
-
-    view_tabs = (
-        "<div class='view-tabs' role='tablist'>"
-        "<button type='button' role='tab' aria-selected='true' class='tab active' "
-        "data-view='sessions'>"
-        f"{_esc(t(lang, 'view_sessions'))} ({len(sessions)})</button>"
-        "<button type='button' role='tab' aria-selected='false' class='tab' data-view='audit'>"
-        f"{_esc(t(lang, 'view_audit'))} ({display_total})</button>"
-        "<button type='button' role='tab' aria-selected='false' class='tab' data-view='jobs'>"
-        f"{_esc(t(lang, 'view_jobs'))} ({len(jobs)})</button>"
-        "<button type='button' role='tab' aria-selected='false' class='tab' "
-        "data-view='workflows'>"
-        f"{_esc(t(lang, 'view_workflows'))} ({len(workflows)})</button>"
-        "<button type='button' role='tab' aria-selected='false' class='tab' "
-        "data-view='permissions'>"
-        f"{_esc(t(lang, 'view_permissions'))} ({rules_n})</button>"
-        f"{sec_tab_btn}"
-        "</div>"
-    )
-
-    return (
-        "<section id='layer-sessions' class='layer-sec'>"
-        "<div class='layer-head' style='margin-bottom:14px'>"
-        "<div class='layer-title'>"
-        f"{view_tabs}"
-        f"<span class='muted xs'>{_esc(tz_lbl)}</span>"
-        "</div>"
-        f"{_render_date_nav(day, snapshot['available_days'], lang)}</div>"
-        f"{explorer_html}{audit_html}{jobs_html}{wfs_html}{perms_html}{sec_html}</section>"
-    )
-
-
-def _render_self_service_drawers(snapshot: dict[str, Any], lang: str) -> str:
-    ss = snapshot.get("self_service")
-    if not isinstance(ss, dict):
-        return ""
-    zh = lang != "en"
-    fleet_nodes = snapshot.get("fleet_nodes") or []
-    hub_self = str(ss.get("hub_self_name") or snapshot.get("hub_self_name") or "hub")
-    hub_mcp = str(ss.get("hub_self_mcp_url") or "")
-    root_mcp = str(ss.get("root_mcp_url") or "")
-    tailnet_only = bool(ss.get("tailnet_only"))
-
-    add_sum = (
-        "+ 添加新机器节点 — 一键生成安装与反向接入命令"
-        if zh
-        else "+ Add Machine Node — Generate Install & Join Command"
-    )
-    add_ph = "机器标识，如 gcp-tw、aliyun、mbp-air" if zh else "Node name, e.g. gcp-tw"
-    hm_ro = "Hub 默认: 仅只读 (推荐)" if zh else "Hub Mode: Read-Only"
-    hm_rw = "Hub 默认: 正常读写" if zh else "Hub Mode: Read & Write"
-    hm_lk = "Hub 默认: 锁定 (按需限时解锁)" if zh else "Hub Mode: Locked"
-    mm_rw = "节点本地上限: 允许读写" if zh else "Node Ceiling: Normal"
-    mm_ro = "节点本地上限: 锁死只读" if zh else "Node Ceiling: Read-Only"
-    add_drawer = (
-        "<details id='add-node-drawer' class='drawer-panel'>"
-        f"<summary style='font-weight:600;color:var(--text)'>{_esc(add_sum)}</summary>"
-        "<div class='muted xs' style='margin-top:6px'>"
-        + (
-            "新机器无需公网 IP、无需配子域名、无需装 cloudflared；"
-            "在下方填好机器名点击生成，去目标机器终端粘贴一次即可自动安装并反向连入本 Hub。"
-            if zh
-            else "No public IP, DNS subdomain, or cloudflared needed on worker machines."
-        )
-        + "</div>"
-        "<form id='add-node-form' class='form-row' style='margin-top:10px'>"
-        "<input id='add-node-name' type='text' name='node_name' required "
-        "pattern='[A-Za-z0-9][A-Za-z0-9_-]{0,63}' "
-        f"placeholder='{_esc(add_ph)}' style='min-width:210px'>"
-        "<select name='hub_mode'>"
-        f"<option value='read_only'>{_esc(hm_ro)}</option>"
-        f"<option value='normal'>{_esc(hm_rw)}</option>"
-        f"<option value='locked'>{_esc(hm_lk)}</option>"
-        "</select>"
-        "<select name='max_mode'>"
-        f"<option value='normal'>{_esc(mm_rw)}</option>"
-        f"<option value='read_only'>{_esc(mm_ro)}</option>"
-        "</select>"
-        "<select name='ttl_seconds'>"
-        f"<option value='600'>{'接入码 10 分钟有效' if zh else 'TTL: 10m'}</option>"
-        f"<option value='3600'>{'接入码 1 小时有效' if zh else 'TTL: 1h'}</option>"
-        "</select>"
-        "<button id='add-node-submit' type='submit' class='btn btn-primary'>"
-        f"{'生成接入码与一键命令' if zh else 'Generate Join Command'}</button>"
-        "</form>"
-        "<div id='add-node-out' class='hide' style='margin-top:10px'></div>"
-        "</details>"
-    )
-
-    ep_rows: list[str] = [
-        "<div class='cmd-block'>"
-        f"<span class='pill acc'>{_esc(hub_self)} (Hub)</span>"
-        f"<code>{_esc(hub_mcp)}</code>"
-        f"<button type='button' class='btn btn-sm btn-primary' data-copy='{_esc(hub_mcp)}'>"
-        f"{'复制专属 MCP' if zh else 'Copy MCP URL'}</button></div>"
-    ]
-    for n in fleet_nodes:
-        nname = str(n["name"])
-        nmcp = str(n.get("mcp_url") or "")
-        st_cls = "ok" if n.get("online") else "warn"
-        ep_rows.append(
-            "<div class='cmd-block'>"
-            f"<span class='pill {st_cls}'>{_esc(nname)}</span>"
-            f"<code>{_esc(nmcp)}</code>"
-            f"<button type='button' class='btn btn-sm btn-primary' data-copy='{_esc(nmcp)}'>"
-            f"{'复制专属 MCP' if zh else 'Copy MCP URL'}</button></div>"
-        )
-
-    plane_tip = (
-        "当前控制台仅限 Tailscale 内网访问；下方复制的 MCP 地址走公网隧道供云端连接。"
-        "且当前浏览器已登录控制台，OAuth 跳转授权时自动跳入内网免密一键批准！"
-        if (zh and tailnet_only)
-        else (
-            "当前浏览器已登录控制台，在同一浏览器中添加连接器跳转授权时将自动免密批准。"
-            if zh
-            else "Current browser session is active: OAuth /approve here is passwordless."
-        )
-    )
-    conn_sum = (
-        "接入 AI 客户端 — 一键复制 MCP 连接器地址与免密配对码"
-        if zh
-        else "Connect AI Clients — Copy MCP URLs & Pairing Code"
-    )
-    sec1_lbl = (
-        "1. 单机物理隔离 MCP 地址（推荐：客户端仅能看见并操作对应单机）"
-        if zh
-        else "1. Isolated Per-Machine MCP Endpoints (Recommended)"
-    )
-    sec2_lbl = (
-        "2. 统一总入口 MCP 地址（授权页默认全禁，按需为该客户端勾选一台或多台机器）"
-        if zh
-        else "2. Unified Root MCP Endpoint (Per-Token Device Matrix on /approve)"
-    )
-    pair_hint = (
-        "跨设备（如手机未登录浏览器）授权免输长密码："
-        if zh
-        else "Approving on another device:"
-    )
-    connect_drawer = (
-        "<details id='connect-ai-drawer' class='drawer-panel'>"
-        f"<summary style='font-weight:600;color:var(--text)'>{_esc(conn_sum)}</summary>"
-        f"<div class='muted xs' style='margin-top:6px'>{_esc(plane_tip)}</div>"
-        "<div style='margin-top:10px'>"
-        f"<strong>{_esc(sec1_lbl)}</strong>"
-        f"{''.join(ep_rows)}</div>"
-        "<div style='margin-top:12px'>"
-        f"<strong>{_esc(sec2_lbl)}</strong>"
-        "<div class='cmd-block'>"
-        f"<span class='pill info'>{'总入口' if zh else 'Fleet Root'}</span>"
-        f"<code>{_esc(root_mcp)}</code>"
-        f"<button type='button' class='btn btn-sm' data-copy='{_esc(root_mcp)}'>"
-        f"{'复制总入口地址' if zh else 'Copy Root URL'}</button></div></div>"
-        "<div class='form-row' style='margin-top:12px'>"
-        f"<span class='muted xs'>{_esc(pair_hint)}</span>"
-        "<button type='button' id='issue-pair-btn' class='btn btn-sm'>"
-        f"{'生成 90 秒一次性配对码' if zh else 'Generate 90s Pairing Code'}</button>"
-        "<div id='pair-code-out' class='actions hide'></div>"
-        "</div></details>"
-    )
-    return add_drawer + connect_drawer
 
 
 def _render_security_section(snapshot: dict[str, Any], day: str, lang: str) -> str:
@@ -2213,7 +2059,7 @@ def _render_security_section(snapshot: dict[str, Any], day: str, lang: str) -> s
             "<input type='hidden' name='action' value='revoke_all_oauth'>"
             "<input type='hidden' name='view' value='security'>"
             "<button type='submit' class='btn btn-sm btn-danger'>"
-            f"{'一键吊销全部客户端' if zh else 'Revoke All Clients'}</button></form>"
+            f"{'吊销全部客户端' if zh else 'Revoke All Clients'}</button></form>"
         )
 
     grant_rows: list[str] = []
@@ -2227,10 +2073,10 @@ def _render_security_section(snapshot: dict[str, Any], day: str, lang: str) -> s
                 mode_zh = "只读" if ng["mode"] == "read_only" else "读写"
                 mode_lbl = mode_zh if zh else str(ng["mode"])
                 tone = "warn" if ng["mode"] == "read_only" else "ok"
-                pills_list.append(_pill(f"{ng['node']}: {mode_lbl}", tone))
+                pills_list.append(_pill(f"{ng['node']} · {mode_lbl}", tone))
             scope_pills = "".join(pills_list) or _pill("无授权设备" if zh else "none", "bad")
         else:
-            scope_pills = _pill("Hub 本机读写" if zh else "Hub local RW", "info")
+            scope_pills = _pill("本机读写" if zh else "Local RW", "info")
         tok_meta = (
             f"{int(g.get('access_count') or 0)} access · {int(g.get('refresh_count') or 0)} refresh"
         )
@@ -2262,15 +2108,15 @@ def _render_security_section(snapshot: dict[str, Any], day: str, lang: str) -> s
     grants_table = (
         "<table><thead><tr>"
         f"<th>{'已授权客户端' if zh else 'Authorized Client'}</th>"
-        f"<th>{'允许访问的设备范围' if zh else 'Granted Device Scopes'}</th>"
+        f"<th>{'设备授权范围' if zh else 'Granted Scopes'}</th>"
         f"<th>{'活跃令牌与最近签发' if zh else 'Active Tokens & Issued'}</th>"
         f"<th>{'操作' if zh else 'Action'}</th>"
         f"</tr></thead><tbody>{''.join(grant_rows)}</tbody></table>"
         if grant_rows
         else (
-            "<div class='muted xs' style='padding:10px 0'>"
+            "<div class='muted sm' style='padding:12px 0'>"
             + (
-                "当前暂无活跃的 OAuth 客户端令牌。点击顶部「接入 AI 客户端」复制 MCP 地址即可接入。"
+                "当前暂无活跃的 OAuth 客户端令牌。点击右上角「接入 AI 客户端」复制地址即可添加。"
                 if zh
                 else "No active OAuth client tokens yet."
             )
@@ -2279,16 +2125,16 @@ def _render_security_section(snapshot: dict[str, Any], day: str, lang: str) -> s
     )
 
     pw_head = (
-        "修改或随机轮换 Owner 登录密码（加盐 scrypt · 热生效）"
+        "修改 Owner 控制台密码（加盐 scrypt · 立即热生效）"
         if zh
         else "Rotate Owner Password (scrypt · Live)"
     )
-    pw_gen_lbl = "随机生成 24 位强密码并复制" if zh else "Generate 24-Char Password & Copy"
+    pw_gen_lbl = "随机生成 24 位强密码" if zh else "Generate 24-Char Password"
     pw_cur_ph = "当前 Owner 密码（或一次性配对码）" if zh else "Current Owner password"
     pw_new_ph = "新 Owner 密码（至少 10 位）" if zh else "New password (>=10 chars)"
-    sec_h2 = "已授权 AI 连接器与密码安全" if zh else "Authorized MCP Clients & Owner Password"
+    sec_h2 = "已授权 AI 客户端" if zh else "Authorized MCP Clients"
     pw_card = (
-        "<div class='telem-card' style='margin-top:16px'>"
+        "<div class='telem-card' style='margin-top:20px'>"
         "<div class='telem-head'>"
         f"<strong>{_esc(pw_head)}</strong>"
         "<button type='button' id='gen-pw-btn' class='btn btn-sm'>"
@@ -2296,9 +2142,9 @@ def _render_security_section(snapshot: dict[str, Any], day: str, lang: str) -> s
         "</div>"
         "<form id='pw-change-form' class='form-row'>"
         "<input type='password' name='current_password' required "
-        f"placeholder='{_esc(pw_cur_ph)}' style='min-width:220px'>"
+        f"placeholder='{_esc(pw_cur_ph)}' style='min-width:240px;flex:1'>"
         "<input id='new-pw-input' type='password' name='new_password' required minlength='10' "
-        f"placeholder='{_esc(pw_new_ph)}' style='min-width:240px;flex:1'>"
+        f"placeholder='{_esc(pw_new_ph)}' style='min-width:240px;flex:1.2'>"
         "<button type='submit' class='btn btn-primary'>"
         f"{'保存新密码' if zh else 'Update Password'}</button>"
         "</form>"
@@ -2315,206 +2161,713 @@ def _render_security_section(snapshot: dict[str, Any], day: str, lang: str) -> s
     )
 
 
-def _render_fleet_strip(snapshot: dict[str, Any], day: str, lang: str) -> str:
+def _render_self_service_modals(snapshot: dict[str, Any], lang: str) -> str:
+    ss = snapshot.get("self_service")
+    if not isinstance(ss, dict):
+        return ""
     zh = lang != "en"
+    fleet_nodes = snapshot.get("fleet_nodes") or []
+    hub_self = str(ss.get("hub_self_name") or snapshot.get("hub_self_name") or "hub")
+    hub_mcp = str(ss.get("hub_self_mcp_url") or "")
+    root_mcp = str(ss.get("root_mcp_url") or "")
+    tailnet_only = bool(ss.get("tailnet_only"))
+
+    add_ph = "如 gcp-tw、aliyun-hk、mbp-air" if zh else "e.g. gcp-tw, mbp-air"
+    hm_ro = "仅只读（推荐）" if zh else "Read-Only (Recommended)"
+    hm_rw = "正常读写" if zh else "Normal Read & Write"
+    hm_lk = "默认锁定（按需临时解锁）" if zh else "Locked by Default"
+    mm_rw = "允许读写" if zh else "Allow Read & Write"
+    mm_ro = "本机锁死只读" if zh else "Lock to Read-Only"
+
+    add_modal = (
+        "<div id='add-node-modal' class='modal-backdrop hide' role='dialog' aria-modal='true'>"
+        "<div class='modal-card'>"
+        "<div class='modal-head'><div>"
+        f"<h3>{'添加新机器节点' if zh else 'Add Machine Node'}</h3>"
+        "<p class='modal-sub'>"
+        + (
+            "新机器无需公网 IP、无需配置子域名或隧道。"
+            "生成一次性命令后，在目标机器终端粘贴执行即可反向连入。"
+            if zh
+            else "No public IP, DNS subdomain, or tunnel required on worker machines."
+        )
+        + "</p></div>"
+        "<button type='button' class='modal-close' data-close-modal='add-node-modal' "
+        "aria-label='Close'>&times;</button></div>"
+        "<form id='add-node-form'>"
+        "<div class='field'>"
+        f"<label for='add-node-name'>{'机器标识名称' if zh else 'Machine Identifier'}</label>"
+        "<input id='add-node-name' type='text' name='node_name' required "
+        "pattern='[A-Za-z0-9][A-Za-z0-9_-]{0,63}' "
+        f"placeholder='{_esc(add_ph)}'>"
+        "</div>"
+        "<div class='field-grid'>"
+        "<div class='field'>"
+        f"<label>{'中枢默认访问权限' if zh else 'Default Access Mode'}</label>"
+        "<select name='hub_mode'>"
+        f"<option value='read_only'>{_esc(hm_ro)}</option>"
+        f"<option value='normal'>{_esc(hm_rw)}</option>"
+        f"<option value='locked'>{_esc(hm_lk)}</option>"
+        "</select></div>"
+        "<div class='field'>"
+        f"<label>{'目标机器权限上限' if zh else 'Node Local Ceiling'}</label>"
+        "<select name='max_mode'>"
+        f"<option value='normal'>{_esc(mm_rw)}</option>"
+        f"<option value='read_only'>{_esc(mm_ro)}</option>"
+        "</select></div></div>"
+        "<div class='form-row' style='margin-top:16px;justify-content:space-between'>"
+        "<select name='ttl_seconds'>"
+        f"<option value='600'>{'接入码 10 分钟内有效' if zh else 'Code valid for 10m'}</option>"
+        f"<option value='3600'>{'接入码 1 小时内有效' if zh else 'Code valid for 1h'}</option>"
+        "</select>"
+        "<button id='add-node-submit' type='submit' class='btn btn-primary'>"
+        f"{'生成接入命令' if zh else 'Generate Command'}</button>"
+        "</div></form>"
+        "<div id='add-node-out' class='hide' style='margin-top:16px'></div>"
+        "</div></div>"
+    )
+
+    ep_items: list[str] = [
+        "<div class='endpoint-item'>"
+        "<div class='endpoint-meta'>"
+        "<div class='endpoint-name'>"
+        "<span class='dot'></span>"
+        f"<span>{_esc(hub_self)}</span>"
+        f"{_pill('中枢主机' if zh else 'Hub', 'acc')}</div>"
+        f"<div class='endpoint-url'>{_esc(hub_mcp)}</div></div>"
+        f"<button type='button' class='btn btn-sm btn-primary' data-copy='{_esc(hub_mcp)}'>"
+        f"{'复制地址' if zh else 'Copy'}</button></div>"
+    ]
+    for n in fleet_nodes:
+        nname = str(n["name"])
+        nmcp = str(n.get("mcp_url") or "")
+        online = bool(n.get("online"))
+        dot_c = "dot" if online else "dot off-dot"
+        st_lbl = ("在线" if online else "离线") if zh else ("Online" if online else "Offline")
+        ep_items.append(
+            "<div class='endpoint-item'>"
+            "<div class='endpoint-meta'>"
+            "<div class='endpoint-name'>"
+            f"<span class='{dot_c}'></span>"
+            f"<span>{_esc(nname)}</span>"
+            f"{_pill(st_lbl, 'ok' if online else '')}</div>"
+            f"<div class='endpoint-url'>{_esc(nmcp)}</div></div>"
+            f"<button type='button' class='btn btn-sm btn-primary' data-copy='{_esc(nmcp)}'>"
+            f"{'复制地址' if zh else 'Copy'}</button></div>"
+        )
+
+    plane_tip = (
+        "复制下方 MCP 地址粘贴至 Gemini、Claude 或 Cursor。"
+        "当前浏览器已登录内网控制台，跳转授权时将自动免密一键批准。"
+        if (zh and tailnet_only)
+        else (
+            "复制下方任一 MCP 地址添加至 AI 客户端。当前浏览器已登录，跳转授权时将自动免密批准。"
+            if zh
+            else (
+                "Copy an MCP URL into your AI client. "
+                "OAuth approval in this browser is passwordless."
+            )
+        )
+    )
+    sec1_title = (
+        "单机物理隔离地址（推荐 · 仅能访问对应单台设备）"
+        if zh
+        else "Isolated Per-Device URLs (Recommended)"
+    )
+    sec2_title = (
+        "多机统一总入口（授权时按需勾选多台设备）"
+        if zh
+        else "Unified Multi-Device Root URL"
+    )
+    pair_prompt = (
+        "在手机或其他未登录浏览器上批准授权？"
+        if zh
+        else "Approving on another device?"
+    )
+    connect_modal = (
+        "<div id='connect-ai-modal' class='modal-backdrop hide' role='dialog' aria-modal='true'>"
+        "<div class='modal-card'>"
+        "<div class='modal-head'><div>"
+        f"<h3>{'接入 AI 客户端' if zh else 'Connect AI Client'}</h3>"
+        f"<p class='modal-sub'>{_esc(plane_tip)}</p></div>"
+        "<button type='button' class='modal-close' data-close-modal='connect-ai-modal' "
+        "aria-label='Close'>&times;</button></div>"
+        "<div class='modal-section' style='margin-top:0'>"
+        f"<div class='modal-sec-title'><span>{_esc(sec1_title)}</span></div>"
+        f"<div class='endpoint-list'>{''.join(ep_items)}</div></div>"
+        "<div class='modal-section'>"
+        f"<div class='modal-sec-title'><span>{_esc(sec2_title)}</span></div>"
+        "<div class='endpoint-item'>"
+        "<div class='endpoint-meta'>"
+        f"<div class='endpoint-name'>{_pill('总入口' if zh else 'Fleet Root', 'info')}</div>"
+        f"<div class='endpoint-url'>{_esc(root_mcp)}</div></div>"
+        f"<button type='button' class='btn btn-sm' data-copy='{_esc(root_mcp)}'>"
+        f"{'复制地址' if zh else 'Copy'}</button></div></div>"
+        "<div class='modal-divider'>"
+        "<div class='row' style='justify-content:space-between;gap:12px;flex-wrap:wrap'>"
+        f"<span class='muted sm'>{_esc(pair_prompt)}</span>"
+        "<button type='button' id='issue-pair-btn' class='btn btn-sm'>"
+        f"{'生成 90 秒配对码' if zh else 'Generate 90s Pairing Code'}</button></div>"
+        "<div id='pair-code-out' class='actions hide' style='margin-top:10px'></div>"
+        "</div></div></div>"
+    )
+    return add_modal + connect_modal
+
+
+def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
+    zh = lang != "en"
+    dev = snapshot["device"]
+    safety_mode = str(snapshot.get("safety_mode") or dev.get("safetyMode") or "normal")
     fleet_nodes = snapshot.get("fleet_nodes") or []
     hub_link = snapshot.get("hub_link")
     ss = snapshot.get("self_service") if isinstance(snapshot.get("self_service"), dict) else None
-    if not fleet_nodes and not hub_link and ss is None:
-        return ""
+    has_ss = ss is not None
+    grants = snapshot.get("oauth_grants") or []
+    tools = snapshot.get("tools") or []
 
-    parts: list[str] = []
+    online_workers = sum(1 for n in fleet_nodes if n.get("online"))
+    device_total = 1 + len(fleet_nodes)
+    online_total = 1 + online_workers
+
+    # Header Actions
+    if has_ss:
+        header_actions = (
+            "<div class='actions'>"
+            "<button type='button' id='open-connect-ai' class='btn'>"
+            f"{'接入 AI 客户端' if zh else 'Connect AI'}</button>"
+            "<button type='button' id='open-add-node' class='btn btn-primary'>"
+            f"{'+ 添加机器' if zh else '+ Add Machine'}</button>"
+            "</div>"
+        )
+    else:
+        header_actions = (
+            "<div class='actions'>"
+            "<button type='button' class='btn btn-primary' data-goto-page='dispatch'>"
+            f"{'+ 新建任务' if zh else '+ New Task'}</button>"
+            "</div>"
+        )
+
+    # Stat Card 1: Online Devices
+    offline_n = device_total - online_total
+    if offline_n == 0:
+        stat1_foot = (
+            "<span class='actions'><span class='dot pulse'></span>"
+            f"<span>{'全部设备连接正常' if zh else 'All machines online'}</span></span>"
+        )
+    else:
+        stat1_foot = (
+            "<span class='actions'><span class='dot warn-dot'></span>"
+            f"<span>{offline_n} {'台设备当前离线' if zh else 'offline'}</span></span>"
+        )
+
+    # Stat Card 2: Authorized Clients (or Available Tools when standalone)
+    if has_ss:
+        stat2_lbl = "已授权连接器" if zh else "Authorized Clients"
+        stat2_val = str(len(grants))
+        stat2_foot = (
+            f"<span>{'活跃 OAuth 2.1 客户端' if zh else 'Active OAuth 2.1 grants'}</span>"
+            "<button type='button' class='btn btn-sm btn-ghost' data-goto-page='access'>"
+            f"{'管理 →' if zh else 'Manage →'}</button>"
+        )
+    else:
+        stat2_lbl = "可用工具能力" if zh else "Available Tools"
+        stat2_val = str(len(tools))
+        stat2_foot = (
+            f"<span>{'MCP 工具与目录策略' if zh else 'MCP tools & path rules'}</span>"
+            "<button type='button' class='btn btn-sm btn-ghost' data-goto-view='permissions'>"
+            f"{'目录规则 →' if zh else 'Rules →'}</button>"
+        )
+
+    # Stat Card 3: Global Safety Valve
+    valve_hint = (
+        ("正常放行" if zh else "Active")
+        if safety_mode == "normal"
+        else (
+            ("全局只读保护" if zh else "Read-Only")
+            if safety_mode == "read_only"
+            else ("紧急阻断中" if zh else "Paused")
+        )
+    )
+    valve_tone = (
+        "ok" if safety_mode == "normal" else ("warn" if safety_mode == "read_only" else "bad")
+    )
+
+    stats_html = (
+        "<div class='stat-grid'>"
+        "<div class='stat-card'>"
+        f"<div class='stat-label'><span>{'在线设备' if zh else 'Online Devices'}</span></div>"
+        f"<div class='stat-value'>{online_total} "
+        f"<span class='muted' style='font-size:16px;font-weight:500'>/ {device_total}</span></div>"
+        f"<div class='stat-foot'>{stat1_foot}</div></div>"
+        "<div class='stat-card'>"
+        f"<div class='stat-label'><span>{_esc(stat2_lbl)}</span></div>"
+        f"<div class='stat-value'>{_esc(stat2_val)}</div>"
+        f"<div class='stat-foot'>{stat2_foot}</div></div>"
+        "<div class='stat-card'>"
+        "<div class='stat-label'>"
+        f"<span>{'网关全局阀门' if zh else 'Global Safety Mode'}</span>"
+        f"{_pill(valve_hint, valve_tone)}</div>"
+        f"{_render_safety_segmented(safety_mode, day, lang)}"
+        "<div class='stat-foot'><span class='muted xs'>"
+        + (
+            "一键切换所有入口的全局读写或紧急熔断"
+            if zh
+            else "Applies immediately across all incoming MCP calls"
+        )
+        + "</span></div></div></div>"
+    )
+
+    # Optional Worker Uplink Banner (if viewing a worker node's own local console)
+    uplink_html = ""
     if isinstance(hub_link, dict):
         conn = bool(hub_link.get("connected"))
         st_pill = _pill(
-            ("已连入 Hub" if zh else "Connected to Hub")
+            ("已连入中枢" if zh else "Connected to Hub")
             if conn
-            else ("正在重连 Hub" if zh else "Reconnecting to Hub"),
+            else ("正在重连中枢" if zh else "Reconnecting"),
             "ok" if conn else "warn",
         )
         max_m = str(hub_link.get("maxMode") or "normal")
-        parts.append(
-            "<div class='panel' style='margin-bottom:14px'>"
-            "<div class='panel-head' style='margin-bottom:4px'>"
+        ceil_lbl = ("只读上限" if max_m == "read_only" else "允许读写") if zh else max_m
+        uplink_html = (
+            "<div class='surface-card'>"
+            "<div class='row' style='justify-content:space-between;flex-wrap:wrap;gap:10px'>"
             "<div class='actions'>"
-            f"<strong>{'反向接入状态 · Worker Uplink' if zh else 'Worker Uplink'}</strong> "
-            f"{st_pill} "
-            f"{_pill('node:' + str(hub_link.get('nodeName') or ''), 'acc')} "
-            f"{_pill('localCeiling:' + max_m, 'info')}</div>"
+            f"<strong>{'反向接入状态' if zh else 'Hub Uplink'}</strong>"
+            f"{st_pill}"
+            f"{_pill(str(hub_link.get('nodeName') or ''), 'acc')}"
+            f"{_pill(ceil_lbl, 'info')}</div>"
             f"<code class='muted xs'>{_esc(hub_link.get('hubUrl') or '')}</code>"
             "</div>"
             + (
-                f"<div class='muted xs'>{_esc(hub_link.get('lastError'))}</div>"
+                f"<div class='err-inline'>{_esc(hub_link.get('lastError'))}</div>"
                 if hub_link.get("lastError")
                 else ""
             )
             + "</div>"
         )
 
-    if fleet_nodes or (ss is not None and not isinstance(hub_link, dict)):
-        proto = snapshot.get("protocol") if isinstance(snapshot.get("protocol"), dict) else {}
-        pub = str(proto.get("public_base_url") or "")
-        hub_self = str(
-            (ss or {}).get("hub_self_name") or snapshot.get("hub_self_name") or "hub"
-        )
-        online_n = sum(1 for n in fleet_nodes if n.get("online"))
-        rows: list[str] = []
-        if ss is not None:
-            dev_os = (snapshot.get("device") or {}).get("os") or {}
-            hub_os_lbl = " ".join(
-                str(x) for x in (dev_os.get("platform"), dev_os.get("arch")) if x
-            ).strip()
-            hub_mcp_url = str(ss.get("hub_self_mcp_url") or "")
-            hub_safety = str(snapshot.get("safety_mode") or "normal")
-            tools_n = len(snapshot.get("tools") or [])
-            hub_role_pill = _pill("Hub 本机" if zh else "Hub Host", "acc")
-            rows.append(
-                "<tr>"
-                f"<td><code>{_esc(hub_self)}</code> {hub_role_pill} "
-                f"{_pill('在线' if zh else 'online', 'ok')} "
-                f"<span class='muted xs'>{_esc(hub_os_lbl)} · {tools_n} tools</span></td>"
-                f"<td>{_pill('mode:' + hub_safety, 'info')}</td>"
-                "<td><div class='actions' style='flex-wrap:wrap'>"
-                f"<button type='button' class='btn btn-sm' data-copy='{_esc(hub_mcp_url)}'>"
-                f"{'复制专属 MCP 地址' if zh else 'Copy Isolated MCP'}</button>"
-                "</div></td></tr>"
-            )
-        for n in fleet_nodes:
-            nname = str(n["name"])
-            online = bool(n.get("online"))
-            st_pill = _pill(
-                ("在线" if online else "离线") if zh else ("online" if online else "offline"),
-                "ok" if online else "bad",
-            )
-            eff_m = str(n.get("effective_mode") or "read_only")
-            base_m = str(n.get("hub_mode") or "read_only")
-            max_m = str(n.get("max_mode") or "normal")
-            os_obj = n.get("os") if isinstance(n.get("os"), dict) else {}
-            os_lbl = " ".join(
-                str(x)
-                for x in (os_obj.get("platform"), os_obj.get("arch"))
-                if x
-            ).strip()
-            iso_path = (
-                f"{pub}/<pathSecret>/nodes/{nname}/mcp"
-                if pub
-                else f"/<pathSecret>/nodes/{nname}/mcp"
-            )
-            copy_mcp_btn = (
-                f"<button type='button' class='btn btn-sm' data-copy='{_esc(n['mcp_url'])}'>"
-                f"{'复制专属 MCP 地址' if zh else 'Copy MCP'}</button>"
-                if n.get("mcp_url")
-                else ""
-            )
-            reenroll_btn = (
-                f"<button type='button' class='btn btn-sm btn-ghost' "
-                f"data-open-add-node='{_esc(nname)}'>"
-                f"{'接入命令' if zh else 'Join Cmd'}</button>"
-                if ss is not None
-                else ""
-            )
-            lease_pill = ""
-            lease_ctrl = ""
-            if n.get("lease_active"):
-                rem_m = max(1, round(int(n.get("lease_remaining_seconds") or 0) / 60))
-                lease_pill = _pill(
-                    f"租约解锁 {eff_m} ({rem_m}m)" if zh else f"Lease {eff_m} ({rem_m}m)",
-                    "acc",
-                )
-                lease_ctrl = (
-                    f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
-                    "<input type='hidden' name='action' value='clear_node_lease'>"
-                    f"<input type='hidden' name='node_name' value='{_esc(nname)}'>"
-                    "<button type='submit' class='btn btn-sm btn-warn'>"
-                    f"{'收回租约' if zh else 'Revoke Lease'}</button></form>"
-                )
-            elif eff_m in ("locked", "read_only"):
-                lease_ctrl = (
-                    f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
-                    "<input type='hidden' name='action' value='unlock_node_lease'>"
-                    f"<input type='hidden' name='node_name' value='{_esc(nname)}'>"
-                    "<input type='hidden' name='lease_mode' value='normal'>"
-                    "<input type='hidden' name='ttl_seconds' value='900'>"
-                    "<button type='submit' class='btn btn-sm btn-primary'>"
-                    f"{'临时解锁 15m' if zh else 'Unlock 15m'}</button></form>"
-                )
+    # Device Cards Grid
+    cards: list[str] = []
 
-            mode_btns: list[str] = []
-            for m_val, m_lbl in (
-                ("locked", "锁定" if zh else "Locked"),
-                ("read_only", "只读" if zh else "RO"),
-                ("normal", "读写" if zh else "RW"),
-            ):
-                if base_m == m_val and not n.get("lease_active"):
-                    tone = (
-                        "btn-danger"
-                        if m_val == "locked"
-                        else ("btn-warn" if m_val == "read_only" else "btn-primary")
-                    )
-                    mode_btns.append(f"<span class='btn btn-sm {tone}'>{_esc(m_lbl)}</span>")
-                else:
-                    mode_btns.append(
-                        f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
-                        "<input type='hidden' name='action' value='set_node_mode'>"
-                        f"<input type='hidden' name='node_name' value='{_esc(nname)}'>"
-                        f"<input type='hidden' name='hub_mode' value='{m_val}'>"
-                        f"<button type='submit' class='btn btn-sm btn-ghost'>{_esc(m_lbl)}</button>"
-                        "</form>"
-                    )
-            del_confirm = (
-                f"确认从 Hub 移除节点 {nname}？移除后该节点需重新接入。"
-                if zh
-                else f"Remove node {nname} from Hub?"
-            )
-            del_btn = (
-                f"<form method='post' action='?day={_esc(day)}' class='inline-form' "
-                f"data-confirm='{_esc(del_confirm)}'>"
-                "<input type='hidden' name='action' value='delete_node'>"
-                f"<input type='hidden' name='node_name' value='{_esc(nname)}'>"
-                "<button type='submit' class='btn btn-sm btn-ghost'>"
-                f"{'移除' if zh else 'Remove'}</button></form>"
-            )
-            sub_line = (
-                ""
-                if copy_mcp_btn
-                else f"<div class='muted xs'><code>{_esc(iso_path)}</code></div>"
-            )
-            rows.append(
-                "<tr>"
-                f"<td><code>{_esc(nname)}</code> {st_pill} "
-                f"<span class='muted xs'>{_esc(os_lbl)} · "
-                f"{int(n.get('tool_count') or 0)} tools</span>"
-                f"{sub_line}</td>"
-                f"<td>{_pill('hub:' + base_m, 'info')} {lease_pill} "
-                f"{_pill('nodeMax:' + max_m, 'pill-muted')}</td>"
-                f"<td><div class='actions' style='flex-wrap:wrap'>"
-                f"{copy_mcp_btn}{''.join(mode_btns)}{lease_ctrl}{reenroll_btn}{del_btn}"
-                "</div></td></tr>"
-            )
-        title = (
-            f"设备节点总控台 · Fleet Hub ({1 + online_n}/{1 + len(fleet_nodes)} 台设备在线)"
-            if zh
-            else f"Fleet Hub ({1 + online_n}/{1 + len(fleet_nodes)} devices online)"
+    # Card 1: Hub / Current Host
+    hub_name = str(
+        (ss or {}).get("hub_self_name")
+        or snapshot.get("hub_self_name")
+        or dev.get("deviceName")
+        or "hub"
+    )
+    dev_os = dev.get("os") if isinstance(dev.get("os"), dict) else {}
+    disk = dev.get("disk") if isinstance(dev.get("disk"), dict) else {}
+    free_gb = round(int(disk.get("freeBytes") or 0) / (1024**3), 1)
+    uptime_s = _fmt_uptime(int(dev.get("uptimeSeconds") or 0), lang)
+    hub_role = (
+        ("中枢主机" if (fleet_nodes or has_ss) else "当前主机")
+        if zh
+        else ("Hub Host" if (fleet_nodes or has_ss) else "Local Host")
+    )
+    hub_mcp_url = str((ss or {}).get("hub_self_mcp_url") or "")
+    hub_mode_lbl = t(
+        lang,
+        "mode_normal"
+        if safety_mode == "normal"
+        else ("mode_ro" if safety_mode == "read_only" else "mode_paused"),
+    )
+    if hub_mcp_url:
+        hub_foot = (
+            f"<button type='button' class='btn dev-copy-btn' data-copy='{_esc(hub_mcp_url)}'>"
+            f"{'复制专属 MCP 地址' if zh else 'Copy Isolated MCP URL'}</button>"
+            "<button type='button' class='btn' data-goto-view='permissions'>"
+            f"{'目录规则' if zh else 'Rules'}</button>"
         )
-        head_btns = (
-            "<div class='actions'>"
-            f"<button type='button' class='btn btn-sm btn-primary' data-open-add-node=''>"
-            f"{'+ 添加新机器' if zh else '+ Add Machine'}</button>"
-            "</div>"
-            if ss is not None
+    else:
+        hub_foot = (
+            "<button type='button' class='btn dev-copy-btn' data-goto-view='permissions'>"
+            f"{'管理目录读写规则' if zh else 'Manage Directory Rules'}</button>"
+        )
+
+    cards.append(
+        "<article class='device-card'>"
+        "<div>"
+        "<div class='dev-top'>"
+        "<div class='dev-ident'>"
+        f"<div class='dev-icon hub-icon'>{_device_icon_svg(dev_os, is_hub=True)}</div>"
+        "<div>"
+        "<div class='dev-name-row'>"
+        f"<span class='dev-name'>{_esc(hub_name)}</span>"
+        f"{_pill(hub_role, 'acc')}</div>"
+        "<div class='dev-meta'>"
+        f"{_esc(_human_os_label(dev_os))} · "
+        f"<span style='white-space:nowrap'>{len(tools)} {t(lang, 'kpi_tools_unit')}</span>"
+        "</div>"
+        "</div></div>"
+        "<span class='status-badge online'><span class='dot pulse'></span>"
+        f"{'在线' if zh else 'Online'}</span>"
+        "</div>"
+        "<div class='dev-body' style='margin-top:18px'>"
+        "<div class='dev-section-lbl'>"
+        f"<span>{'本机访问状态' if zh else 'Host Access'}</span>"
+        f"<span>{t(lang, 'uptime')} {_esc(uptime_s)} · "
+        f"{free_gb} GB {t(lang, 'free')}</span></div>"
+        "<div class='hub-follow-bar'>"
+        f"<span>{'跟随网关全局阀门' if zh else 'Follows Global Safety Mode'}</span>"
+        f"{_pill(hub_mode_lbl, valve_tone)}</div>"
+        "</div></div>"
+        f"<div class='dev-foot'>{hub_foot}</div>"
+        "</article>"
+    )
+
+    # Cards 2..N: Connected Worker Nodes
+    proto = snapshot.get("protocol") if isinstance(snapshot.get("protocol"), dict) else {}
+    pub = str(proto.get("public_base_url") or "")
+    for n in fleet_nodes:
+        nname = str(n["name"])
+        online = bool(n.get("online"))
+        eff_m = str(n.get("effective_mode") or "read_only")
+        base_m = str(n.get("hub_mode") or "read_only")
+        max_m = str(n.get("max_mode") or "normal")
+        os_obj = n.get("os") if isinstance(n.get("os"), dict) else {}
+        tool_cnt = int(n.get("tool_count") or 0)
+        ceil_note = (
+            (" · 本机锁死只读" if zh else " · Local RO ceiling")
+            if max_m == "read_only"
             else ""
         )
-        parts.append(
-            "<div class='panel' style='margin-bottom:14px'>"
-            "<div class='panel-head'><h2>"
-            f"{_esc(title)}</h2>{head_btns}</div>"
-            "<table><thead><tr>"
-            f"<th>{'设备节点' if zh else 'Device Node'}</th>"
-            f"<th>{'三层权限状态' if zh else '3-Layer Guard'}</th>"
-            f"<th>{'快捷接入与权限控制' if zh else 'Connect & Access Controls'}</th>"
-            f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
+        status_html = (
+            "<span class='status-badge online'><span class='dot pulse'></span>"
+            f"{'在线' if zh else 'Online'}</span>"
+            if online
+            else "<span class='status-badge offline'><span class='dot off-dot'></span>"
+            f"{'离线' if zh else 'Offline'}</span>"
         )
-    return "".join(parts)
+
+        lease_banner = ""
+        if n.get("lease_active"):
+            rem_m = max(1, round(int(n.get("lease_remaining_seconds") or 0) / 60))
+            lease_txt = (
+                f"临时读写解锁中 · 剩余 {rem_m} 分钟"
+                if zh
+                else f"Temporary unlock active · {rem_m}m left"
+            )
+            lease_banner = (
+                "<div class='lease-banner'>"
+                f"<span>{_esc(lease_txt)}</span>"
+                f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
+                "<input type='hidden' name='action' value='clear_node_lease'>"
+                "<input type='hidden' name='view' value='fleet'>"
+                f"<input type='hidden' name='node_name' value='{_esc(nname)}'>"
+                "<button type='submit' class='btn btn-sm'>"
+                f"{'收回' if zh else 'Revoke'}</button></form></div>"
+            )
+
+        mode_segs: list[str] = []
+        for m_val, m_lbl, m_tone in (
+            ("locked", "锁定" if zh else "Locked", "tone-bad"),
+            ("read_only", "仅只读" if zh else "Read-Only", "tone-warn"),
+            ("normal", "正常读写" if zh else "Read & Write", "tone-ok"),
+        ):
+            if base_m == m_val and not n.get("lease_active"):
+                mode_segs.append(f"<span class='seg-item active {m_tone}'>{_esc(m_lbl)}</span>")
+            else:
+                mode_segs.append(
+                    f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
+                    "<input type='hidden' name='action' value='set_node_mode'>"
+                    "<input type='hidden' name='view' value='fleet'>"
+                    f"<input type='hidden' name='node_name' value='{_esc(nname)}'>"
+                    f"<input type='hidden' name='hub_mode' value='{m_val}'>"
+                    f"<button type='submit' class='seg-item'>{_esc(m_lbl)}</button>"
+                    "</form>"
+                )
+
+        if zh:
+            if eff_m == "locked":
+                eff_lbl = "当前阻断调用"
+            elif eff_m == "read_only":
+                eff_lbl = "当前仅允许只读"
+            else:
+                eff_lbl = "当前允许读写"
+        else:
+            eff_lbl = f"Effective: {eff_m}"
+
+        iso_path = (
+            f"{pub}/<pathSecret>/nodes/{nname}/mcp"
+            if pub
+            else f"/<pathSecret>/nodes/{nname}/mcp"
+        )
+        if n.get("mcp_url"):
+            primary_foot = (
+                f"<button type='button' class='btn dev-copy-btn' data-copy='{_esc(n['mcp_url'])}'>"
+                f"{'复制专属 MCP 地址' if zh else 'Copy Isolated MCP URL'}</button>"
+            )
+        else:
+            primary_foot = f"<code class='muted xs' style='flex:1'>{_esc(iso_path)}</code>"
+
+        menu_items: list[str] = []
+        if not n.get("lease_active") and eff_m in ("locked", "read_only"):
+            menu_items.append(
+                f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
+                "<input type='hidden' name='action' value='unlock_node_lease'>"
+                "<input type='hidden' name='view' value='fleet'>"
+                f"<input type='hidden' name='node_name' value='{_esc(nname)}'>"
+                "<input type='hidden' name='lease_mode' value='normal'>"
+                "<input type='hidden' name='ttl_seconds' value='900'>"
+                "<button type='submit' class='menu-item'>"
+                f"{'临时解锁读写 15 分钟' if zh else 'Unlock RW for 15m'}</button></form>"
+            )
+        if has_ss:
+            menu_items.append(
+                f"<button type='button' class='menu-item' data-open-add-node='{_esc(nname)}'>"
+                f"{'重新获取接入命令' if zh else 'Re-issue Join Command'}</button>"
+            )
+        del_confirm = (
+            f"确认从总控台移除节点 {nname}？移除后该机器需重新执行接入命令。"
+            if zh
+            else f"Remove node {nname} from Hub?"
+        )
+        menu_items.append(
+            f"<form method='post' action='?day={_esc(day)}' class='inline-form' "
+            f"data-confirm='{_esc(del_confirm)}'>"
+            "<input type='hidden' name='action' value='delete_node'>"
+            "<input type='hidden' name='view' value='fleet'>"
+            f"<input type='hidden' name='node_name' value='{_esc(nname)}'>"
+            "<button type='submit' class='menu-item danger'>"
+            f"{'移除该设备' if zh else 'Remove Device'}</button></form>"
+        )
+
+        ceil_span = (
+            f" · <span style='white-space:nowrap'>{_esc(ceil_note.lstrip(' ·'))}</span>"
+            if ceil_note
+            else ""
+        )
+        cards.append(
+            "<article class='device-card'>"
+            "<div>"
+            "<div class='dev-top'>"
+            "<div class='dev-ident'>"
+            f"<div class='dev-icon'>{_device_icon_svg(os_obj)}</div>"
+            "<div>"
+            "<div class='dev-name-row'>"
+            f"<span class='dev-name'>{_esc(nname)}</span>"
+            f"{_pill('工作节点' if zh else 'Worker', '')}</div>"
+            "<div class='dev-meta'>"
+            f"{_esc(_human_os_label(os_obj))} · "
+            f"<span style='white-space:nowrap'>{tool_cnt} {t(lang, 'kpi_tools_unit')}</span>"
+            f"{ceil_span}</div>"
+            "</div></div>"
+            f"{status_html}</div>"
+            "<div class='dev-body' style='margin-top:18px'>"
+            f"{lease_banner}"
+            "<div class='dev-section-lbl'>"
+            f"<span>{'节点访问权限' if zh else 'Access Permission'}</span>"
+            f"<span>{_esc(eff_lbl)}</span></div>"
+            f"<div class='seg-track'>{''.join(mode_segs)}</div>"
+            "</div></div>"
+            "<div class='dev-foot'>"
+            f"{primary_foot}"
+            "<details class='more-menu'>"
+            f"<summary aria-label='{'更多操作' if zh else 'More actions'}'>⋯</summary>"
+            f"<div class='more-popover'>{''.join(menu_items)}</div>"
+            "</details></div>"
+            "</article>"
+        )
+
+    page_title = "设备节点" if zh else "Device Fleet"
+    page_sub = (
+        "统一管理所有接入机器的在线状态、读写权限边界与专属连接地址"
+        if zh
+        else "Manage connected machines, read/write guardrails, and isolated MCP endpoints"
+    )
+    return (
+        "<section class='page-panel' data-page-panel='fleet'>"
+        "<div class='page-header'>"
+        f"<div><h2 class='page-title'>{_esc(page_title)}</h2>"
+        f"<p class='page-sub'>{_esc(page_sub)}</p></div>"
+        f"{header_actions}</div>"
+        f"{stats_html}{uplink_html}"
+        f"<div class='device-grid'>{''.join(cards)}</div>"
+        "</section>"
+    )
+
+
+def _render_access_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
+    zh = lang != "en"
+    has_ss = isinstance(snapshot.get("self_service"), dict)
+    grants = snapshot.get("oauth_grants") or []
+    rules_n = len(snapshot.get("path_rules") or [])
+
+    if has_ss:
+        tabs_html = (
+            "<div class='view-tabs' role='tablist'>"
+            "<button type='button' role='tab' aria-selected='true' class='tab active' "
+            "data-view='security'>"
+            f"{_esc(t(lang, 'view_security'))} ({len(grants)})</button>"
+            "<button type='button' role='tab' aria-selected='false' class='tab' "
+            "data-view='permissions'>"
+            f"{_esc(t(lang, 'view_permissions'))} ({rules_n})</button>"
+            "</div>"
+        )
+        panels_html = (
+            "<div class='surface-card' data-view-panel='security'>"
+            f"{_render_security_section(snapshot, day, lang)}</div>"
+            "<div class='surface-card hide' data-view-panel='permissions'>"
+            f"{_render_permissions_section(snapshot, day, lang)}</div>"
+        )
+        head_btn = (
+            "<button type='button' class='btn btn-primary' data-open-connect-ai='1'>"
+            f"{'接入 AI 客户端' if zh else 'Connect AI'}</button>"
+        )
+    else:
+        tabs_html = (
+            "<div class='view-tabs' role='tablist'>"
+            "<button type='button' role='tab' aria-selected='true' class='tab active' "
+            "data-view='permissions'>"
+            f"{_esc(t(lang, 'view_permissions'))} ({rules_n})</button>"
+            "</div>"
+        )
+        panels_html = (
+            "<div class='surface-card' data-view-panel='permissions'>"
+            f"{_render_permissions_section(snapshot, day, lang)}</div>"
+        )
+        head_btn = ""
+
+    title = "授权与安全" if zh else "Access & Security"
+    sub = (
+        "管理已授权的 AI 客户端令牌、Owner 登录密码与本机目录读写规则"
+        if zh
+        else "Manage authorized OAuth client tokens, Owner password, and directory rules"
+    )
+    return (
+        "<section class='page-panel hide' data-page-panel='access'>"
+        "<div class='page-header'>"
+        f"<div><h2 class='page-title'>{_esc(title)}</h2>"
+        f"<p class='page-sub'>{_esc(sub)}</p></div>"
+        f"<div class='actions'>{head_btn}</div></div>"
+        f"<div class='sub-bar'>{tabs_html}</div>"
+        f"{panels_html}"
+        f"{_render_protocol_layer(snapshot, lang)}"
+        "</section>"
+    )
+
+
+def _render_dispatch_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
+    zh = lang != "en"
+    jobs = snapshot["jobs"]
+    workflows = snapshot["workflows"]
+    title = "任务与编排" if zh else "Task Dispatch & Orchestration"
+    sub = (
+        "手动发起异步 Agent 作业或 L4 沙箱工作流，查看步骤进度与输出日志"
+        if zh
+        else "Dispatch async Agent jobs or L4 workflows and inspect execution logs"
+    )
+    tabs = (
+        "<div class='view-tabs' role='tablist'>"
+        "<button type='button' role='tab' aria-selected='true' class='tab active' "
+        "data-view='launcher_view'>"
+        f"{_esc(t(lang, 'view_launcher'))}</button>"
+        "<button type='button' role='tab' aria-selected='false' class='tab' data-view='jobs'>"
+        f"{_esc(t(lang, 'view_jobs'))} ({len(jobs)})</button>"
+        "<button type='button' role='tab' aria-selected='false' class='tab' "
+        "data-view='workflows'>"
+        f"{_esc(t(lang, 'view_workflows'))} ({len(workflows)})</button>"
+        "</div>"
+    )
+    return (
+        "<section class='page-panel hide' data-page-panel='dispatch'>"
+        "<div class='page-header'>"
+        f"<div><h2 class='page-title'>{_esc(title)}</h2>"
+        f"<p class='page-sub'>{_esc(sub)}</p></div></div>"
+        f"<div class='sub-bar'>{tabs}</div>"
+        "<div data-view-panel='launcher_view' style='margin-bottom:18px'>"
+        f"{_render_launcher(snapshot, day, lang)}</div>"
+        "<div class='surface-card hide' data-view-panel='jobs'>"
+        f"{_render_jobs_section(jobs, day, lang)}</div>"
+        "<div class='surface-card hide' data-view-panel='workflows'>"
+        f"{_render_workflows_section(workflows, day, lang)}</div>"
+        f"{_render_capabilities_layer(snapshot, lang)}"
+        "</section>"
+    )
+
+
+def _render_activity_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
+    zh = lang != "en"
+    entries = snapshot["audit_entries"]
+    jobs = snapshot["jobs"]
+    workflows = snapshot["workflows"]
+    audit_total = snapshot.get("audit_total")
+    display_total = audit_total if isinstance(audit_total, int) else len(entries)
+    shell_logged = bool(
+        (snapshot.get("protocol") or {}).get(
+            "shell_commands_logged", snapshot.get("shell_commands_logged", False)
+        )
+    )
+    viewer_local = bool(
+        (snapshot.get("protocol") or {}).get(
+            "viewer_local", snapshot.get("viewer_local", True)
+        )
+    )
+    tz_lbl = _local_tz_label()
+
+    sessions = build_sessions(entries, jobs, workflows, day=day, lang=lang)
+    job_sid_map: dict[str, str] = {}
+    for s in sessions:
+        if s["kind"] == "job":
+            for jid in s.get("all_job_ids") or []:
+                job_sid_map[jid] = str(s["id"])
+
+    restored_raw = snapshot.get("restored_snapshots") or ()
+    restored_set = {str(s) for s in restored_raw}
+    failed_calls = sum(1 for e in entries if e.get("ok") is not True)
+
+    explorer_html = _render_session_explorer(
+        sessions,
+        job_sid_map,
+        day,
+        display_total,
+        failed_calls,
+        lang,
+        restored_snapshots=restored_set,
+    )
+    audit_html = _render_audit_section(
+        entries,
+        day,
+        snapshot["available_days"],
+        lang,
+        audit_total=audit_total,
+        shell_commands_logged=shell_logged,
+        viewer_local=viewer_local,
+        show_date_nav=False,
+        restored_snapshots=restored_set,
+        job_sid_map=job_sid_map,
+    )
+
+    tabs = (
+        "<div class='view-tabs' role='tablist'>"
+        "<button type='button' role='tab' aria-selected='true' class='tab active' "
+        "data-view='sessions'>"
+        f"{_esc(t(lang, 'view_sessions'))} ({len(sessions)})</button>"
+        "<button type='button' role='tab' aria-selected='false' class='tab' data-view='audit'>"
+        f"{_esc(t(lang, 'view_audit'))} ({display_total})</button>"
+        "</div>"
+    )
+    title = "活动与审计" if zh else "Activity & Audit"
+    sub = (
+        "按会话上下文或完整时间线回溯每一次工具调用、耗时分布与文件快照还原"
+        if zh
+        else "Trace every MCP call, latency distribution, and file snapshot by session or timeline"
+    )
+    return (
+        "<section class='page-panel hide' data-page-panel='activity'>"
+        "<section id='layer-sessions' class='layer-sec'>"
+        "<div class='page-header'>"
+        f"<div><h2 class='page-title'>{_esc(title)}</h2>"
+        f"<p class='page-sub'>{_esc(sub)}</p></div>"
+        "<div class='actions'>"
+        f"<span class='muted xs'>{_esc(tz_lbl)}</span>"
+        f"{_render_date_nav(day, snapshot['available_days'], lang)}</div></div>"
+        f"<div class='sub-bar'>{tabs}</div>"
+        f"<div class='surface-card'>{explorer_html}{audit_html}</div>"
+        "</section></section>"
+    )
 
 
 def render_audit_dashboard(
@@ -2528,21 +2881,21 @@ def render_audit_dashboard(
     static_base: str = "",
     state_sig: str = "",
 ) -> str:
-    """Render the localized 3-layer top-down DeviceGateway operations & audit console."""
+    """Render the clean multi-view DeviceGateway operations & fleet console."""
     zh = lang != "en"
     dev = snapshot["device"]
     safety_mode = str(snapshot.get("safety_mode") or dev.get("safetyMode") or "normal")
     flash_html = ""
     if safety_mode == "paused":
         msg = (
-            "网关当前处于「紧急暂停」模式：所有远端 MCP 工具调用已被阻断。"
+            "网关当前处于「紧急暂停」状态：所有远端 MCP 工具调用均已阻断。"
             if zh
             else "Gateway is PAUSED: all incoming MCP tool calls are blocked."
         )
         flash_html += f"<div class='flash flash-bad'><strong>{_esc(msg)}</strong></div>"
     elif safety_mode == "read_only":
         msg = (
-            "网关当前处于「全局只读」模式：所有写文件、终端执行与异步作业已被拦截。"
+            "网关当前处于「全局只读」保护：所有写文件、终端执行与可写作业均已拦截。"
             if zh
             else "Gateway is in Global Read-Only mode: all mutating tool calls are blocked."
         )
@@ -2580,11 +2933,6 @@ def render_audit_dashboard(
         else _esc(t(lang, "console_title"))
     )
     brand_h1 = f"DeviceGateway — {_esc(dev_label)}" if dev_label else "DeviceGateway"
-    dot_cls = (
-        "dot bad-dot"
-        if safety_mode == "paused"
-        else ("dot warn-dot" if safety_mode == "read_only" else "dot pulse")
-    )
 
     if static_base:
         style_tag = (
@@ -2596,18 +2944,37 @@ def render_audit_dashboard(
         style_tag = f"<style>{_CSS_BYTES.decode('utf-8')}</style>"
         script_tag = f"<script>{_JS_BYTES.decode('utf-8')}</script>"
 
+    fleet_nodes = snapshot.get("fleet_nodes") or []
+    device_total = 1 + len(fleet_nodes)
+    audit_total = snapshot.get("audit_total")
+    entries = snapshot.get("audit_entries") or []
+    display_total = audit_total if isinstance(audit_total, int) else len(entries)
     has_ss = isinstance(snapshot.get("self_service"), dict)
-    ss_top_btns = (
-        f"<button type='button' id='open-add-node' class='btn btn-primary'>"
-        f"{'+ 添加机器' if zh else '+ Add Machine'}</button>"
-        f"<button type='button' id='open-connect-ai' class='btn'>"
-        f"{'接入 AI 客户端' if zh else 'Connect AI'}</button>"
-        f"<button type='button' id='open-security-view' class='btn btn-ghost'>"
-        f"{'授权与密码' if zh else 'Security'}</button>"
-        if has_ss
-        else ""
+    grants = snapshot.get("oauth_grants") or []
+    running_tasks = sum(
+        1 for j in (snapshot.get("jobs") or []) if j.get("state") in ("running", "queued")
+    ) + sum(
+        1 for w in (snapshot.get("workflows") or []) if w.get("state") == "running"
     )
-    launch_cls = "btn" if has_ss else "btn btn-primary"
+
+    act_badge = f"<span class='nav-count'>{display_total}</span>" if display_total > 0 else ""
+    acc_badge = (
+        f"<span class='nav-count'>{len(grants)}</span>" if (has_ss and len(grants) > 0) else ""
+    )
+    task_badge = f"<span class='nav-count'>{running_tasks}</span>" if running_tasks > 0 else ""
+
+    primary_nav = (
+        "<nav class='primary-nav' aria-label='Workspace'>"
+        "<button type='button' class='nav-tab active' data-nav-page='fleet' aria-current='page'>"
+        f"{_esc(t(lang, 'nav_fleet'))}<span class='nav-count'>{device_total}</span></button>"
+        "<button type='button' class='nav-tab' data-nav-page='activity'>"
+        f"{_esc(t(lang, 'nav_activity'))}{act_badge}</button>"
+        "<button type='button' id='open-security-view' class='nav-tab' data-nav-page='access'>"
+        f"{_esc(t(lang, 'nav_access'))}{acc_badge}</button>"
+        "<button type='button' id='open-launcher' class='nav-tab' data-nav-page='dispatch'>"
+        f"{_esc(t(lang, 'nav_dispatch'))}{task_badge}</button>"
+        "</nav>"
+    )
 
     sig_attr = f" data-state-sig='{_esc(state_sig)}'" if state_sig else ""
     return (
@@ -2617,29 +2984,23 @@ def render_audit_dashboard(
         f"{style_tag}</head><body>"
         "<header class='topbar'><div class='topbar-inner'>"
         "<div class='top-left'>"
-        f"<div class='brand'><span class='{dot_cls}'></span>"
+        f"<div class='brand'><span class='brand-logo'>{_BRAND_MARK_SVG}</span>"
         f"<h1>{brand_h1}</h1>"
-        f"<span class='muted xs'>v{_esc(snapshot['version'])}</span></div>"
-        f"{_render_safety_controls(safety_mode, day, lang)}</div>"
-        "<div class='actions'>"
-        f"{ss_top_btns}"
-        f"<button type='button' id='open-launcher' class='{launch_cls}'>"
-        f"{_esc(t(lang, 'launch_btn'))}</button>"
+        f"<span class='brand-ver'>v{_esc(snapshot['version'])}</span></div></div>"
+        f"{primary_nav}"
+        "<div class='top-right'>"
         f"<button type='button' id='auto-btn' class='btn btn-ghost'>"
         f"{_esc(t(lang, 'auto_off'))}</button>"
         f"<button type='button' id='theme-btn' class='btn btn-ghost'>"
         f"{_esc(t(lang, 'theme_light'))}</button>"
         f"{_lang_btn(lang)}"
         f"{logout_btn}</div></div></header>"
-        "<div class='wrap'>"
+        "<main class='wrap'>"
         f"{flash_html}"
-        f"{_render_self_service_drawers(snapshot, lang)}"
-        f"{_render_launcher(snapshot, day, lang)}"
-        f"{_render_fleet_strip(snapshot, day, lang)}"
-        "<div class='sys-strip'>"
-        f"{_render_protocol_layer(snapshot, lang)}"
-        f"{_render_capabilities_layer(snapshot, lang)}"
-        "</div>"
-        f"{_render_sessions_layer(snapshot, day, lang)}"
-        f"</div>{script_tag}</body></html>"
+        f"{_render_fleet_page(snapshot, day, lang)}"
+        f"{_render_access_page(snapshot, day, lang)}"
+        f"{_render_dispatch_page(snapshot, day, lang)}"
+        f"{_render_activity_page(snapshot, day, lang)}"
+        f"{_render_self_service_modals(snapshot, lang)}"
+        f"</main>{script_tag}</body></html>"
     )

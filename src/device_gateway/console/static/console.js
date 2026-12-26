@@ -3,7 +3,8 @@
   const isZh = (root.lang || '').startsWith('zh');
   const themeKey = 'dg_theme';
   const autoKey = 'dg_auto_refresh';
-  const viewKey = 'dg_active_view';
+  const pageKey = 'dg_active_page_s';
+  const viewKey = 'dg_active_view_s';
   const sidKey = 'dg_active_sid';
   const reloadStateKey = 'dg_reload_state';
 
@@ -35,6 +36,8 @@
   });
 
   const curUrl = new URL(location.href);
+  const urlView = curUrl.searchParams.get('view');
+  const hasExplicitDay = curUrl.searchParams.has('day');
   if (curUrl.searchParams.has('msg') || curUrl.searchParams.has('err')) {
     curUrl.searchParams.delete('msg');
     curUrl.searchParams.delete('err');
@@ -56,6 +59,13 @@
     form.addEventListener('submit', (e) => {
       const msg = form.getAttribute('data-confirm');
       if (msg && !window.confirm(msg)) e.preventDefault();
+    });
+  });
+
+  // Auto-close card overflow `<details class="more-menu">` on outside click
+  document.addEventListener('click', (e) => {
+    document.querySelectorAll('details.more-menu[open]').forEach((menu) => {
+      if (!menu.contains(e.target)) menu.open = false;
     });
   });
 
@@ -101,16 +111,7 @@
     btn.addEventListener('click', async () => {
       const txt = pre.textContent || '';
       try {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(txt);
-        } else {
-          const ta = document.createElement('textarea');
-          ta.value = txt;
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand('copy');
-          ta.remove();
-        }
+        await copyText(txt);
         btn.textContent = isZh ? '已复制' : 'Copied';
         setTimeout(() => { btn.textContent = isZh ? '复制' : 'Copy'; }, 1400);
       } catch {
@@ -182,32 +183,149 @@
     setInterval(tickLive, 1000);
   }
 
+  // 2-Level Workspace Navigation: Top Primary Pages (fleet | activity | access | dispatch)
+  // + Sub-tabs inside each secondary page
+  const viewToPage = {
+    fleet: 'fleet',
+    sessions: 'activity',
+    audit: 'activity',
+    security: 'access',
+    permissions: 'access',
+    launcher_view: 'dispatch',
+    jobs: 'dispatch',
+    workflows: 'dispatch',
+  };
+  const pageDefaultView = () => ({
+    fleet: null,
+    activity: 'sessions',
+    access: document.querySelector('[data-view="security"]') ? 'security' : 'permissions',
+    dispatch: 'launcher_view',
+  });
+  const lastSubViewByPage = {};
+  let activePage = 'fleet';
   let activeView = 'sessions';
-  const setView = (view) => {
+
+  const syncSubTabsInPage = (page, view) => {
+    const panel = document.querySelector(`[data-page-panel="${page}"]`);
+    if (!panel || !view) return;
     activeView = view;
-    localStorage.setItem(viewKey, view);
-    document.querySelectorAll('[data-view]').forEach((b) => {
+    lastSubViewByPage[page] = view;
+    sessionStorage.setItem(viewKey, view);
+    panel.querySelectorAll('[data-view]').forEach((b) => {
       const on = b.getAttribute('data-view') === view;
       b.classList.toggle('active', on);
       b.setAttribute('aria-selected', on ? 'true' : 'false');
     });
-    document.querySelectorAll('[data-view-panel]').forEach((p) => {
+    panel.querySelectorAll('[data-view-panel]').forEach((p) => {
       p.classList.toggle('hide', p.getAttribute('data-view-panel') !== view);
     });
   };
+
+  const setPage = (page, subView = null) => {
+    const targetPage = document.querySelector(`[data-page-panel="${page}"]`) ? page : 'fleet';
+    activePage = targetPage;
+    sessionStorage.setItem(pageKey, targetPage);
+    document.querySelectorAll('[data-nav-page]').forEach((b) => {
+      const on = b.getAttribute('data-nav-page') === targetPage;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-current', on ? 'page' : 'false');
+    });
+    document.querySelectorAll('[data-page-panel]').forEach((p) => {
+      p.classList.toggle('hide', p.getAttribute('data-page-panel') !== targetPage);
+    });
+    const chosenSub = subView || lastSubViewByPage[targetPage] || pageDefaultView()[targetPage];
+    if (chosenSub) syncSubTabsInPage(targetPage, chosenSub);
+  };
+
+  const setView = (view) => {
+    if (view === 'fleet') {
+      setPage('fleet');
+      return;
+    }
+    const parent = viewToPage[view];
+    if (parent) {
+      setPage(parent, view);
+    }
+  };
+
+  document.querySelectorAll('[data-nav-page]').forEach((b) => {
+    b.addEventListener('click', () => setPage(b.getAttribute('data-nav-page') || 'fleet'));
+  });
+  document.querySelectorAll('[data-goto-page]').forEach((b) => {
+    b.addEventListener('click', () => {
+      setPage(b.getAttribute('data-goto-page') || 'fleet');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+  });
+  document.querySelectorAll('[data-goto-view]').forEach((b) => {
+    b.addEventListener('click', () => {
+      setView(b.getAttribute('data-goto-view') || 'fleet');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+  });
   document.querySelectorAll('[data-view]').forEach((b) => {
     b.addEventListener('click', () => setView(b.getAttribute('data-view') || 'sessions'));
   });
-  const urlView = new URLSearchParams(location.search).get('view');
-  const savedView = localStorage.getItem(viewKey);
-  if (urlView && document.querySelector(`[data-view="${urlView}"]`)) {
+
+  // Initial route resolution: explicit ?view= wins; else session tab memory; else clean Fleet home
+  const savedPage = sessionStorage.getItem(pageKey);
+  const savedView = sessionStorage.getItem(viewKey);
+  if (urlView && (urlView === 'fleet' || document.querySelector(`[data-view="${urlView}"]`))) {
     setView(urlView);
-  } else if (savedView && document.querySelector(`[data-view="${savedView}"]`)) {
-    setView(savedView);
+  } else if (savedPage) {
+    setPage(savedPage, (savedView && viewToPage[savedView] === savedPage) ? savedView : null);
+  } else if (hasExplicitDay && !urlView) {
+    setPage('activity', 'sessions');
   } else {
-    setView('sessions');
+    setPage('fleet');
   }
 
+  // Modal Dialog Controller (`#add-node-modal` & `#connect-ai-modal`)
+  const openModal = (id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    document.querySelectorAll('details.more-menu[open]').forEach((m) => { m.open = false; });
+    el.classList.remove('hide');
+  };
+  const closeModal = (id) => {
+    const el = document.getElementById(id);
+    if (el) el.classList.add('hide');
+  };
+  const closeAllModals = () => {
+    document.querySelectorAll('.modal-backdrop:not(.hide)').forEach((el) => el.classList.add('hide'));
+  };
+
+  document.getElementById('open-add-node')?.addEventListener('click', () => {
+    openModal('add-node-modal');
+    setTimeout(() => document.getElementById('add-node-name')?.focus(), 30);
+  });
+  document.querySelectorAll('[data-open-add-node]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const prefill = b.getAttribute('data-open-add-node') || '';
+      openModal('add-node-modal');
+      const inp = document.getElementById('add-node-name');
+      if (inp) inp.value = prefill;
+      setTimeout(() => {
+        (prefill ? document.getElementById('add-node-submit') : inp)?.focus();
+      }, 30);
+    });
+  });
+  document.getElementById('open-connect-ai')?.addEventListener('click', () => {
+    openModal('connect-ai-modal');
+  });
+  document.querySelectorAll('[data-open-connect-ai]').forEach((b) => {
+    b.addEventListener('click', () => openModal('connect-ai-modal'));
+  });
+  document.querySelectorAll('[data-close-modal]').forEach((b) => {
+    b.addEventListener('click', () => closeModal(b.getAttribute('data-close-modal') || ''));
+  });
+  document.querySelectorAll('.modal-backdrop').forEach((backdrop) => {
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) backdrop.classList.add('hide');
+    });
+  });
+
+  // Audit & Session Filtering
   const state = {
     cat: 'all', hour: null, tool: null, session: null, fold: false, sortDur: false,
   };
@@ -229,6 +347,7 @@
       sessionStorage.removeItem(reloadStateKey);
       const parsed = JSON.parse(rawSaved);
       if (parsed && parsed.path === location.pathname + location.search) {
+        if (parsed.page) setPage(parsed.page, parsed.view || null);
         if (parsed.audit) {
           Object.assign(state, parsed.audit);
           if (qInput && typeof parsed.auditQ === 'string') qInput.value = parsed.auditQ;
@@ -474,12 +593,13 @@
 
   // Smart 5s auto-refresh via lightweight /api/state delta check before reloading HTML
   let timer = null;
-  let baselineSig = root.getAttribute('data-state-sig') || '';
+  const baselineSig = root.getAttribute('data-state-sig') || '';
   const autoBtn = document.getElementById('auto-btn');
   const isUserEditing = () => {
-    for (const id of ['launcher', 'add-node-drawer', 'connect-ai-drawer']) {
-      const el = document.getElementById(id);
-      if (el && el.open) return true;
+    if (document.querySelector('.modal-backdrop:not(.hide)')) return true;
+    if (activePage === 'dispatch' && activeView === 'launcher_view') {
+      const tag = (document.activeElement?.tagName || '').toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
     }
     const tag = (document.activeElement?.tagName || '').toUpperCase();
     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
@@ -489,17 +609,12 @@
     if (autoBtn) {
       autoBtn.classList.toggle('btn-primary', on);
       autoBtn.textContent = isZh
-        ? (on ? '5秒刷新: 开' : '5秒刷新: 关')
-        : (on ? 'Auto 5s: ON' : 'Auto 5s: OFF');
+        ? (on ? '实时刷新: 开' : '自动刷新')
+        : (on ? 'Live: ON' : 'Auto Refresh');
     }
     if (on) {
       timer = setInterval(async () => {
-        if (isUserEditing()) {
-          if (autoBtn) {
-            autoBtn.textContent = isZh ? '5秒刷新: 暂停中' : 'Auto 5s: PAUSED';
-          }
-          return;
-        }
+        if (isUserEditing()) return;
         try {
           const basePath = location.pathname.replace(/\/+$/, '');
           const dayParam = new URLSearchParams(location.search).get('day') || '';
@@ -515,6 +630,8 @@
         try {
           sessionStorage.setItem(reloadStateKey, JSON.stringify({
             path: location.pathname + location.search,
+            page: activePage,
+            view: activeView,
             audit: state,
             auditQ: qInput?.value || '',
             sess: { filter: sessState.filter, q: sessSearch?.value || '' },
@@ -709,9 +826,21 @@
   if (pendingScrollY !== null) window.scrollTo(0, pendingScrollY);
 
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const openBackdrop = document.querySelector('.modal-backdrop:not(.hide)');
+      if (openBackdrop) {
+        closeAllModals();
+        return;
+      }
+      const openMenus = document.querySelectorAll('details.more-menu[open]');
+      if (openMenus.length > 0) {
+        openMenus.forEach((m) => { m.open = false; });
+        return;
+      }
+    }
     const tag = (document.activeElement?.tagName || '').toUpperCase();
     const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-    if (e.key === '/' && !inInput && !e.metaKey && !e.ctrlKey) {
+    if (e.key === '/' && !inInput && !e.metaKey && !e.ctrlKey && activePage === 'activity') {
       const target = activeView === 'audit'
         ? qInput
         : (activeView === 'sessions' ? sessSearch : null);
@@ -734,7 +863,12 @@
       }
       return;
     }
-    if (!inInput && activeView === 'sessions' && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+    if (
+      !inInput &&
+      activePage === 'activity' &&
+      activeView === 'sessions' &&
+      (e.key === 'ArrowDown' || e.key === 'ArrowUp')
+    ) {
       const visible = Array.from(document.querySelectorAll('.sess-card[data-sid]:not(.hide)'));
       if (visible.length < 2) return;
       const curIdx = visible.findIndex((c) => c.classList.contains('active'));
@@ -751,93 +885,32 @@
 
   document.querySelectorAll('[data-preset]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      setView('launcher_view');
       const box = document.getElementById('wf-script');
       const mode = document.getElementById('wf-mode');
       if (box) box.value = btn.getAttribute('data-preset') || '';
       if (mode && btn.getAttribute('data-pmode')) mode.value = btn.getAttribute('data-pmode');
-      const l = document.getElementById('launcher');
-      if (l) l.open = true;
     });
   });
 
   document.querySelectorAll('[data-resume-job]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      setView('launcher_view');
       const inp = document.getElementById('job-resume-input');
-      const l = document.getElementById('launcher');
-      if (inp) inp.value = btn.getAttribute('data-resume-job') || '';
-      if (l) { l.open = true; l.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+      if (inp) {
+        inp.value = btn.getAttribute('data-resume-job') || '';
+        inp.focus();
+      }
     });
-  });
-
-  document.getElementById('open-launcher')?.addEventListener('click', () => {
-    const l = document.getElementById('launcher');
-    if (l) { l.open = !l.open; if (l.open) l.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
-  });
-
-  const addNodeDrawer = document.getElementById('add-node-drawer');
-  const connectAiDrawer = document.getElementById('connect-ai-drawer');
-  document.getElementById('open-add-node')?.addEventListener('click', () => {
-    if (!addNodeDrawer) return;
-    addNodeDrawer.open = !addNodeDrawer.open;
-    if (addNodeDrawer.open) {
-      addNodeDrawer.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      document.getElementById('add-node-name')?.focus();
-    }
-  });
-  document.querySelectorAll('[data-open-add-node]').forEach((b) => {
-    b.addEventListener('click', () => {
-      if (!addNodeDrawer) return;
-      const prefill = b.getAttribute('data-open-add-node') || '';
-      addNodeDrawer.open = true;
-      const inp = document.getElementById('add-node-name');
-      if (inp && prefill) inp.value = prefill;
-      addNodeDrawer.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      (prefill ? document.getElementById('add-node-submit') : inp)?.focus();
-    });
-  });
-  document.getElementById('open-connect-ai')?.addEventListener('click', () => {
-    if (!connectAiDrawer) return;
-    connectAiDrawer.open = !connectAiDrawer.open;
-    if (connectAiDrawer.open) {
-      connectAiDrawer.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
-  });
-  document.getElementById('open-security-view')?.addEventListener('click', () => {
-    if (document.querySelector('[data-view="security"]')) {
-      setView('security');
-      document.getElementById('layer-sessions')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
   });
 
   const apiBase = () => location.pathname.replace(/\/+$/, '');
 
-  // Self-service 1: Add Machine Wizard
+  // Self-service 1: Add Machine Modal Wizard (with clean tabbed 1-block command switcher)
   let nodeWatchTimer = null;
   const addNodeForm = document.getElementById('add-node-form');
   const addNodeOut = document.getElementById('add-node-out');
   if (addNodeForm && addNodeOut) {
-    const mkCmdRow = (title, cmdTxt) => {
-      const box = document.createElement('div');
-      box.style.marginTop = '8px';
-      const lbl = document.createElement('div');
-      lbl.className = 'muted xs';
-      lbl.textContent = title;
-      const row = document.createElement('div');
-      row.className = 'cmd-block';
-      const c = document.createElement('code');
-      c.textContent = cmdTxt;
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'btn btn-sm btn-primary';
-      b.setAttribute('data-copy', cmdTxt);
-      b.textContent = isZh ? '一键复制' : 'Copy';
-      row.appendChild(c);
-      row.appendChild(b);
-      box.appendChild(lbl);
-      box.appendChild(row);
-      return box;
-    };
-
     addNodeForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       if (nodeWatchTimer) { clearInterval(nodeWatchTimer); nodeWatchTimer = null; }
@@ -868,30 +941,98 @@
           addNodeOut.appendChild(err);
           return;
         }
+
         const liveBar = document.createElement('div');
         liveBar.className = 'flash flash-warn';
-        liveBar.style.marginTop = '8px';
+        liveBar.style.marginBottom = '10px';
         liveBar.textContent = isZh
-          ? `⏳ 已为节点 ${data.node_name} 生成单次接入码（有效期 ${Math.round(data.ttl_seconds / 60)} 分钟），正在等待目标机器执行命令连入...`
-          : `⏳ Waiting for ${data.node_name} to run command and connect...`;
+          ? `等待 ${data.node_name} 执行下方命令连入（接入码 ${Math.round(data.ttl_seconds / 60)} 分钟内单次有效）`
+          : `Waiting for ${data.node_name} to run command and connect...`;
         addNodeOut.appendChild(liveBar);
 
-        addNodeOut.appendChild(mkCmdRow(
-          isZh ? '方式 A · 新机器一行全自动安装并接入（已装 mise 的 Mac / Linux 推荐）' : 'Option A · 1-line install + join + start (mise)',
-          data.mise_install_cmd
-        ));
-        addNodeOut.appendChild(mkCmdRow(
-          isZh ? '方式 B · 新机器一行安装并接入（使用 uv tool，适合普通 Linux 云服务器）' : 'Option B · 1-line install + join + start (uv tool)',
-          data.uv_install_cmd
-        ));
-        addNodeOut.appendChild(mkCmdRow(
-          isZh ? '方式 C · 已安装 dg 的机器仅注册并启动' : 'Option C · Existing dg binary (join + up)',
-          data.join_only_cmd
-        ));
-        addNodeOut.appendChild(mkCmdRow(
-          isZh ? '该节点专属物理隔离 MCP 地址（连入后可粘贴至 Gemini / Claude）' : 'Isolated Per-Node MCP URL',
-          data.isolated_mcp_url
-        ));
+        const variants = [
+          {
+            key: 'mise',
+            tab: isZh ? 'mise 推荐' : 'mise (Recommended)',
+            hint: isZh ? '适合已装 mise 的 Mac / Linux 机器，自动安装并启动后台服务' : 'Installs via mise, joins Hub, and starts daemon',
+            cmd: data.mise_install_cmd,
+          },
+          {
+            key: 'uv',
+            tab: isZh ? 'uv 通用' : 'uv tool',
+            hint: isZh ? '适合普通 Linux 云服务器，自动拉取 uv 并注册连入' : 'Installs via uv tool, joins Hub, and starts daemon',
+            cmd: data.uv_install_cmd,
+          },
+          {
+            key: 'join',
+            tab: isZh ? '已装 dg 仅接入' : 'Existing dg',
+            hint: isZh ? '目标机器已安装 dg 时，直接执行反向绑定与启动' : 'Joins Hub using an existing dg installation',
+            cmd: data.join_only_cmd,
+          },
+        ];
+
+        const tabsRow = document.createElement('div');
+        tabsRow.className = 'cmd-tabs';
+        const hintLine = document.createElement('div');
+        hintLine.className = 'muted xs';
+        hintLine.style.marginTop = '8px';
+        const cmdRow = document.createElement('div');
+        cmdRow.className = 'cmd-block';
+        const cmdCode = document.createElement('code');
+        const cmdCopy = document.createElement('button');
+        cmdCopy.type = 'button';
+        cmdCopy.className = 'btn btn-sm btn-primary';
+        cmdCopy.textContent = isZh ? '复制命令' : 'Copy';
+        cmdRow.appendChild(cmdCode);
+        cmdRow.appendChild(cmdCopy);
+
+        const selectVariant = (idx) => {
+          const v = variants[idx];
+          Array.from(tabsRow.children).forEach((b, i) => b.classList.toggle('active', i === idx));
+          hintLine.textContent = v.hint;
+          cmdCode.textContent = v.cmd;
+          cmdCopy.setAttribute('data-copy', v.cmd);
+          cmdCopy.setAttribute('data-orig-label', isZh ? '复制命令' : 'Copy');
+          cmdCopy.textContent = isZh ? '复制命令' : 'Copy';
+        };
+
+        variants.forEach((v, idx) => {
+          const tb = document.createElement('button');
+          tb.type = 'button';
+          tb.className = `cmd-tab${idx === 0 ? ' active' : ''}`;
+          tb.textContent = v.tab;
+          tb.addEventListener('click', () => selectVariant(idx));
+          tabsRow.appendChild(tb);
+        });
+        selectVariant(0);
+
+        addNodeOut.appendChild(tabsRow);
+        addNodeOut.appendChild(hintLine);
+        addNodeOut.appendChild(cmdRow);
+
+        if (data.isolated_mcp_url) {
+          const mcpBox = document.createElement('div');
+          mcpBox.className = 'endpoint-item';
+          mcpBox.style.marginTop = '12px';
+          const meta = document.createElement('div');
+          meta.className = 'endpoint-meta';
+          const nm = document.createElement('div');
+          nm.className = 'endpoint-name';
+          nm.textContent = isZh ? `${data.node_name} 专属 MCP 地址` : `${data.node_name} Isolated MCP URL`;
+          const u = document.createElement('div');
+          u.className = 'endpoint-url';
+          u.textContent = data.isolated_mcp_url;
+          meta.appendChild(nm);
+          meta.appendChild(u);
+          const cp = document.createElement('button');
+          cp.type = 'button';
+          cp.className = 'btn btn-sm';
+          cp.setAttribute('data-copy', data.isolated_mcp_url);
+          cp.textContent = isZh ? '复制地址' : 'Copy URL';
+          mcpBox.appendChild(meta);
+          mcpBox.appendChild(cp);
+          addNodeOut.appendChild(mcpBox);
+        }
 
         nodeWatchTimer = setInterval(async () => {
           try {
@@ -903,8 +1044,8 @@
               nodeWatchTimer = null;
               liveBar.className = 'flash flash-ok';
               liveBar.textContent = isZh
-                ? `✓ 节点 ${data.node_name} 已成功建立反向连接上线！刷新页面即可在节点列表中管理。`
-                : `✓ Node ${data.node_name} is now ONLINE!`;
+                ? `✓ ${data.node_name} 已成功连入上线！关闭弹窗或刷新页面即可在设备卡片中管理。`
+                : `✓ ${data.node_name} is now ONLINE!`;
             }
           } catch {}
         }, 2500);
@@ -953,7 +1094,7 @@
         let left = Number(data.ttl_seconds || 90);
         const renderRem = () => {
           remSpan.textContent = left > 0
-            ? (isZh ? `单次有效 · ${left}s 后过期（已自动复制）` : `Single-use · expires in ${left}s`)
+            ? (isZh ? `${left}s 后过期 · 已自动复制` : `Expires in ${left}s`)
             : (isZh ? '已过期，请重新生成' : 'Expired');
         };
         renderRem();
