@@ -107,7 +107,8 @@ async def _mcp_at_url(url: str, token: str) -> AsyncIterator[ClientSession]:
         streamable_http_client(url, http_client=client) as (read, write),
         ClientSession(read, write) as session,
     ):
-        await session.initialize()
+        init_res = await session.initialize()
+        session._dg_init = init_res
         yield session
 
 
@@ -244,6 +245,7 @@ async def test_dg_join_and_three_layer_isolation_e2e(tmp_path: Path) -> None:
                 )
                 assert prm.status_code == 200
                 assert prm.json()["resource"] == f"{hub.base}/{SECRET}/nodes/worker-rw/mcp"
+                assert prm.json()["resource_name"] == "worker-rw"
 
                 # --- Layer 1A: Per-Node Physical Isolated Endpoint ---
                 iso_url = f"{hub.base}/{SECRET}/nodes/worker-rw/mcp"
@@ -251,6 +253,7 @@ async def test_dg_join_and_three_layer_isolation_e2e(tmp_path: Path) -> None:
                     http, resource_url=iso_url, grants={"worker-rw": "normal"}
                 )
                 async with _mcp_at_url(iso_url, tok_iso["access_token"]) as sess:
+                    assert sess._dg_init.server_info.name == "worker-rw"
                     listed = await sess.list_tools()
                     names = {t.name for t in listed.tools}
                     assert "fake.alpha" in names
@@ -279,6 +282,7 @@ async def test_dg_join_and_three_layer_isolation_e2e(tmp_path: Path) -> None:
                 # Isolated token for worker-rw CANNOT list or call hub-mini or worker-ro!
                 hub_iso_url = f"{hub.base}/{SECRET}/nodes/hub-mini/mcp"
                 async with _mcp_at_url(hub_iso_url, tok_iso["access_token"]) as sess_denied:
+                    assert sess_denied._dg_init.server_info.name == "hub-mini"
                     denied_tools = await sess_denied.list_tools()
                     assert denied_tools.tools == []
                     denied_call = await call_tool_json(sess_denied, "device.info", {})
@@ -339,6 +343,7 @@ async def test_dg_join_and_three_layer_isolation_e2e(tmp_path: Path) -> None:
                 refreshed_tok = ref_resp.json()["access_token"]
 
                 async with _mcp_at_url(root_url, refreshed_tok) as sess_ro:
+                    assert sess_ro._dg_init.server_info.name == "worker-rw"
                     info_ro = await call_tool_json(sess_ro, "device.info", {})
                     assert info_ro["deviceName"] == "worker-rw"
                     assert [n["name"] for n in info_ro["fleetNodes"]] == ["worker-rw"]
@@ -362,6 +367,15 @@ async def test_dg_join_and_three_layer_isolation_e2e(tmp_path: Path) -> None:
                     )
                     assert cross_blocked["ok"] is False
                     assert cross_blocked["rule"] == "oauth_scope:node_denied"
+
+                # Multi-node root token advertises fleet identity `device-gateway`.
+                tok_multi, _ = _issue_scoped_token(
+                    http,
+                    resource_url=root_url,
+                    grants={"hub-mini": "read_only", "worker-rw": "read_only"},
+                )
+                async with _mcp_at_url(root_url, tok_multi["access_token"]) as sess_multi:
+                    assert sess_multi._dg_init.server_info.name == "device-gateway"
 
                 # --- Layer 2: Node-Local Sovereignty (`--max-mode read_only` & local `dg mode`) ---
                 tok_for_worker_ro, _ = _issue_scoped_token(

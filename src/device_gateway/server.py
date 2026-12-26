@@ -27,6 +27,7 @@ from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.routes import build_resource_metadata_url
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.context import CallNext, Context, HandlerResult, ServerRequestContext
+from mcp.server.lowlevel.server import Server as LowlevelServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.subscriptions import InMemorySubscriptionBus, ToolsListChanged
 from mcp.server.transport_security import TransportSecuritySettings
@@ -497,6 +498,28 @@ def _enrich_fleet_device_info(
     return res
 
 
+class _GatewayLowlevelServer(LowlevelServer[Any]):
+    """Low-level MCP server whose advertised `serverInfo.name` adapts per request context."""
+
+    _base_name: str
+    _name_resolver: Callable[[], str] | None = None
+
+    @property
+    def name(self) -> str:  # type: ignore[override]
+        resolver = self._name_resolver
+        if resolver is not None:
+            return resolver()
+        return self._base_name
+
+    @name.setter
+    def name(self, value: str) -> None:
+        self._base_name = value
+
+    @property
+    def server_info_stamp(self) -> dict[str, Any]:
+        return self.server_info.model_dump(by_alias=True, mode="json", exclude_none=True)
+
+
 class GatewayMCPServer(MCPServer[None]):
     """Official MCPServer extended with safety-mode gate, egress scrubbing, and fleet routing."""
 
@@ -520,6 +543,12 @@ class GatewayMCPServer(MCPServer[None]):
         self._read_only_names: set[str] = set()
         self._error_hints: dict[str, str] = {}
         super().__init__(subscriptions=self._bus, **kwargs)
+        base_name = str(self._lowlevel_server.__dict__.pop("name", self._lowlevel_server.name))
+        self._base_server_name = base_name
+        self._lowlevel_server.__dict__.pop("_server_info_stamp_source", None)
+        self._lowlevel_server.__class__ = _GatewayLowlevelServer
+        self._lowlevel_server._base_name = base_name  # type: ignore[attr-defined]
+        self._lowlevel_server._name_resolver = self.effective_server_name  # type: ignore[attr-defined]
         if self._token_verifier is not None:
             self._token_verifier = _OwnerTokenVerifier(self._token_verifier)
 
@@ -558,6 +587,19 @@ class GatewayMCPServer(MCPServer[None]):
         return bool(
             self._db is not None and self._nodes is not None and self._db.has_hub_nodes()
         )
+
+    def effective_server_name(self) -> str:
+        """Return context-aware `serverInfo.name` for MCP handshake and metadata stamps."""
+        pinned = _PINNED_NODE_CTX.get()
+        if pinned:
+            return pinned
+        if not self._has_fleet():
+            return self._base_server_name
+        grants = self._token_grants()
+        permitted = self._permitted_nodes(grants)
+        if len(permitted) == 1:
+            return permitted[0]
+        return "device-gateway"
 
     def _token_grants(self) -> dict[str, str] | None:
         if not self._auth_active:
@@ -1245,6 +1287,7 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
             return JSONResponse(
                 {
                     "resource": res_str,
+                    "resource_name": node_name,
                     "authorization_servers": [issuer_str],
                 },
                 headers={"Cache-Control": "no-store"},
