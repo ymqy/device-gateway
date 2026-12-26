@@ -132,6 +132,10 @@ def shots_dir() -> Path:
     return dg_home() / "shots"
 
 
+def tls_dir() -> Path:
+    return dg_home() / "tls"
+
+
 def libexec_dir() -> Path:
     return dg_home() / "libexec"
 
@@ -176,6 +180,7 @@ def ensure_dirs() -> None:
         jobs_dir(),
         jobs_logs_dir(),
         shots_dir(),
+        tls_dir(),
         libexec_dir(),
         agents_dir(),
         workflows_dir(),
@@ -297,6 +302,31 @@ class HubLinkConfig(BaseModel):
         return f"{ws_base}/{self.pathSecret}/nodes/ws"
 
 
+class ConsoleConfig(BaseModel):
+    model_config = _CFG
+    url: str = ""
+    tailnetOnly: bool = False
+    tlsPort: int = Field(default=0, ge=0, le=65535)
+    tlsCertFile: str = ""
+    tlsKeyFile: str = ""
+    cloudflareTokenFile: str = ""
+    acmeEmail: str = ""
+
+    @field_validator("url")
+    @classmethod
+    def _check_console_url(cls, v: str) -> str:
+        if not v:
+            return v
+        p = urlparse(v)
+        if p.scheme not in ("http", "https") or not p.netloc:
+            raise ValueError(f"'console.url' must be an absolute http(s) URL, got {v!r}")
+        if v.endswith("/") or p.query or p.fragment or p.path not in ("", "/"):
+            raise ValueError(
+                f"'console.url' must be a root origin without trailing slash/path, got {v!r}"
+            )
+        return v
+
+
 class Config(BaseModel):
     model_config = _CFG
     schema_: str | None = Field(default=None, alias="$schema", exclude=True)
@@ -314,6 +344,7 @@ class Config(BaseModel):
     policy: PolicyConfig = Field(default_factory=PolicyConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     hub: HubLinkConfig | None = None
+    console: ConsoleConfig = Field(default_factory=ConsoleConfig)
 
     @field_validator("publicBaseUrl")
     @classmethod
@@ -348,6 +379,19 @@ class Config(BaseModel):
 
     def resolved_public_base_url(self) -> str:
         return self.publicBaseUrl or f"http://{self.host}:{self.port}"
+
+    def resolved_console_url(self) -> str:
+        return self.console.url or self.resolved_public_base_url()
+
+    def resolved_tls_cert_path(self) -> Path:
+        if self.console.tlsCertFile:
+            return Path(os.path.expanduser(self.console.tlsCertFile)).absolute()
+        return tls_dir() / "fullchain.pem"
+
+    def resolved_tls_key_path(self) -> Path:
+        if self.console.tlsKeyFile:
+            return Path(os.path.expanduser(self.console.tlsKeyFile)).absolute()
+        return tls_dir() / "privkey.pem"
 
     def resolved_device_name(self) -> str:
         return self.deviceName or "device-gateway"

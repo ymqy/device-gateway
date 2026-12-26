@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import hmac
+import ipaddress
 import json
 import secrets
 import time
@@ -43,6 +44,9 @@ NODE_SCOPE_PREFIX = "dg_node:"
 _NODE_GRANT_MODES = frozenset({"normal", "read_only"})
 _SCRYPT_PARAMS = (16384, 8, 1, 32)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_TAILNET_V4 = ipaddress.ip_network("100.64.0.0/10")
+_TAILNET_V6 = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+_CF_HEADERS = ("cf-connecting-ip", "cf-ray", "cf-visitor")
 _PROXY_HEADERS = (
     "cf-connecting-ip",
     "x-forwarded-for",
@@ -221,11 +225,13 @@ class OAuthProvider:
         *,
         public_base_url: str,
         path_secret: str,
+        console_url: str = "",
         limiter: RateLimiter | None = None,
         auth_file: Callable[[], Path] | None = None,
     ):
         self._db = db
         self.public_base_url = public_base_url.rstrip("/")
+        self.console_url = console_url.rstrip("/")
         self._secret = path_secret
         self.limiter = limiter or RateLimiter(max_failures=5, window_seconds=60.0)
         self._auth_file = auth_file or paths.auth_file
@@ -286,6 +292,8 @@ class OAuthProvider:
             now=now,
             expires_at=now + TICKET_TTL,
         )
+        if self.console_url:
+            return f"{self.console_url}/approve?ticket={ticket}"
         return f"{self.public_base_url}/{self._secret}/approve?ticket={ticket}"
 
     async def peek_ticket(self, ticket: str) -> dict[str, Any] | None:
@@ -412,6 +420,60 @@ class OAuthProvider:
 # --- HTTP Auth Helpers & OAuth Browser Approval Route ------------------------------
 
 
+def is_tailnet_or_loopback_ip(raw: str) -> bool:
+    clean = raw.strip().lower()
+    if clean in _LOOPBACK_HOSTS:
+        return True
+    if clean.startswith("[") and clean.endswith("]"):
+        clean = clean[1:-1]
+    if "%" in clean:
+        clean = clean.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip in _TAILNET_V4
+    return ip in _TAILNET_V6
+
+
+def is_control_plane_request(
+    request: Request, *, tailnet_only: bool, console_url: str = ""
+) -> bool:
+    """Enforce Tailscale/loopback-only access to the Control Plane (Console & /approve)."""
+    if not tailnet_only:
+        return True
+    if any(h in request.headers for h in _CF_HEADERS):
+        return False
+    if "forwarded" in request.headers:
+        return False
+    client_host = (request.client.host if request.client else "").strip()
+    if not is_tailnet_or_loopback_ip(client_host):
+        return False
+    for hdr in ("x-forwarded-for", "x-real-ip"):
+        if raw_val := request.headers.get(hdr, "").strip():
+            parts = [p.strip() for p in raw_val.split(",") if p.strip()]
+            if not parts or not all(is_tailnet_or_loopback_ip(p) for p in parts):
+                return False
+    if host_hdr := request.headers.get("host", "").strip():
+        try:
+            hostname = (urlparse(f"http://{host_hdr}").hostname or "").strip().lower()
+        except ValueError:
+            return False
+        allowed_hosts = set(_LOOPBACK_HOSTS)
+        if console_url and (ch := (urlparse(console_url).hostname or "").strip().lower()):
+            allowed_hosts.add(ch)
+        if (
+            hostname not in allowed_hosts
+            and not hostname.endswith(".ts.net")
+            and not is_tailnet_or_loopback_ip(hostname)
+        ):
+            return False
+    return True
+
+
 def is_local_request(request: Request) -> bool:
     """Fail-closed check that the HTTP request came directly from loopback without proxy hops."""
     client_host = (request.client.host if request.client else "").strip().lower()
@@ -446,13 +508,18 @@ def client_key(request: Request) -> str:
     return request.client.host if request.client and request.client.host else "local"
 
 
-def is_cross_origin(request: Request, public_base_url: str) -> bool:
+def is_cross_origin(
+    request: Request, public_base_url: str, *, extra_origins: Sequence[str] = ()
+) -> bool:
     if request.headers.get("sec-fetch-site", "").strip().lower() == "cross-site":
         return True
     origin = request.headers.get("origin")
     if not origin:
         return False
     allowed = {public_base_url.rstrip("/"), f"{request.url.scheme}://{request.url.netloc}"}
+    for ext in extra_origins:
+        if ext:
+            allowed.add(ext.rstrip("/"))
     return origin.rstrip("/") not in allowed
 
 
@@ -489,7 +556,8 @@ async def verify_post_owner(
     request: Request, provider: OAuthProvider, password: str, lang: str
 ) -> tuple[bool, int, str]:
     zh = lang != "en"
-    if is_cross_origin(request, provider.public_base_url):
+    extra = (provider.console_url,) if provider.console_url else ()
+    if is_cross_origin(request, provider.public_base_url, extra_origins=extra):
         msg = "已拒绝跨站请求。" if zh else "Cross-origin approval request rejected."
         return False, 403, msg
     key = client_key(request)
@@ -570,6 +638,7 @@ def render_login_card(
     badge: str = "",
     lang: str = "zh",
     wide: bool = False,
+    require_password: bool = True,
 ) -> str:
     """Render localized Owner password / pairing-code gate for /approve and /audit."""
     zh = lang != "en"
@@ -579,6 +648,11 @@ def render_login_card(
     nxt, lbl = ("en", "EN") if zh else ("zh", "中文")
     ph = "请输入 Owner 密码（或一次性配对码）" if zh else "Owner password or pairing code"
     card_style = " style='width:460px'" if wide else ""
+    pw_html = (
+        f"<input type='password' name='password' placeholder='{escape(ph)}' autofocus>"
+        if require_password
+        else ""
+    )
     return (
         f"<!doctype html><html lang='{html_lang}'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -589,8 +663,7 @@ def render_login_card(
         f"{escape(title)}</div><div class='actions'>{badge_html}"
         f"<button type='button' id='lang-btn' class='btn' data-next-lang='{nxt}'>{lbl}</button>"
         f"</div></div><p class='muted'>{intro}</p>{err}"
-        f"<form method='post' action=''>{hidden}{extra_fields}"
-        f"<input type='password' name='password' placeholder='{escape(ph)}' autofocus>"
+        f"<form method='post' action=''>{hidden}{extra_fields}{pw_html}"
         f"<button type='submit' class='btn btn-primary btn-full'>{escape(button)}</button>"
         f"</form></div></div><script>{_CARD_LANG_JS}</script></body></html>"
     )
@@ -661,8 +734,11 @@ def register_approval_route(
     secret: str,
     *,
     list_fleet_devices_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    tailnet_only: bool = False,
+    console_url: str = "",
+    is_owner_session_fn: Callable[[Request], bool] | None = None,
 ) -> None:
-    """Register GET/POST /<pathSecret>/approve with per-node deny-by-default OAuth scoping."""
+    """Register GET/POST /approve and /<pathSecret>/approve with Tailnet gate & session SSO."""
 
     async def _resolve_ticket_context(
         ticket: str,
@@ -683,22 +759,31 @@ def register_approval_route(
         pinned_node: str | None = None,
         devices: list[dict[str, Any]] | None = None,
         selected: dict[str, str] | None = None,
+        session_unlocked: bool = False,
     ) -> str:
         zh = lang != "en"
         hidden = f'<input type="hidden" name="ticket" value="{escape(ticket, quote=True)}">'
         fleet_list = devices or []
         is_multi = bool(pinned_node or fleet_list)
         if pinned_node:
-            intro = (
-                f"有 MCP 客户端请求访问专属节点 <code>{escape(pinned_node)}</code>。<br>"
-                "请输入 Owner 密码或 <code>dg pair</code> 配对码完成单节点授权。"
-                if zh
-                else (
-                    f"An MCP client is requesting isolated access to node "
-                    f"<code>{escape(pinned_node)}</code>.<br>"
-                    "Enter the Owner password or a <code>dg pair</code> code to approve."
+            if session_unlocked:
+                p_esc = escape(pinned_node)
+                intro = (
+                    f"已识别控制台登录态 — 确认向该客户端授予节点 <code>{p_esc}</code> 访问权限。"
+                    if zh
+                    else f"Console session verified — confirm access to <code>{p_esc}</code>."
                 )
-            )
+            else:
+                intro = (
+                    f"有 MCP 客户端请求访问专属节点 <code>{escape(pinned_node)}</code>。<br>"
+                    "请输入 Owner 密码或 <code>dg pair</code> 配对码完成单节点授权。"
+                    if zh
+                    else (
+                        f"An MCP client is requesting isolated access to node "
+                        f"<code>{escape(pinned_node)}</code>.<br>"
+                        "Enter the Owner password or a <code>dg pair</code> code to approve."
+                    )
+                )
         elif fleet_list:
             intro = (
                 "有 MCP 客户端请求接入统一网关。<br>"
@@ -710,17 +795,29 @@ def register_approval_route(
                 )
             )
         else:
-            intro = (
-                "有 MCP 客户端正在请求访问这台 Mac。<br>"
-                "请输入 Owner 密码或 <code>dg pair</code> 配对码完成授权。"
-                if zh
-                else (
-                    "An MCP client is requesting access to this Mac.<br>"
-                    "Enter the Owner password or a <code>dg pair</code> code to approve."
+            if session_unlocked:
+                intro = (
+                    "已识别控制台登录态，点击下方按钮即可完成客户端授权。"
+                    if zh
+                    else "Console session verified. Click below to approve this MCP client."
                 )
-            )
+            else:
+                intro = (
+                    "有 MCP 客户端正在请求访问这台 Mac。<br>"
+                    "请输入 Owner 密码或 <code>dg pair</code> 配对码完成授权。"
+                    if zh
+                    else (
+                        "An MCP client is requesting access to this Mac.<br>"
+                        "Enter the Owner password or a <code>dg pair</code> code to approve."
+                    )
+                )
         extra_html = _render_fleet_scope_selector(
             fleet_list, pinned_node=pinned_node, selected=selected, lang=lang
+        )
+        badge_lbl = (
+            ("内网已登录 · 免密批准" if zh else "Session Active")
+            if session_unlocked
+            else "OAuth 2.1"
         )
         return render_login_card(
             "DeviceGateway",
@@ -729,20 +826,33 @@ def register_approval_route(
             hidden=hidden,
             extra_fields=extra_html,
             error=error,
-            badge="OAuth 2.1",
+            badge=badge_lbl,
             lang=lang,
             wide=is_multi,
+            require_password=not session_unlocked,
         )
 
-    @server.custom_route(f"/{secret}/approve", methods=["GET", "POST"])
-    async def approve(request: Request) -> Response:
+    async def _handle_approve(request: Request) -> Response:
+        if not is_control_plane_request(
+            request, tailnet_only=tailnet_only, console_url=console_url
+        ):
+            return Response("not found", status_code=404)
+
         lang = resolve_lang(request)
         zh = lang != "en"
+        sess_ok = bool(is_owner_session_fn and is_owner_session_fn(request))
+
         if request.method == "GET":
             ticket = request.query_params.get("ticket", "")
             pinned_node, devices = await _resolve_ticket_context(ticket)
             resp = HTMLResponse(
-                page(lang, ticket, pinned_node=pinned_node, devices=devices)
+                page(
+                    lang,
+                    ticket,
+                    pinned_node=pinned_node,
+                    devices=devices,
+                    session_unlocked=sess_ok,
+                )
             )
             return maybe_set_lang_cookie(resp, request, lang)
 
@@ -754,19 +864,37 @@ def register_approval_route(
             if k.startswith("grant_"):
                 selected[k[len("grant_") :]] = str(v or "none").strip().lower()
 
-        ok, status, err = await verify_post_owner(request, provider, password, lang)
-        if not ok:
-            return HTMLResponse(
-                page(
-                    lang,
-                    ticket,
-                    err,
-                    pinned_node=pinned_node,
-                    devices=devices,
-                    selected=selected,
-                ),
-                status_code=status,
-            )
+        if sess_ok and not password:
+            extra_orig = (provider.console_url,) if provider.console_url else ()
+            if is_cross_origin(request, provider.public_base_url, extra_origins=extra_orig):
+                err = "已拒绝跨站请求。" if zh else "Cross-origin approval request rejected."
+                return HTMLResponse(
+                    page(
+                        lang,
+                        ticket,
+                        err,
+                        pinned_node=pinned_node,
+                        devices=devices,
+                        selected=selected,
+                        session_unlocked=True,
+                    ),
+                    status_code=403,
+                )
+        else:
+            ok, status, err = await verify_post_owner(request, provider, password, lang)
+            if not ok:
+                return HTMLResponse(
+                    page(
+                        lang,
+                        ticket,
+                        err,
+                        pinned_node=pinned_node,
+                        devices=devices,
+                        selected=selected,
+                        session_unlocked=False,
+                    ),
+                    status_code=status,
+                )
 
         extra_scopes: list[str] | None = None
         if pinned_node:
@@ -778,7 +906,14 @@ def register_approval_route(
                     else f"Unknown node {pinned_node!r}."
                 )
                 return HTMLResponse(
-                    page(lang, ticket, msg, pinned_node=pinned_node, devices=devices),
+                    page(
+                        lang,
+                        ticket,
+                        msg,
+                        pinned_node=pinned_node,
+                        devices=devices,
+                        session_unlocked=sess_ok,
+                    ),
                     status_code=404,
                 )
             chosen_mode = selected.get(pinned_node, "normal")
@@ -806,6 +941,7 @@ def register_approval_route(
                         pinned_node=pinned_node,
                         devices=devices,
                         selected=selected,
+                        session_unlocked=sess_ok,
                     ),
                     status_code=400,
                 )
@@ -822,7 +958,16 @@ def register_approval_route(
                     pinned_node=pinned_node,
                     devices=devices,
                     selected=selected,
+                    session_unlocked=sess_ok,
                 ),
                 status_code=400,
             )
         return RedirectResponse(redirect_url, status_code=302)
+
+    @server.custom_route(f"/{secret}/approve", methods=["GET", "POST"])
+    async def approve_secret(request: Request) -> Response:
+        return await _handle_approve(request)
+
+    @server.custom_route("/approve", methods=["GET", "POST"])
+    async def approve_root(request: Request) -> Response:
+        return await _handle_approve(request)

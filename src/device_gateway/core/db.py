@@ -558,6 +558,112 @@ class GatewayDB:
             "clients": clients,
         }
 
+    def list_oauth_grants(self, now: float | None = None) -> list[dict[str, Any]]:
+        """List active OAuth clients with aggregated scopes & token counts (zero raw tokens)."""
+        ts = time.time() if now is None else now
+        with self._tx() as conn:
+            tok_rows = conn.execute(
+                "SELECT kind, client_id, payload, created_at, expires_at FROM oauth_records"
+                " WHERE kind IN ('access', 'refresh')"
+                " AND (expires_at IS NULL OR expires_at >= ?)"
+                " ORDER BY created_at DESC",
+                (ts,),
+            ).fetchall()
+            client_rows = conn.execute(
+                "SELECT client_id, payload, created_at FROM oauth_records WHERE kind = 'client'"
+            ).fetchall()
+
+        client_meta: dict[str, dict[str, Any]] = {}
+        for cr in client_rows:
+            cid = str(cr["client_id"])
+            meta: dict[str, Any] = {"client_name": cid[:12], "redirect_uris": []}
+            with contextlib.suppress(ValueError, TypeError):
+                parsed = json.loads(cr["payload"])
+                if isinstance(parsed, dict):
+                    if cname := str(parsed.get("client_name") or "").strip():
+                        meta["client_name"] = cname
+                    if isinstance(parsed.get("redirect_uris"), list):
+                        meta["redirect_uris"] = [str(u) for u in parsed["redirect_uris"][:2]]
+            client_meta[cid] = meta
+
+        grouped: dict[str, dict[str, Any]] = {}
+        for tr in tok_rows:
+            cid = str(tr["client_id"])
+            g = grouped.get(cid)
+            if g is None:
+                cmeta = client_meta.get(
+                    cid, {"client_name": cid[:12], "redirect_uris": []}
+                )
+                g = {
+                    "client_id": cid,
+                    "client_name": cmeta["client_name"],
+                    "redirect_uris": cmeta["redirect_uris"],
+                    "access_count": 0,
+                    "refresh_count": 0,
+                    "scopes": set(),
+                    "resource": "",
+                    "latest_issued_at": float(tr["created_at"]),
+                    "max_expires_at": float(tr["expires_at"]) if tr["expires_at"] else None,
+                }
+                grouped[cid] = g
+            if tr["kind"] == "access":
+                g["access_count"] += 1
+            else:
+                g["refresh_count"] += 1
+            g["latest_issued_at"] = max(g["latest_issued_at"], float(tr["created_at"]))
+            if tr["expires_at"] is not None:
+                exp = float(tr["expires_at"])
+                g["max_expires_at"] = (
+                    exp if g["max_expires_at"] is None else max(g["max_expires_at"], exp)
+                )
+            with contextlib.suppress(ValueError, TypeError):
+                tp = json.loads(tr["payload"])
+                if isinstance(tp, dict):
+                    for s in tp.get("scopes") or []:
+                        if isinstance(s, str) and s:
+                            g["scopes"].add(s)
+                    if not g["resource"] and tp.get("resource"):
+                        g["resource"] = str(tp["resource"])
+
+        out: list[dict[str, Any]] = []
+        for g in grouped.values():
+            raw_scopes = sorted(g.pop("scopes"))
+            node_grants: list[dict[str, str]] = []
+            saw_node_scope = False
+            for s in raw_scopes:
+                if s.startswith("dg_node:"):
+                    saw_node_scope = True
+                    parts = s.split(":", 2)
+                    if len(parts) == 3 and parts[1] != "__none__":
+                        node_grants.append({"node": parts[1], "mode": parts[2]})
+            g["scopes"] = raw_scopes
+            g["scoped_to_nodes"] = saw_node_scope
+            g["node_grants"] = node_grants
+            out.append(g)
+        out.sort(key=lambda item: float(item["latest_issued_at"]), reverse=True)
+        return out
+
+    def revoke_oauth_client(self, client_id: str) -> int:
+        """Revoke all active codes, tickets, access tokens, and refresh tokens for `client_id`."""
+        clean = client_id.strip()
+        if not clean:
+            return 0
+        with self._tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM oauth_records"
+                " WHERE client_id = ? AND kind IN ('access', 'refresh', 'code', 'ticket')",
+                (clean,),
+            )
+            return int(cur.rowcount)
+
+    def revoke_all_oauth_tokens(self) -> int:
+        """Emergency revocation of all issued OAuth tokens across all clients."""
+        with self._tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM oauth_records WHERE kind IN ('access', 'refresh', 'code', 'ticket')"
+            )
+            return int(cur.rowcount)
+
     # --- Jobs -----------------------------------------------------------------------
 
     def insert_job(self, job: dict[str, Any]) -> None:

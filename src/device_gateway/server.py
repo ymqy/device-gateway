@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import functools
 import hmac
@@ -15,6 +16,7 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, get_type_hints
+from urllib.parse import urlparse
 
 import anyio
 import mcp.types as types
@@ -60,6 +62,7 @@ from .guard.snapshots import SnapshotStore
 from .mounts import MountManager
 from .nodes import NodeRegistry, NodeWorker, strictest_mode
 from .orchestration import adapters, jobs, workflows
+from .tls import auto_renew_loop
 from .tools import fs as fs_tools
 from .tools import system as sys_tools
 
@@ -984,7 +987,12 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
     hub_self_name = cfg.resolved_node_name()
 
     provider = (
-        auth.OAuthProvider(db, public_base_url=base, path_secret=cfg.pathSecret)
+        auth.OAuthProvider(
+            db,
+            public_base_url=base,
+            path_secret=cfg.pathSecret,
+            console_url=cfg.console.url,
+        )
         if auth_enabled()
         else None
     )
@@ -1004,16 +1012,40 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
     node_registry = NodeRegistry(db)
     audit_writer = AuditWriter(paths.audit_dir())
     node_worker: NodeWorker | None = None
+    tls_stop = asyncio.Event()
+    tls_task: asyncio.Task[None] | None = None
 
     @asynccontextmanager
     async def lifespan(_srv: MCPServer[None]) -> AsyncIterator[None]:
+        nonlocal tls_task
         job_manager.start_worker()
         await mounts.start()
         if node_worker is not None:
             node_worker.start()
+        if cfg.console.tlsPort > 0 and cfg.console.cloudflareTokenFile and cfg.console.url:
+            tls_host = (urlparse(cfg.console.url).hostname or "").strip()
+            if tls_host:
+                tls_stop.clear()
+                tls_task = asyncio.create_task(
+                    auto_renew_loop(
+                        domain=tls_host,
+                        cloudflare_token_file=cfg.console.cloudflareTokenFile,
+                        cert_path=cfg.resolved_tls_cert_path(),
+                        key_path=cfg.resolved_tls_key_path(),
+                        email=cfg.console.acmeEmail,
+                        stop_event=tls_stop,
+                    ),
+                    name="dg-tls-renew",
+                )
         try:
             yield
         finally:
+            tls_stop.set()
+            if tls_task is not None:
+                tls_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await tls_task
+                tls_task = None
             if node_worker is not None:
                 await node_worker.stop()
             await workflow_manager.close()
@@ -1148,15 +1180,7 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
         ]
         return [hub_entry, *remotes]
 
-    if provider is not None:
-        auth.register_approval_route(
-            server,
-            provider,
-            cfg.pathSecret,
-            list_fleet_devices_fn=_list_approvable_fleet_devices,
-        )
-
-    register_console_routes(
+    is_console_session_fn = register_console_routes(
         server=server,
         cfg=cfg,
         db=db,
@@ -1172,6 +1196,17 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
         node_registry=node_registry,
         node_worker=node_worker,
     )
+
+    if provider is not None:
+        auth.register_approval_route(
+            server,
+            provider,
+            cfg.pathSecret,
+            list_fleet_devices_fn=_list_approvable_fleet_devices,
+            tailnet_only=cfg.console.tailnetOnly,
+            console_url=cfg.console.url,
+            is_owner_session_fn=is_console_session_fn,
+        )
 
     app = server.streamable_http_app(
         streamable_http_path=mcp_path,
