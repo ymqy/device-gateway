@@ -1,4 +1,4 @@
-"""Shell policy engine (DESIGN.md §6): shlex deny check + libexec/rm PATH shim."""
+"""Shell policy engine, bidirectional secret scrubber, and libexec/rm PATH shim."""
 
 from __future__ import annotations
 
@@ -16,15 +16,72 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from ..core import paths
+from ..core import config as paths
 from ..core.config import PolicyConfig
-from ..core.markdown import atomic_write
-from . import fs_guard
+from ..core.utils import atomic_write
+from . import paths as fs_guard
 
 Action = Literal["allow", "deny"]
 
+# --- Bidirectional Secret Scrubber (Audit Inputs & Outbound Tool Results) ----------
+
+_URL_CRED_RE = re.compile(
+    r"\b(https?|ftp|ssh|postgres(?:ql)?|mysql|redis)://([^:/@\s\"'\\]+):([^@\s\"'\\]+)@"
+)
+_AUTH_HDR_RE = re.compile(
+    r"((?:proxy-)?authorization\s*[:=]\s*(?:bearer|basic|token)\s+)([^\s\"',;)}\]\\]+)",
+    re.IGNORECASE,
+)
+_SENSITIVE_ENV_RE = re.compile(
+    r"(\b[A-Za-z_][A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|"
+    r"ACCESS_KEY|PRIVATE_KEY|COOKIE|CREDENTIAL)\s*=\s*)"
+    r"(?:\"[^\"\r\n\\]*\"|'[^'\r\n\\]*'|[^\s\"',;)}\]\\]+)",
+    re.IGNORECASE,
+)
+_SENSITIVE_FLAG_RE = re.compile(
+    r"(--(?:token|api-key|apikey|secret|password|passwd|auth-token|"
+    r"access-token|bearer|client-secret)(?:=|\s+))"
+    r"(?:\"[^\"\r\n\\]*\"|'[^'\r\n\\]*'|[^\s\"',;)}\]\\]+)",
+    re.IGNORECASE,
+)
+_KNOWN_TOKEN_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|"
+    r"github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b"
+)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+_PEM_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+
+
+def scrub_egress_text(text: str) -> str:
+    """Mask private keys, tokens, JWTs, and sensitive credentials in outbound tool text."""
+    if not text:
+        return text
+    redacted = _PEM_KEY_RE.sub("[REDACTED PRIVATE KEY]", text)
+    redacted = _URL_CRED_RE.sub(r"\1://\2:***@", redacted)
+    redacted = _AUTH_HDR_RE.sub(r"\1***", redacted)
+    redacted = _SENSITIVE_ENV_RE.sub(r"\1***", redacted)
+    redacted = _SENSITIVE_FLAG_RE.sub(r"\1***", redacted)
+    redacted = _KNOWN_TOKEN_RE.sub("***", redacted)
+    redacted = _JWT_RE.sub("***", redacted)
+    return redacted
+
+
+def redact_command_secrets(cmd: str, max_chars: int = 800) -> str:
+    """Redact credentials/tokens from a shell command while keeping structure readable."""
+    redacted = scrub_egress_text(cmd)
+    if len(redacted) > max_chars:
+        return redacted[:max_chars] + f"... ({len(redacted)} chars)"
+    return redacted
+
+
+# --- Shell Policy Engine -----------------------------------------------------------
+
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 _SUB_RE = re.compile(r"\$\(([^)]+)\)|`([^`]+)`")
+_REDIR_TOKEN_RE = re.compile(r"^(?:\d*>>?|\d*>\|?|&>>?)(.*)$")
 _SEP_CHARS = frozenset(";&|()\n`")
 _TRASH_SHORT = set("hsv")
 _TRASH_LONG = {"--help", "--stopOnError", "--verbose"}
@@ -189,22 +246,155 @@ def _non_flag_args(args: list[str]) -> list[str]:
     return out
 
 
+def _normalize_candidate_path(raw: str, *, base: Path | None = None) -> Path | None:
+    if not raw or raw.startswith("-") or "://" in raw or "\x00" in raw or "\n" in raw:
+        return None
+    if len(raw) > 1024:
+        return None
+    if raw.startswith(("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/fd/", "&")):
+        return None
+    looks_path = (
+        raw.startswith(
+            ("/", "~", "./", "../", ".ssh/", ".cloudflared/", ".aws/", ".gnupg/", ".config/")
+        )
+        or "/.ssh" in raw
+        or "/.cloudflared" in raw
+        or "/.config/device-gateway" in raw
+        or "/.device-gateway" in raw
+    )
+    if not looks_path and base is None:
+        return None
+    try:
+        p = Path(os.path.expanduser(raw))
+        if not p.is_absolute():
+            if not looks_path and base is None:
+                return None
+            p = (base or Path.cwd()) / p
+        while any(c in p.name for c in "*?[") and p != p.parent:
+            p = p.parent
+        if any(c in str(p) for c in "*?["):
+            return None
+        return Path(os.path.realpath(p))
+    except (OSError, ValueError):
+        return None
+
+
 def _targets_root(args: list[str]) -> bool:
     return any(_is_root_path(a) for a in _non_flag_args(args))
 
 
 def _targets_protected(args: list[str]) -> bool:
     for a in _non_flag_args(args):
-        if not a:
-            continue
-        p = Path(os.path.expanduser(a))
-        while any(c in p.name for c in "*?[") and p != p.parent:
-            p = p.parent
-        if any(c in str(p) for c in "*?["):
-            continue
-        if p.is_absolute() and fs_guard.is_protected_path(Path(os.path.realpath(p))) is not None:
+        resolved = _normalize_candidate_path(a)
+        if resolved is not None and fs_guard.is_protected_path(resolved) is not None:
             return True
     return False
+
+
+def _extract_redirection_targets(args: list[str]) -> list[str]:
+    targets: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        m = _REDIR_TOKEN_RE.match(tok)
+        if m is not None:
+            rest = m.group(1).strip()
+            if rest and not rest.startswith("&"):
+                targets.append(rest)
+            elif not rest and i + 1 < len(args) and not args[i + 1].startswith("&"):
+                targets.append(args[i + 1])
+                i += 1
+        i += 1
+    return targets
+
+
+def _check_command_paths(
+    first: str,
+    args: list[str],
+    *,
+    cwd: Path | None = None,
+    rules: list[fs_guard.PathRule] | None = None,
+) -> Decision | None:
+    """Enforce `Zone.SECRET` and `path_rules` across all shell arguments and output redirections."""
+    active_rules = fs_guard.load_path_rules() if rules is None else rules
+
+    # 1. Output redirections (> / >>) and `tee` targets require write permission
+    write_candidates = _extract_redirection_targets(args)
+    if first == "tee":
+        write_candidates.extend(_non_flag_args(args))
+
+    for raw in write_candidates:
+        resolved = _normalize_candidate_path(raw, base=cwd or Path.cwd())
+        if resolved is None:
+            continue
+        zone, detail = fs_guard.classify_path(resolved)
+        if zone == fs_guard.Zone.SECRET:
+            return Decision(
+                action="deny",
+                cmd="",
+                rule="protected path",
+                reason=f"writing to protected path is forbidden ({detail})",
+                hint="Keep operations outside credential and gateway state directories.",
+            )
+        matched = (
+            None
+            if fs_guard._in_worktrees(resolved)
+            else fs_guard.match_path_rule(resolved, active_rules)
+        )
+        if matched is not None and matched.access in (
+            fs_guard.AccessLevel.NONE,
+            fs_guard.AccessLevel.READ,
+        ):
+            return Decision(
+                action="deny",
+                cmd="",
+                rule="directory rule",
+                reason=(
+                    f"shell write to {raw} denied by directory rule "
+                    f"({matched.path} = {matched.access.value})"
+                ),
+                hint="Adjust directory permissions in the Console if write access is intended.",
+            )
+        if matched is None and zone == fs_guard.Zone.RED:
+            return Decision(
+                action="deny",
+                cmd="",
+                rule="red zone write",
+                reason=f"shell redirection into protected red zone denied ({detail})",
+                hint="Write inside ~/dev, ~/Desktop, ~/Downloads, or /tmp.",
+            )
+
+    # 2. Path-like operands on file-accessing commands cannot touch Zone.SECRET or `none` rules
+    if first in ("echo", "printf"):
+        return None
+    for raw in args:
+        clean = raw.split("=", 1)[1] if ("=" in raw and raw.startswith("-")) else raw
+        resolved = _normalize_candidate_path(clean, base=cwd)
+        if resolved is None:
+            continue
+        if reason := fs_guard.is_protected_path(resolved, allow_read_job_logs=True):
+            return Decision(
+                action="deny",
+                cmd="",
+                rule="protected path",
+                reason=f"accessing protected path in shell is forbidden ({reason})",
+                hint=(
+                    "Credential and gateway state directories (~/.ssh, ~/.cloudflared) are locked."
+                ),
+            )
+        if not fs_guard._in_worktrees(resolved) and fs_guard.is_denied_by_rule(
+            resolved, active_rules
+        ):
+            matched = fs_guard.match_path_rule(resolved, active_rules)
+            m_path = matched.path if matched else str(resolved)
+            return Decision(
+                action="deny",
+                cmd="",
+                rule="directory rule",
+                reason=f"shell access denied by directory rule ({m_path} = none)",
+                hint="Adjust directory permissions in the Console if access is intended.",
+            )
+    return None
 
 
 def _targets_red_or_anchor(args: list[str]) -> bool:
@@ -231,7 +421,11 @@ def _is_protected_launchd_label(label: str) -> bool:
     clean = label.strip().lower()
     if clean.endswith(".plist"):
         clean = clean[:-6]
-    return clean in _PROTECTED_LAUNCHD_LABELS or clean.startswith("com.apple.")
+    return (
+        clean in _PROTECTED_LAUNCHD_LABELS
+        or clean.endswith((".devicegateway", ".dg-tunnel"))
+        or clean.startswith("com.apple.")
+    )
 
 
 def _launchctl_denied(args: list[str]) -> bool:
@@ -438,7 +632,7 @@ def ensure_rm_shim() -> Path:
     shim = paths.rm_shim_path()
     body = (
         f"#!{sys.executable}\n"
-        "from device_gateway.guard.shell_policy import rm_shim_main\n"
+        "from device_gateway.guard.shell import rm_shim_main\n"
         "rm_shim_main()\n"
     )
     if not shim.exists() or shim.read_text(encoding="utf-8") != body:
@@ -598,6 +792,7 @@ def rm_shim_main() -> None:
         sys.exit(0 if force else 1)
 
     cwd = Path.cwd()
+    active_rules = fs_guard.load_path_rules()
     validated: list[tuple[str, Path]] = []
     for raw in operands:
         if not raw:
@@ -610,7 +805,9 @@ def rm_shim_main() -> None:
         ):
             sys.stderr.write("rm denied by policy on protected/root path\n")
             sys.exit(1)
-        if violation := fs_guard.check_delete_target(raw, cwd=cwd, check_disk_state=True):
+        if violation := fs_guard.check_delete_target(
+            raw, cwd=cwd, check_disk_state=True, rules=active_rules
+        ):
             sys.stderr.write(f"rm denied ({violation[0]}): {violation[1]}\n")
             sys.exit(1)
         validated.append((raw, target))
@@ -674,19 +871,31 @@ def evaluate(
     policy: PolicyConfig,
     *,
     trash_available: bool | None = None,
+    cwd: str | Path | None = None,
 ) -> Decision:
-    """Evaluate one shell command against the policy."""
+    """Evaluate one shell command against the policy and filesystem boundaries."""
     if extra := _deny_extra(cmd, policy):
         name, _, reason, hint = extra
         return Decision(action="deny", cmd=cmd, rule=name, reason=reason, hint=hint)
 
     commands = list(_iter_commands(cmd))
+    base_cwd = Path(cwd) if cwd is not None else None
+    active_rules = fs_guard.load_path_rules()
+
     for _, first, args, _ in commands:
         for rule in _DENY_TABLE:
             if rule[1](first, args):
                 return Decision(
                     action="deny", cmd=cmd, rule=rule[0], reason=rule[2], hint=rule[3]
                 )
+        if path_deny := _check_command_paths(first, args, cwd=base_cwd, rules=active_rules):
+            return Decision(
+                action="deny",
+                cmd=cmd,
+                rule=path_deny.rule,
+                reason=path_deny.reason,
+                hint=path_deny.hint,
+            )
 
     if not policy.rewriteRmToTrash:
         return Decision(action="allow", cmd=cmd)

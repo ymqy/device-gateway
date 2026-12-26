@@ -5,17 +5,16 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from ..core import paths
+from ..core import config as paths
 from ..core.config import Config
-
-if TYPE_CHECKING:
-    from ..core.db import GatewayDB
+from ..core.db import GatewayDB, register_rule_change_listener
 
 
 class Zone(StrEnum):
@@ -54,6 +53,9 @@ CACHE_DIR_NAMES: frozenset[str] = frozenset({
 })
 
 _HOME_PROTECTED: tuple[tuple[str, str], ...] = (
+    (".config/device-gateway", "gateway state directory"),
+    (".config/bitwarden", "Bitwarden CLI credentials"),
+    (".device-gateway", "legacy gateway state directory"),
     (".cloudflared", "Cloudflare tunnel credentials"),
     (".ssh", "SSH credentials directory"),
     (".gnupg", "GPG credentials directory"),
@@ -86,6 +88,35 @@ _HOME_RED_SUBS: tuple[str, ...] = (
     "Music",
 )
 _YELLOW_ANCHOR_SUBS: tuple[str, ...] = ("Desktop", "Downloads", "dev")
+
+_CACHE_LOCK = threading.Lock()
+_CACHED_STAMP: tuple[str, int, int, int, int] | None = None
+_CACHED_RULES: tuple[PathRule, ...] = ()
+
+
+def invalidate_path_rules_cache() -> None:
+    global _CACHED_STAMP, _CACHED_RULES
+    with _CACHE_LOCK:
+        _CACHED_STAMP = None
+        _CACHED_RULES = ()
+
+
+register_rule_change_listener(invalidate_path_rules_cache)
+
+
+def _db_stat_stamp(db_file: Path) -> tuple[str, int, int, int, int]:
+    try:
+        st = db_file.stat()
+        db_m, db_s = st.st_mtime_ns, st.st_size
+    except OSError:
+        return (str(db_file), -1, -1, -1, -1)
+    wal = Path(f"{db_file}-wal")
+    try:
+        wst = wal.stat()
+        wal_m, wal_s = wst.st_mtime_ns, wst.st_size
+    except OSError:
+        wal_m, wal_s = 0, 0
+    return (str(db_file), db_m, db_s, wal_m, wal_s)
 
 
 def _realpath_list(items: tuple[str, ...]) -> list[Path]:
@@ -182,25 +213,7 @@ def classify_path(resolved: Path, *, allow_read_job_logs: bool = False) -> tuple
     return Zone.RED, "outside home/temp"
 
 
-def load_path_rules(db: GatewayDB | None = None) -> list[PathRule]:
-    """Load directory ACL rules from GatewayDB or directly from gateway.db."""
-    raw_rows: list[dict[str, Any]] = []
-    if db is not None:
-        raw_rows = db.list_path_rules()
-    else:
-        db_file = paths.gateway_db()
-        if not db_file.is_file():
-            return []
-        with contextlib.suppress(sqlite3.Error, OSError):
-            conn = sqlite3.connect(str(db_file), timeout=2.0)
-            try:
-                rows = conn.execute(
-                    "SELECT path, access, note FROM path_rules ORDER BY path ASC"
-                ).fetchall()
-                raw_rows = [{"path": r[0], "access": r[1], "note": r[2]} for r in rows]
-            finally:
-                conn.close()
-
+def _parse_rule_rows(raw_rows: Sequence[dict[str, Any]]) -> list[PathRule]:
     rules: list[PathRule] = []
     for row in raw_rows:
         try:
@@ -212,6 +225,38 @@ def load_path_rules(db: GatewayDB | None = None) -> list[PathRule]:
             continue
         rules.append(PathRule(path=p, access=level, note=str(row.get("note") or "")))
     return rules
+
+
+def load_path_rules(db: GatewayDB | None = None) -> list[PathRule]:
+    """Load directory ACL rules from GatewayDB or stat-validated in-memory cache."""
+    global _CACHED_STAMP, _CACHED_RULES
+    if db is not None:
+        return _parse_rule_rows(db.list_path_rules())
+
+    db_file = paths.gateway_db()
+    stamp = _db_stat_stamp(db_file)
+    if stamp[1] < 0:
+        return []
+    with _CACHE_LOCK:
+        if stamp == _CACHED_STAMP:
+            return list(_CACHED_RULES)
+
+    raw_rows: list[dict[str, Any]] = []
+    with contextlib.suppress(sqlite3.Error, OSError):
+        conn = sqlite3.connect(str(db_file), timeout=2.0)
+        try:
+            rows = conn.execute(
+                "SELECT path, access, note FROM path_rules ORDER BY path ASC"
+            ).fetchall()
+            raw_rows = [{"path": r[0], "access": r[1], "note": r[2]} for r in rows]
+        finally:
+            conn.close()
+
+    parsed = tuple(_parse_rule_rows(raw_rows))
+    with _CACHE_LOCK:
+        _CACHED_STAMP = _db_stat_stamp(db_file)
+        _CACHED_RULES = parsed
+    return list(parsed)
 
 
 def match_path_rule(resolved: Path, rules: Sequence[PathRule]) -> PathRule | None:
@@ -391,7 +436,6 @@ def check_delete_target(
     if zone == Zone.GREEN:
         return None
 
-    # Zone.YELLOW (or explicit read_write in RED): guard anchors, .git metadata, and repo roots
     home = Path(os.path.realpath(Path.home()))
     anchors = {home, *(Path(os.path.realpath(home / sub)) for sub in _YELLOW_ANCHOR_SUBS)}
     if target in anchors:
@@ -472,7 +516,7 @@ def search_exclude_args(
     use_rg: bool,
     rules: Sequence[PathRule] | None = None,
 ) -> list[str]:
-    names = [".device-gateway", *(name for name, _ in _HOME_PROTECTED)]
+    names = [name for name, _ in _HOME_PROTECTED]
     dg = Path(os.path.realpath(paths.dg_home()))
     if dg.is_relative_to(search_root):
         rel = dg.relative_to(search_root).as_posix()

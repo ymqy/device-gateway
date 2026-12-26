@@ -1,8 +1,9 @@
-"""Reversible time-machine snapshots (SHA-256 blobs + Trash restore + Git safety refs)."""
+"""Reversible time-machine snapshots (SHA-256 blobs + Trash restore + unified Diff + Git refs)."""
 
 from __future__ import annotations
 
 import contextlib
+import difflib
 import hashlib
 import os
 import secrets
@@ -12,12 +13,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..core import paths
+from ..core import config as paths
 from ..core.db import GatewayDB
-from ..core.markdown import atomic_write
-from . import fs_guard
+from ..core.utils import atomic_write
+from . import paths as fs_guard
 
 _PRUNE_INTERVAL = 3600.0
+_MAX_DIFF_BYTES = 512 * 1024
 
 
 def _move_to_trash(target: Path) -> str | None:
@@ -39,6 +41,23 @@ def _move_to_trash(target: Path) -> str | None:
         dest = trash_dir / f"{target.stem}.{int(time.time())}{target.suffix}"
     shutil.move(str(target), str(dest))
     return str(dest)
+
+
+def _read_diffable_bytes(file_path: Path | None) -> tuple[str | None, bool]:
+    """Return `(utf8_text, is_binary)`; `(None, False)` when file does not exist."""
+    if file_path is None or not file_path.is_file():
+        return None, False
+    try:
+        with file_path.open("rb") as fh:
+            raw = fh.read(_MAX_DIFF_BYTES + 1)
+    except OSError:
+        return None, False
+    if b"\x00" in raw[:8192]:
+        return None, True
+    try:
+        return raw[:_MAX_DIFF_BYTES].decode("utf-8"), False
+    except UnicodeDecodeError:
+        return raw[:_MAX_DIFF_BYTES].decode("utf-8", "replace"), False
 
 
 class SnapshotStore:
@@ -125,22 +144,97 @@ class SnapshotStore:
         self._maybe_prune(now)
         return sid
 
-    def restore(self, *, snapshot_id: str = "", path: str = "") -> dict[str, Any]:
-        snap: dict[str, Any] | None = None
+    def _resolve_snapshot(self, *, snapshot_id: str = "", path: str = "") -> dict[str, Any] | None:
         if snapshot_id.strip():
-            snap = self._db.get_snapshot(snapshot_id.strip())
-            if snap is None:
-                return {"ok": False, "error": f"snapshot not found: {snapshot_id}"}
-        elif path.strip():
+            return self._db.get_snapshot(snapshot_id.strip())
+        if path.strip():
             raw = os.path.expanduser(path.strip())
             resolved = str(Path(os.path.realpath(raw)))
-            snap = self._db.latest_snapshot_for_path(resolved) or self._db.latest_snapshot_for_path(
+            return self._db.latest_snapshot_for_path(resolved) or self._db.latest_snapshot_for_path(
                 str(Path(os.path.abspath(raw)))
             )
-            if snap is None:
-                return {"ok": False, "error": f"no pending snapshot for path: {path}"}
-        else:
+        return None
+
+    def diff(
+        self,
+        *,
+        snapshot_id: str = "",
+        path: str = "",
+        context_lines: int = 3,
+        max_chars: int = 32768,
+    ) -> dict[str, Any]:
+        """Generate a unified diff between the recorded snapshot state and current disk state."""
+        if not snapshot_id.strip() and not path.strip():
             return {"ok": False, "error": "provide snapshot_id or path"}
+        snap = self._resolve_snapshot(snapshot_id=snapshot_id, path=path)
+        if snap is None:
+            key = snapshot_id.strip() or path.strip()
+            return {"ok": False, "error": f"snapshot not found: {key}"}
+
+        target = Path(str(snap["path"]))
+        if reason := fs_guard.is_protected_path(Path(os.path.realpath(target))):
+            return {"ok": False, "error": f"refusing diff inside protected path ({reason})"}
+
+        before_file: Path | None = None
+        if snap["op"] == "rm_trash":
+            cand_raw = snap.get("trash_path")
+            before_file = (
+                Path(str(cand_raw)) if cand_raw else (Path.home() / ".Trash" / target.name)
+            )
+        elif snap.get("existed") and snap.get("blob_sha256"):
+            before_file = paths.snapshot_blobs_dir() / str(snap["blob_sha256"])
+
+        before_text, before_bin = _read_diffable_bytes(before_file)
+        after_text, after_bin = _read_diffable_bytes(target if target.is_file() else None)
+        if before_bin or after_bin:
+            return {
+                "ok": True,
+                "snapshot_id": snap["id"],
+                "op": snap["op"],
+                "path": str(target),
+                "restored": snap.get("restored_at") is not None,
+                "binary": True,
+                "has_changes": True,
+                "diff": f"Binary files {target} (snapshot {snap['id']}) and current differ",
+                "truncated": False,
+            }
+
+        b_lines = (before_text or "").splitlines(keepends=True)
+        a_lines = (after_text or "").splitlines(keepends=True)
+        from_lbl = f"a/{target.name} ({snap['id']})" if before_text is not None else "/dev/null"
+        to_lbl = f"b/{target.name} (current)" if after_text is not None else "/dev/null"
+        diff_text = "".join(
+            difflib.unified_diff(
+                b_lines,
+                a_lines,
+                fromfile=from_lbl,
+                tofile=to_lbl,
+                n=max(0, min(int(context_lines), 20)),
+            )
+        )
+        truncated = len(diff_text) > max_chars
+        if truncated:
+            diff_text = diff_text[:max_chars] + "\n... (diff truncated)\n"
+        return {
+            "ok": True,
+            "snapshot_id": snap["id"],
+            "op": snap["op"],
+            "path": str(target),
+            "restored": snap.get("restored_at") is not None,
+            "binary": False,
+            "has_changes": bool(diff_text),
+            "diff": diff_text,
+            "truncated": truncated,
+        }
+
+    def restore(self, *, snapshot_id: str = "", path: str = "") -> dict[str, Any]:
+        if not snapshot_id.strip() and not path.strip():
+            return {"ok": False, "error": "provide snapshot_id or path"}
+        snap = self._resolve_snapshot(snapshot_id=snapshot_id, path=path)
+        if snap is None:
+            if snapshot_id.strip():
+                return {"ok": False, "error": f"snapshot not found: {snapshot_id}"}
+            return {"ok": False, "error": f"no pending snapshot for path: {path}"}
 
         if snap.get("restored_at") is not None:
             return {"ok": False, "error": f"snapshot {snap['id']} was already restored"}

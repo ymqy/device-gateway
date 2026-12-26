@@ -1,9 +1,13 @@
-"""config.jsonc loading: Pydantic v2 models + strict validation + JSON Schema."""
+"""DG_HOME data-directory layout and config.jsonc loading (Pydantic v2 + JSON Schema)."""
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import shutil
+import sqlite3
+import subprocess
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -11,7 +15,178 @@ from urllib.parse import urlparse
 import json5
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from . import paths
+# --- DG_HOME layout ---------------------------------------------------------------
+
+
+def dg_home() -> Path:
+    if env := os.environ.get("DG_HOME"):
+        return Path(env).expanduser().absolute()
+    if xdg := os.environ.get("XDG_CONFIG_HOME"):
+        return Path(xdg).expanduser().absolute() / "device-gateway"
+    return Path.home() / ".config" / "device-gateway"
+
+
+def migrate_legacy_home() -> Path | None:
+    """Auto-migrate a legacy `~/.device-gateway` directory into `~/.config/device-gateway`."""
+    if os.environ.get("DG_HOME"):
+        return None
+    legacy = Path.home() / ".device-gateway"
+    target = dg_home()
+    if not legacy.is_dir() or legacy.is_symlink() or target.exists():
+        return None
+    tmp_prefixes = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/")
+    for stale in (legacy / "runtime", legacy / "menubar-state.json", legacy / "libexec" / "rm"):
+        if stale.exists() or stale.is_symlink():
+            trashed = False
+            if not str(stale).startswith(tmp_prefixes) and Path("/usr/bin/trash").is_file():
+                res = subprocess.run(  # noqa: S603
+                    ["/usr/bin/trash", str(stale)],
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+                trashed = res.returncode == 0 and not stale.exists()
+            if not trashed:
+                if stale.is_dir() and not stale.is_symlink():
+                    shutil.rmtree(stale)
+                else:
+                    stale.unlink(missing_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(legacy), str(target))
+    with contextlib.suppress(OSError):
+        target.chmod(0o700)
+    db_file = target / "gateway.db"
+    if db_file.is_file():
+        old_prefix = f"{legacy}/"
+        new_prefix = f"{target}/"
+        with contextlib.suppress(sqlite3.Error, OSError):
+            conn = sqlite3.connect(str(db_file), timeout=5.0)
+            try:
+                with conn:
+                    conn.execute(
+                        "UPDATE jobs SET log_path = REPLACE(log_path, ?, ?) WHERE log_path LIKE ?",
+                        (old_prefix, new_prefix, old_prefix + "%"),
+                    )
+                    conn.execute(
+                        "UPDATE file_snapshots SET trash_path = REPLACE(trash_path, ?, ?)"
+                        " WHERE trash_path LIKE ?",
+                        (old_prefix, new_prefix, old_prefix + "%"),
+                    )
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                conn.close()
+    return target
+
+
+def config_file() -> Path:
+    env = os.environ.get("DG_CONFIG")
+    return Path(env).expanduser().absolute() if env else dg_home() / "config.jsonc"
+
+
+def schema_file() -> Path:
+    return dg_home() / "config.schema.json"
+
+
+def auth_file() -> Path:
+    return dg_home() / "auth.json"
+
+
+def gateway_db() -> Path:
+    return dg_home() / "gateway.db"
+
+
+def audit_dir() -> Path:
+    return dg_home() / "audit"
+
+
+def logs_dir() -> Path:
+    return dg_home() / "logs"
+
+
+def jobs_dir() -> Path:
+    return dg_home() / "jobs"
+
+
+def jobs_logs_dir() -> Path:
+    return jobs_dir() / "logs"
+
+
+def job_log_path(job_id: str) -> Path:
+    return jobs_logs_dir() / f"{job_id}.log"
+
+
+def job_exit_path(job_id: str) -> Path:
+    return jobs_logs_dir() / f"{job_id}.exit"
+
+
+def job_last_path(job_id: str) -> Path:
+    return jobs_logs_dir() / f"{job_id}.last"
+
+
+def job_schema_path(job_id: str) -> Path:
+    return jobs_logs_dir() / f"{job_id}.schema.json"
+
+
+def shots_dir() -> Path:
+    return dg_home() / "shots"
+
+
+def libexec_dir() -> Path:
+    return dg_home() / "libexec"
+
+
+def rm_shim_path() -> Path:
+    return libexec_dir() / "rm"
+
+
+def ocr_bin_path() -> Path:
+    return libexec_dir() / "dg-ocr"
+
+
+def agents_dir() -> Path:
+    return dg_home() / "agents"
+
+
+def workflows_dir() -> Path:
+    return dg_home() / "workflows"
+
+
+def worktrees_dir() -> Path:
+    return dg_home() / "worktrees"
+
+
+def snapshots_dir() -> Path:
+    return dg_home() / "snapshots"
+
+
+def snapshot_blobs_dir() -> Path:
+    return snapshots_dir() / "blobs"
+
+
+def snapshot_trash_dir() -> Path:
+    return snapshots_dir() / "trash"
+
+
+def ensure_dirs() -> None:
+    for d in (
+        dg_home(),
+        audit_dir(),
+        logs_dir(),
+        jobs_dir(),
+        jobs_logs_dir(),
+        shots_dir(),
+        libexec_dir(),
+        agents_dir(),
+        workflows_dir(),
+        worktrees_dir(),
+        snapshots_dir(),
+        snapshot_blobs_dir(),
+        snapshot_trash_dir(),
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+# --- Configuration schema & loading -----------------------------------------------
 
 _SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _MOUNT_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
@@ -230,7 +405,7 @@ def parse_config(data: Any) -> Config:
 
 
 def load_config(path: str | Path | None = None) -> Config:
-    file = Path(path) if path is not None else paths.config_file()
+    file = Path(path) if path is not None else config_file()
     if not file.exists():
         return Config()
     try:

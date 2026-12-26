@@ -1,21 +1,25 @@
-"""Unified SQLite WAL store (gateway.db, mode 0600) for OAuth, jobs, and workflows."""
+"""Unified SQLite WAL store (gateway.db, mode 0600) for OAuth, jobs, workflows, ACLs, & state."""
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
+import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-from . import paths
+from . import config as paths
 
 DCR_ORPHAN_TTL_SECONDS = 24 * 3600
 DCR_MAX_UNREFERENCED = 200
+SAFETY_MODES = frozenset({"normal", "read_only", "paused"})
+_PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS oauth_records (
@@ -107,6 +111,11 @@ CREATE TABLE IF NOT EXISTS path_rules (
   note TEXT NOT NULL DEFAULT '',
   updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS gateway_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at REAL NOT NULL
+);
 """
 
 _JOB_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -156,14 +165,35 @@ _UNREF_CLIENT_EXISTS = (
     ")"
 )
 
+_RULE_CHANGE_LISTENERS: list[Callable[[], None]] = []
+
+
+def register_rule_change_listener(cb: Callable[[], None]) -> None:
+    if cb not in _RULE_CHANGE_LISTENERS:
+        _RULE_CHANGE_LISTENERS.append(cb)
+
+
+def _notify_rule_change() -> None:
+    for cb in _RULE_CHANGE_LISTENERS:
+        with contextlib.suppress(Exception):
+            cb()
+
+
+def normalize_pairing_code(raw: str) -> str:
+    return "".join(ch for ch in raw.strip().upper() if ch.isalnum())
+
 
 class GatewayDB:
-    """Thread-safe persistent SQLite WAL store backing OAuthProvider, JobManager, and Workflows."""
+    """Thread-safe persistent SQLite WAL store backing OAuth, Jobs, Workflows, ACLs, and Mode."""
 
     def __init__(self, db_path: Path | None = None):
         self._path = db_path or paths.gateway_db()
         self._lock = threading.RLock()
         self._closed = False
+        self._rules_cache: list[dict[str, Any]] | None = None
+        self._rules_data_version: int | None = None
+        self._safety_cache: str | None = None
+        self._safety_data_version: int | None = None
         self._path.parent.mkdir(parents=True, exist_ok=True)
         if not self._path.exists():
             os.close(os.open(self._path, os.O_CREAT | os.O_RDWR, 0o600))
@@ -211,6 +241,10 @@ class GatewayDB:
                     self._conn.rollback()
                 raise
 
+    def _data_version_locked(self) -> int:
+        row = self._conn.execute("PRAGMA data_version").fetchone()
+        return int(row[0]) if row else 0
+
     def _rows(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         with self._tx() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
@@ -234,6 +268,67 @@ class GatewayDB:
             str(r["state"]): int(r["n"])
             for r in self._rows(f"SELECT state, COUNT(*) AS n FROM {table} GROUP BY state")  # noqa: S608
         }
+
+    # --- Global safety mode & one-time pairing codes --------------------------------
+
+    def get_safety_mode(self) -> str:
+        with self._lock:
+            if self._closed:
+                return "normal"
+            dv = self._data_version_locked()
+            if self._safety_cache is not None and self._safety_data_version == dv:
+                return self._safety_cache
+            row = self._conn.execute(
+                "SELECT value FROM gateway_meta WHERE key = 'safety_mode'"
+            ).fetchone()
+            mode = str(row["value"]) if row and str(row["value"]) in SAFETY_MODES else "normal"
+            self._safety_cache = mode
+            self._safety_data_version = dv
+            return mode
+
+    def set_safety_mode(self, mode: str) -> str:
+        clean = mode.strip().lower()
+        if clean not in SAFETY_MODES:
+            raise ValueError(
+                f"invalid safety mode {mode!r}; expected one of {sorted(SAFETY_MODES)}"
+            )
+        now = time.time()
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO gateway_meta (key, value, updated_at) VALUES ('safety_mode', ?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET"
+                "   value = excluded.value, updated_at = excluded.updated_at",
+                (clean, now),
+            )
+            self._safety_cache = clean
+            self._safety_data_version = self._data_version_locked()
+        return clean
+
+    def issue_pairing_code(
+        self, *, ttl_seconds: int = 90, kind: str = "pair", length: int = 8
+    ) -> dict[str, Any]:
+        raw = "".join(secrets.choice(_PAIR_ALPHABET) for _ in range(max(6, length)))
+        formatted = f"{raw[:4]}-{raw[4:]}" if len(raw) == 8 else raw
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        now = time.time()
+        exp = now + max(10, int(ttl_seconds))
+        self.put_oauth(
+            kind,
+            digest,
+            "owner-pair",
+            {"issued_at": now},
+            now=now,
+            expires_at=exp,
+        )
+        return {"code": formatted, "expires_at": exp, "ttl_seconds": int(exp - now)}
+
+    def consume_pairing_code(self, raw_code: str, *, kind: str = "pair") -> bool:
+        norm = normalize_pairing_code(raw_code)
+        if len(norm) < 6:
+            return False
+        digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+        entry, expired = self.pop_oauth(kind, digest)
+        return entry is not None and not expired
 
     # --- OAuth records --------------------------------------------------------------
 
@@ -612,12 +707,24 @@ class GatewayDB:
             ).fetchall()
         return {str(r["blob_sha256"]) for r in rows if r["blob_sha256"]}
 
-    # --- Directory path rules -------------------------------------------------------
+    # --- Directory path rules (cached via PRAGMA data_version) ----------------------
 
     def list_path_rules(self) -> list[dict[str, Any]]:
-        return self._rows(
-            "SELECT path, access, note, updated_at FROM path_rules ORDER BY path ASC"
-        )
+        with self._lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("GatewayDB is closed")
+            dv = self._data_version_locked()
+            if self._rules_cache is not None and self._rules_data_version == dv:
+                return [dict(r) for r in self._rules_cache]
+            rows = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT path, access, note, updated_at FROM path_rules ORDER BY path ASC"
+                ).fetchall()
+            ]
+            self._rules_cache = rows
+            self._rules_data_version = dv
+            return [dict(r) for r in rows]
 
     def upsert_path_rule(self, path: str, access: str, note: str = "") -> dict[str, Any]:
         now = time.time()
@@ -631,9 +738,15 @@ class GatewayDB:
                 "   updated_at = excluded.updated_at",
                 (path, access, note, now),
             )
+            self._rules_cache = None
+        _notify_rule_change()
         return {"path": path, "access": access, "note": note, "updated_at": now}
 
     def delete_path_rule(self, path: str) -> bool:
         with self._tx() as conn:
             cur = conn.execute("DELETE FROM path_rules WHERE path = ?", (path,))
-        return cur.rowcount > 0
+            self._rules_cache = None
+        if cur.rowcount > 0:
+            _notify_rule_change()
+            return True
+        return False
