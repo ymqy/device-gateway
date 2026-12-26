@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from mcp.types import ToolAnnotations
@@ -31,6 +32,11 @@ MAX_TIMEOUT = 600
 
 
 def _uptime_seconds() -> int:
+    proc_uptime = Path("/proc/uptime")
+    if proc_uptime.is_file():
+        with contextlib.suppress(OSError, ValueError, IndexError):
+            raw = proc_uptime.read_text(encoding="utf-8").split()[0]
+            return max(0, int(float(raw)))
     out = subprocess.run(  # noqa: S603
         ["sysctl", "-n", "kern.boottime"], capture_output=True, text=True, timeout=5, check=True
     ).stdout
@@ -81,9 +87,12 @@ def _probe_screen_locked() -> bool | None:
 
 def probe_tunnel_running() -> bool:
     """Check whether a local `cloudflared` tunnel daemon is currently running."""
+    pgrep = shutil.which("pgrep") or "/usr/bin/pgrep"
+    if not os.path.isfile(pgrep):
+        return False
     with contextlib.suppress(OSError, subprocess.TimeoutExpired):
         res = subprocess.run(  # noqa: S603
-            ["/usr/bin/pgrep", "-x", "cloudflared"],
+            [pgrep, "-x", "cloudflared"],
             capture_output=True,
             timeout=2,
             check=False,

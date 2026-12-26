@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,9 @@ from . import config as paths
 DCR_ORPHAN_TTL_SECONDS = 24 * 3600
 DCR_MAX_UNREFERENCED = 200
 SAFETY_MODES = frozenset({"normal", "read_only", "paused"})
+HUB_NODE_MODES = frozenset({"normal", "read_only", "locked"})
+HUB_LEASE_MODES = frozenset({"normal", "read_only"})
+_NODE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 _SCHEMA = """
@@ -116,6 +121,16 @@ CREATE TABLE IF NOT EXISTS gateway_meta (
   value TEXT NOT NULL,
   updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hub_nodes (
+  name TEXT PRIMARY KEY,
+  token_sha256 TEXT NOT NULL,
+  hub_mode TEXT NOT NULL DEFAULT 'read_only',
+  lease_mode TEXT,
+  lease_until REAL,
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL,
+  last_seen_at REAL
+);
 """
 
 _JOB_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -194,6 +209,8 @@ class GatewayDB:
         self._rules_data_version: int | None = None
         self._safety_cache: str | None = None
         self._safety_data_version: int | None = None
+        self._hub_nodes_count_cache: int | None = None
+        self._hub_nodes_data_version: int | None = None
         self._path.parent.mkdir(parents=True, exist_ok=True)
         if not self._path.exists():
             os.close(os.open(self._path, os.O_CREAT | os.O_RDWR, 0o600))
@@ -750,3 +767,275 @@ class GatewayDB:
             _notify_rule_change()
             return True
         return False
+
+    # --- Fleet Hub Nodes & Time-Bounded Leases --------------------------------------
+
+    @staticmethod
+    def _validate_node_name(name: str) -> str:
+        clean = name.strip()
+        if not _NODE_NAME_RE.fullmatch(clean):
+            raise ValueError(
+                f"invalid node name {name!r}; "
+                "expected 1-64 chars matching [A-Za-z0-9][A-Za-z0-9_-]*"
+            )
+        return clean
+
+    @staticmethod
+    def _format_hub_node_row(row: Mapping[str, Any], ts: float) -> dict[str, Any]:
+        hub_mode = str(row["hub_mode"]) if str(row["hub_mode"]) in HUB_NODE_MODES else "locked"
+        lease_mode = row["lease_mode"]
+        lease_until = float(row["lease_until"]) if row["lease_until"] is not None else None
+        lease_active = bool(
+            lease_mode in HUB_LEASE_MODES and lease_until is not None and lease_until >= ts
+        )
+        effective_mode = str(lease_mode) if lease_active else hub_mode
+        meta: dict[str, Any] = {}
+        with contextlib.suppress(ValueError, TypeError):
+            parsed = json.loads(str(row["meta_json"] or "{}"))
+            if isinstance(parsed, dict):
+                meta = parsed
+        return {
+            "name": str(row["name"]),
+            "hub_mode": hub_mode,
+            "lease_mode": str(lease_mode) if lease_active else None,
+            "lease_until": lease_until if lease_active else None,
+            "lease_active": lease_active,
+            "lease_remaining_seconds": max(0, int(lease_until - ts))
+            if (lease_active and lease_until is not None)
+            else 0,
+            "effective_mode": effective_mode,
+            "meta": meta,
+            "created_at": float(row["created_at"]),
+            "last_seen_at": float(row["last_seen_at"])
+            if row["last_seen_at"] is not None
+            else None,
+        }
+
+    def has_hub_nodes(self) -> bool:
+        with self._lock:
+            if self._closed:
+                return False
+            dv = self._data_version_locked()
+            if self._hub_nodes_count_cache is not None and self._hub_nodes_data_version == dv:
+                return self._hub_nodes_count_cache > 0
+            row = self._conn.execute("SELECT COUNT(*) FROM hub_nodes").fetchone()
+            cnt = int(row[0]) if row else 0
+            self._hub_nodes_count_cache = cnt
+            self._hub_nodes_data_version = dv
+            return cnt > 0
+
+    def list_hub_nodes(self, *, now: float | None = None) -> list[dict[str, Any]]:
+        ts = time.time() if now is None else now
+        rows = self._rows("SELECT * FROM hub_nodes ORDER BY name ASC")
+        return [self._format_hub_node_row(r, ts) for r in rows]
+
+    def get_hub_node(self, name: str, *, now: float | None = None) -> dict[str, Any] | None:
+        ts = time.time() if now is None else now
+        row = self._one("SELECT * FROM hub_nodes WHERE name = ?", (name.strip(),))
+        return self._format_hub_node_row(row, ts) if row else None
+
+    def verify_hub_node_token(self, name: str, raw_token: str) -> bool:
+        if not name or not raw_token:
+            return False
+        row = self._one(
+            "SELECT token_sha256 FROM hub_nodes WHERE name = ?",
+            (name.strip(),),
+        )
+        if row is None:
+            return False
+        digest = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        return hmac.compare_digest(digest, str(row["token_sha256"]))
+
+    def upsert_hub_node(
+        self,
+        name: str,
+        *,
+        token_sha256: str,
+        hub_mode: str = "read_only",
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        clean_name = self._validate_node_name(name)
+        clean_mode = hub_mode.strip().lower()
+        if clean_mode not in HUB_NODE_MODES:
+            raise ValueError(
+                f"invalid hub_mode {hub_mode!r}; expected one of {sorted(HUB_NODE_MODES)}"
+            )
+        now = time.time()
+        meta_json = json.dumps(meta or {}, ensure_ascii=False)
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO hub_nodes"
+                " (name, token_sha256, hub_mode, lease_mode, lease_until, meta_json, created_at)"
+                " VALUES (?, ?, ?, NULL, NULL, ?, ?)"
+                " ON CONFLICT(name) DO UPDATE SET"
+                "   token_sha256 = excluded.token_sha256,"
+                "   hub_mode = excluded.hub_mode,"
+                "   lease_mode = NULL,"
+                "   lease_until = NULL,"
+                "   meta_json = CASE WHEN excluded.meta_json = '{}'"
+                "               THEN hub_nodes.meta_json ELSE excluded.meta_json END",
+                (clean_name, token_sha256, clean_mode, meta_json, now),
+            )
+            self._hub_nodes_count_cache = None
+        node = self.get_hub_node(clean_name, now=now)
+        assert node is not None
+        return node
+
+    def set_hub_node_mode(self, name: str, hub_mode: str) -> dict[str, Any] | None:
+        clean_mode = hub_mode.strip().lower()
+        if clean_mode not in HUB_NODE_MODES:
+            raise ValueError(
+                f"invalid hub_mode {hub_mode!r}; expected one of {sorted(HUB_NODE_MODES)}"
+            )
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE hub_nodes SET hub_mode = ?, lease_mode = NULL, lease_until = NULL"
+                " WHERE name = ?",
+                (clean_mode, name.strip()),
+            )
+        if cur.rowcount == 0:
+            return None
+        return self.get_hub_node(name.strip())
+
+    def set_hub_node_lease(
+        self, name: str, *, lease_mode: str = "normal", ttl_seconds: int = 900
+    ) -> dict[str, Any] | None:
+        clean_lease = lease_mode.strip().lower()
+        if clean_lease not in HUB_LEASE_MODES:
+            raise ValueError(
+                f"invalid lease_mode {lease_mode!r}; expected one of {sorted(HUB_LEASE_MODES)}"
+            )
+        now = time.time()
+        until = now + max(10, min(int(ttl_seconds), 7 * 86400))
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE hub_nodes SET lease_mode = ?, lease_until = ? WHERE name = ?",
+                (clean_lease, until, name.strip()),
+            )
+        if cur.rowcount == 0:
+            return None
+        return self.get_hub_node(name.strip(), now=now)
+
+    def clear_hub_node_lease(self, name: str) -> bool:
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE hub_nodes SET lease_mode = NULL, lease_until = NULL WHERE name = ?",
+                (name.strip(),),
+            )
+        return cur.rowcount > 0
+
+    def effective_hub_node_mode(self, name: str, *, now: float | None = None) -> str | None:
+        node = self.get_hub_node(name, now=now)
+        return str(node["effective_mode"]) if node is not None else None
+
+    def touch_hub_node(self, name: str, *, meta: dict[str, Any] | None = None) -> None:
+        now = time.time()
+        with self._tx() as conn:
+            if meta is None:
+                conn.execute(
+                    "UPDATE hub_nodes SET last_seen_at = ? WHERE name = ?",
+                    (now, name.strip()),
+                )
+            else:
+                conn.execute(
+                    "UPDATE hub_nodes SET last_seen_at = ?, meta_json = ? WHERE name = ?",
+                    (now, json.dumps(meta, ensure_ascii=False), name.strip()),
+                )
+
+    def delete_hub_node(self, name: str) -> bool:
+        with self._tx() as conn:
+            cur = conn.execute("DELETE FROM hub_nodes WHERE name = ?", (name.strip(),))
+            self._hub_nodes_count_cache = None
+        return cur.rowcount > 0
+
+    def issue_node_enrollment(
+        self, node_name: str, *, hub_mode: str = "read_only", ttl_seconds: int = 300
+    ) -> dict[str, Any]:
+        clean_name = self._validate_node_name(node_name)
+        clean_mode = hub_mode.strip().lower()
+        if clean_mode not in HUB_NODE_MODES:
+            raise ValueError(
+                f"invalid hub_mode {hub_mode!r}; expected one of {sorted(HUB_NODE_MODES)}"
+            )
+        raw = "".join(secrets.choice(_PAIR_ALPHABET) for _ in range(16))
+        formatted = f"{raw[:4]}-{raw[4:8]}-{raw[8:12]}-{raw[12:16]}"
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        now = time.time()
+        exp = now + max(30, min(int(ttl_seconds), 86400))
+        self.put_oauth(
+            "node_enroll",
+            digest,
+            f"node:{clean_name}",
+            {"node_name": clean_name, "hub_mode": clean_mode, "issued_at": now},
+            now=now,
+            expires_at=exp,
+        )
+        return {
+            "code": formatted,
+            "node_name": clean_name,
+            "hub_mode": clean_mode,
+            "expires_at": exp,
+            "ttl_seconds": int(exp - now),
+        }
+
+    def consume_node_enrollment(
+        self,
+        raw_code: str,
+        *,
+        expected_name: str | None = None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        norm = normalize_pairing_code(raw_code)
+        if len(norm) < 12:
+            return None
+        digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+        now = time.time()
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT payload, expires_at FROM oauth_records"
+                " WHERE kind = 'node_enroll' AND key = ?",
+                (digest,),
+            ).fetchone()
+            if row is None:
+                self._purge_oauth_conn(conn, now)
+                return None
+            expired = row["expires_at"] is not None and float(row["expires_at"]) < now
+            if expired:
+                conn.execute(
+                    "DELETE FROM oauth_records WHERE kind = 'node_enroll' AND key = ?",
+                    (digest,),
+                )
+                self._purge_oauth_conn(conn, now)
+                return None
+            payload = json.loads(row["payload"])
+            node_name = str(payload.get("node_name") or "").strip()
+            hub_mode = str(payload.get("hub_mode") or "read_only").strip().lower()
+            if expected_name and expected_name.strip() != node_name:
+                return None
+            conn.execute(
+                "DELETE FROM oauth_records WHERE kind = 'node_enroll' AND key = ?",
+                (digest,),
+            )
+            self._purge_oauth_conn(conn, now)
+            node_token = secrets.token_urlsafe(32)
+            tok_sha = hashlib.sha256(node_token.encode("utf-8")).hexdigest()
+            meta_json = json.dumps(meta or {}, ensure_ascii=False)
+            conn.execute(
+                "INSERT INTO hub_nodes"
+                " (name, token_sha256, hub_mode, lease_mode, lease_until, meta_json, created_at)"
+                " VALUES (?, ?, ?, NULL, NULL, ?, ?)"
+                " ON CONFLICT(name) DO UPDATE SET"
+                "   token_sha256 = excluded.token_sha256,"
+                "   hub_mode = excluded.hub_mode,"
+                "   lease_mode = NULL,"
+                "   lease_until = NULL,"
+                "   meta_json = CASE WHEN excluded.meta_json = '{}'"
+                "               THEN hub_nodes.meta_json ELSE excluded.meta_json END",
+                (node_name, tok_sha, hub_mode, meta_json, now),
+            )
+            self._hub_nodes_count_cache = None
+        return {
+            "node_name": node_name,
+            "hub_mode": hub_mode,
+            "node_token": node_token,
+        }

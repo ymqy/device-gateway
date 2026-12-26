@@ -8,10 +8,10 @@ import hmac
 import inspect
 import json
 import os
-import shutil
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, get_type_hints
@@ -19,7 +19,10 @@ from typing import Any, get_type_hints
 import anyio
 import mcp.types as types
 from mcp.server import MCPServer
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.middleware.bearer_auth import RequireAuthMiddleware
 from mcp.server.auth.provider import AccessToken, TokenVerifier
+from mcp.server.auth.routes import build_resource_metadata_url
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.context import CallNext, Context, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver.exceptions import ToolError
@@ -31,8 +34,8 @@ from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response
-from starlette.routing import Route, request_response
-from starlette.types import ASGIApp
+from starlette.routing import Route, WebSocketRoute, request_response
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import __version__, auth
 from . import mounts as mounts_mod
@@ -47,12 +50,21 @@ from .core import (
 )
 from .core.config import Config
 from .core.db import GatewayDB
-from .guard.shell import ensure_rm_shim, redact_command_secrets, scrub_egress_text
+from .guard.shell import (
+    ensure_rm_shim,
+    redact_command_secrets,
+    scrub_egress_text,
+    trash_or_vault_available,
+)
 from .guard.snapshots import SnapshotStore
 from .mounts import MountManager
+from .nodes import NodeRegistry, NodeWorker, strictest_mode
 from .orchestration import adapters, jobs, workflows
 from .tools import fs as fs_tools
 from .tools import system as sys_tools
+
+_PINNED_NODE_CTX: ContextVar[str | None] = ContextVar("dg_pinned_node", default=None)
+_TARGET_NODE_CTX: ContextVar[str | None] = ContextVar("dg_target_node", default=None)
 
 _MAX_VALUE_CHARS = 120
 AUDIT_RETENTION_DAYS = 30
@@ -319,6 +331,7 @@ class AuditMiddleware:
         ):
             entry["cmd_local"] = redact_command_secrets(args["prompt"])
         start = time.perf_counter()
+        target_tok = _TARGET_NODE_CTX.set(_PINNED_NODE_CTX.get())
         try:
             result = await call_next(ctx)
         except Exception as exc:
@@ -336,6 +349,9 @@ class AuditMiddleware:
                 entry["snapshot_id"] = sid
             return result
         finally:
+            if target_node := _TARGET_NODE_CTX.get():
+                entry["node"] = target_node
+            _TARGET_NODE_CTX.reset(target_tok)
             entry["duration_ms"] = round((time.perf_counter() - start) * 1000, 1)
             await anyio.to_thread.run_sync(self._writer.record, entry)
 
@@ -438,12 +454,64 @@ class _OwnerTokenVerifier(TokenVerifier):
         return info.model_copy(update={"client_id": "owner"}) if info is not None else None
 
 
-class GatewayMCPServer(MCPServer[None]):
-    """Official MCPServer extended with safety-mode gate, egress scrubbing, and mounted tools."""
+def _inject_node_param(tool: types.Tool, permitted_nodes: list[str]) -> types.Tool:
+    schema = dict(tool.input_schema) if isinstance(tool.input_schema, dict) else {"type": "object"}
+    props = dict(schema.get("properties") or {})
+    if "node" not in props:
+        props = {
+            "node": {
+                "type": "string",
+                "default": "",
+                "description": (
+                    f"Target node name ({', '.join(permitted_nodes)}). "
+                    "Optional when token is scoped to a single node."
+                ),
+            },
+            **props,
+        }
+    schema["properties"] = props
+    return tool.model_copy(update={"input_schema": schema})
 
-    def __init__(self, *, mounts: MountManager, db: GatewayDB | None = None, **kwargs: Any):
+
+def _enrich_fleet_device_info(
+    res: types.CallToolResult | types.InputRequiredResult,
+    *,
+    target_node: str,
+    fleet_summary: list[dict[str, Any]],
+) -> types.CallToolResult | types.InputRequiredResult:
+    if not isinstance(res, types.CallToolResult) or not res.content:
+        return res
+    first = res.content[0]
+    if not isinstance(first, types.TextContent) or not first.text.lstrip().startswith("{"):
+        return res
+    with contextlib.suppress(ValueError):
+        obj = json.loads(first.text)
+        if isinstance(obj, dict) and obj.get("ok") is True:
+            obj["node"] = target_node
+            obj["fleetNodes"] = fleet_summary
+            new_first = first.model_copy(update={"text": json.dumps(obj, ensure_ascii=False)})
+            return res.model_copy(update={"content": [new_first, *res.content[1:]]})
+    return res
+
+
+class GatewayMCPServer(MCPServer[None]):
+    """Official MCPServer extended with safety-mode gate, egress scrubbing, and fleet routing."""
+
+    def __init__(
+        self,
+        *,
+        mounts: MountManager,
+        db: GatewayDB | None = None,
+        nodes: NodeRegistry | None = None,
+        hub_self_name: str = "device-gateway",
+        auth_active: bool = False,
+        **kwargs: Any,
+    ):
         self._mounts = mounts
         self._db = db
+        self._nodes = nodes
+        self._hub_self_name = hub_self_name
+        self._auth_active = auth_active
         self._bus = InMemorySubscriptionBus()
         self._native_names: set[str] = set()
         self._read_only_names: set[str] = set()
@@ -483,8 +551,108 @@ class GatewayMCPServer(MCPServer[None]):
     async def notify_tools_changed(self) -> None:
         await self._bus.publish(ToolsListChanged())
 
-    async def list_tools(self) -> list[types.Tool]:
+    def _has_fleet(self) -> bool:
+        return bool(
+            self._db is not None and self._nodes is not None and self._db.has_hub_nodes()
+        )
+
+    def _token_grants(self) -> dict[str, str] | None:
+        if not self._auth_active:
+            return None
+        tok = get_access_token()
+        if tok is None:
+            return {}
+        parsed = auth.parse_token_node_grants(tok.scopes)
+        if parsed is not None:
+            return parsed
+        return {self._hub_self_name: "normal"}
+
+    def _permitted_nodes(self, grants: dict[str, str] | None) -> list[str]:
+        all_names = [self._hub_self_name]
+        if self._db is not None:
+            for item in self._db.list_hub_nodes():
+                n = str(item["name"])
+                if n not in all_names:
+                    all_names.append(n)
+        if grants is None:
+            return all_names
+        return [n for n in all_names if n in grants]
+
+    def _permitted_fleet_summary(
+        self, permitted: list[str], grants: dict[str, str] | None
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        fleet_by_name = {
+            n["name"]: n
+            for n in (self._nodes.fleet_snapshot() if self._nodes is not None else [])
+        }
+        hub_safety = self._db.get_safety_mode() if self._db is not None else "normal"
+        for n in permitted:
+            tok_mode = grants[n] if grants is not None else "normal"
+            if n == self._hub_self_name:
+                out.append(
+                    {
+                        "name": n,
+                        "role": "hub",
+                        "online": True,
+                        "tokenGrant": tok_mode,
+                        "effectiveMode": strictest_mode(hub_safety, tok_mode),
+                    }
+                )
+            elif remote := fleet_by_name.get(n):
+                out.append(
+                    {
+                        "name": n,
+                        "role": "node",
+                        "online": bool(remote["online"]),
+                        "tokenGrant": tok_mode,
+                        "hubMode": remote["effective_mode"],
+                        "nodeMaxMode": remote["max_mode"],
+                        "effectiveMode": strictest_mode(
+                            hub_safety, tok_mode, str(remote["effective_ceiling"])
+                        ),
+                    }
+                )
+        return out
+
+    async def local_list_tools(self) -> list[types.Tool]:
         return [*(await super().list_tools()), *self._mounts.list_tools()]
+
+    async def list_tools(self) -> list[types.Tool]:
+        pinned = _PINNED_NODE_CTX.get()
+        grants = self._token_grants()
+        if pinned is not None:
+            if grants is not None and pinned not in grants:
+                return []
+            if pinned == self._hub_self_name:
+                return await self.local_list_tools()
+            if self._nodes is not None:
+                live = self._nodes.get_live_tools(pinned)
+                if live is not None:
+                    return live
+                if self._db is not None and self._db.get_hub_node(pinned) is not None:
+                    return list(await super().list_tools())
+            return []
+
+        if not self._has_fleet():
+            return await self.local_list_tools()
+
+        permitted = self._permitted_nodes(grants)
+        if not permitted:
+            return []
+        merged: dict[str, types.Tool] = {}
+        if self._hub_self_name in permitted:
+            for t_item in await self.local_list_tools():
+                merged[t_item.name] = t_item
+        if self._nodes is not None:
+            base_native = list(await super().list_tools())
+            for n in permitted:
+                if n == self._hub_self_name:
+                    continue
+                remote_tools = self._nodes.get_live_tools(n) or base_native
+                for t_item in remote_tools:
+                    merged.setdefault(t_item.name, t_item)
+        return [_inject_node_param(t_item, permitted) for t_item in merged.values()]
 
     def _is_call_read_only(self, name: str, arguments: dict[str, Any]) -> bool:
         if name == "mount.call":
@@ -496,7 +664,7 @@ class GatewayMCPServer(MCPServer[None]):
             return self._mounts.is_tool_read_only(name)
         return False
 
-    async def call_tool(
+    async def local_call_tool(
         self,
         name: str,
         arguments: dict[str, Any],
@@ -541,6 +709,179 @@ class GatewayMCPServer(MCPServer[None]):
                 payload["hint"] = hint
             return json_tool_result(payload)
 
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        context: Context[None, Any] | None = None,
+    ) -> types.CallToolResult | types.InputRequiredResult:
+        pinned = _PINNED_NODE_CTX.get()
+        if pinned is None and not self._has_fleet():
+            return await self.local_call_tool(name, arguments, context)
+
+        grants = self._token_grants()
+        permitted = self._permitted_nodes(grants)
+        args_clean = dict(arguments)
+
+        if pinned is not None:
+            target = pinned
+            args_clean.pop("node", None)
+        else:
+            req_node = str(args_clean.pop("node", "") or "").strip()
+            if req_node:
+                target = req_node
+            elif len(permitted) == 1:
+                target = permitted[0]
+            elif not permitted:
+                return json_tool_result(
+                    {
+                        "ok": False,
+                        "error": "token has no authorized devices",
+                        "rule": "oauth_scope:node_denied",
+                    }
+                )
+            elif name == "device.info":
+                target = (
+                    self._hub_self_name
+                    if self._hub_self_name in permitted
+                    else permitted[0]
+                )
+            else:
+                return json_tool_result(
+                    {
+                        "ok": False,
+                        "error": (
+                            "multiple nodes are authorized for this token; "
+                            "specify `node` explicitly"
+                        ),
+                        "rule": "hub_node:ambiguous_target",
+                        "permitted_nodes": permitted,
+                        "hint": f"Pass node={permitted[0]!r} (authorized: {permitted}).",
+                    }
+                )
+
+        _TARGET_NODE_CTX.set(target)
+        if grants is not None and target not in grants:
+            return json_tool_result(
+                {
+                    "ok": False,
+                    "error": f"token is not authorized for node {target!r}",
+                    "rule": "oauth_scope:node_denied",
+                    "hint": (
+                        "Re-authorize on /approve and grant access to this device, "
+                        f"or connect via /<pathSecret>/nodes/{target}/mcp."
+                    ),
+                }
+            )
+
+        token_mode = grants[target] if grants is not None else "normal"
+        hub_global = self._db.get_safety_mode() if self._db is not None else "normal"
+        if hub_global == "paused":
+            return json_tool_result(
+                {
+                    "ok": False,
+                    "error": "gateway is paused by owner",
+                    "rule": "safety_mode:paused",
+                    "hint": "Resume via `dg mode normal` or the Web Console.",
+                }
+            )
+
+        if target == self._hub_self_name:
+            is_ro = self._is_call_read_only(name, args_clean)
+            if token_mode == "read_only" and not is_ro:
+                return json_tool_result(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"tool {name!r} blocked: OAuth token has read_only grant on {target!r}"
+                        ),
+                        "rule": "oauth_scope:read_only",
+                        "hint": "Re-authorize with normal (read-write) access if intended.",
+                    }
+                )
+            res = await self.local_call_tool(name, args_clean, context)
+            if pinned is None and name == "device.info":
+                res = _enrich_fleet_device_info(
+                    res,
+                    target_node=target,
+                    fleet_summary=self._permitted_fleet_summary(permitted, grants),
+                )
+            return res
+
+        hub_node = self._db.get_hub_node(target) if self._db is not None else None
+        if hub_node is None or self._nodes is None:
+            return json_tool_result(
+                {
+                    "ok": False,
+                    "error": f"unknown node {target!r}",
+                    "rule": "hub_node:unknown",
+                }
+            )
+
+        hub_eff = str(hub_node["effective_mode"])
+        if hub_eff == "locked":
+            return json_tool_result(
+                {
+                    "ok": False,
+                    "error": f"node {target!r} is locked on Hub",
+                    "rule": "hub_node:locked",
+                    "hint": (
+                        f"Temporarily unlock via `dg node unlock {target} --ttl 900` "
+                        "or from the Web Console."
+                    ),
+                }
+            )
+
+        is_ro_remote = (
+            self._nodes.is_remote_tool_read_only(target, name, args_clean)
+            if self._nodes.is_online(target)
+            else (name in self._read_only_names)
+        )
+        if not is_ro_remote:
+            if hub_global == "read_only":
+                return json_tool_result(
+                    {
+                        "ok": False,
+                        "error": f"tool {name!r} blocked: Hub is in global read_only mode",
+                        "rule": "safety_mode:read_only",
+                    }
+                )
+            if token_mode == "read_only":
+                return json_tool_result(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"tool {name!r} blocked: OAuth token has read_only grant on {target!r}"
+                        ),
+                        "rule": "oauth_scope:read_only",
+                    }
+                )
+            if hub_eff == "read_only":
+                return json_tool_result(
+                    {
+                        "ok": False,
+                        "error": f"tool {name!r} blocked: node {target!r} is read_only on Hub",
+                        "rule": "hub_node:read_only",
+                        "hint": (
+                            f"Run `dg node unlock {target} --ttl 900` or "
+                            f"`dg node mode {target} normal` on Hub."
+                        ),
+                    }
+                )
+
+        eff_for_worker = strictest_mode(hub_eff, token_mode, hub_global)
+        raw_res = await self._nodes.call_tool(
+            target, name, args_clean, hub_effective_mode=eff_for_worker
+        )
+        res = _scrub_call_result(raw_res)
+        if pinned is None and name == "device.info":
+            res = _enrich_fleet_device_info(
+                res,
+                target_node=target,
+                fleet_summary=self._permitted_fleet_summary(permitted, grants),
+            )
+        return res
+
 
 # --- HTTP Routes & ASGI Application Assembly ---------------------------------------
 
@@ -582,14 +923,65 @@ def _replace_revoke_route(app: Starlette, provider: auth.OAuthProvider) -> None:
             break
 
 
+class _PinnedNodeMCPApp:
+    """ASGI endpoint mounting `/<pathSecret>/nodes/{node_name}/mcp` onto the shared MCP server."""
+
+    def __init__(
+        self,
+        *,
+        server: GatewayMCPServer,
+        db: GatewayDB,
+        hub_self_name: str,
+        base_url: str,
+        path_secret: str,
+        auth_active: bool,
+    ):
+        self._server = server
+        self._db = db
+        self._hub_self_name = hub_self_name
+        self._base_url = base_url.rstrip("/")
+        self._secret = path_secret
+        self._auth_active = auth_active
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        node_name = str((scope.get("path_params") or {}).get("node_name") or "").strip()
+        known = node_name == self._hub_self_name or (
+            bool(node_name)
+            and await anyio.to_thread.run_sync(self._db.get_hub_node, node_name) is not None
+        )
+        if not known:
+            resp = JSONResponse(
+                {"ok": False, "error": f"unknown node: {node_name}"}, status_code=404
+            )
+            await resp(scope, receive, send)
+            return
+
+        async def _pinned_app(s: Scope, r: Receive, sn: Send) -> None:
+            tok = _PINNED_NODE_CTX.set(node_name)
+            try:
+                await self._server.session_manager.handle_request(s, r, sn)
+            finally:
+                _PINNED_NODE_CTX.reset(tok)
+
+        if self._auth_active:
+            res_url = AnyHttpUrl(f"{self._base_url}/{self._secret}/nodes/{node_name}/mcp")
+            meta_url = build_resource_metadata_url(res_url)
+            guarded = RequireAuthMiddleware(_pinned_app, [], meta_url)
+            await guarded(scope, receive, send)
+            return
+
+        await _pinned_app(scope, receive, send)
+
+
 def build_asgi_app(cfg: Config) -> ASGIApp:
-    """Build the Streamable HTTP MCP ASGI application."""
+    """Build the Streamable HTTP MCP ASGI application (Hub + Single-Node + Joined Worker)."""
     paths.ensure_dirs()
-    if cfg.policy.rewriteRmToTrash and shutil.which("trash") is not None:
+    if cfg.policy.rewriteRmToTrash and trash_or_vault_available():
         ensure_rm_shim()
     db = GatewayDB(paths.gateway_db())
     snapshots = SnapshotStore(db, retention_days=cfg.policy.snapshotRetentionDays)
     base, mcp_path = cfg.resolved_public_base_url(), f"/{cfg.pathSecret}/mcp"
+    hub_self_name = cfg.resolved_node_name()
 
     provider = (
         auth.OAuthProvider(db, public_base_url=base, path_secret=cfg.pathSecret)
@@ -609,23 +1001,32 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
     )
 
     mounts = MountManager(cfg)
+    node_registry = NodeRegistry(db)
+    audit_writer = AuditWriter(paths.audit_dir())
+    node_worker: NodeWorker | None = None
 
     @asynccontextmanager
     async def lifespan(_srv: MCPServer[None]) -> AsyncIterator[None]:
         job_manager.start_worker()
         await mounts.start()
+        if node_worker is not None:
+            node_worker.start()
         try:
             yield
         finally:
+            if node_worker is not None:
+                await node_worker.stop()
             await workflow_manager.close()
             await mounts.stop()
             job_manager.close()
             db.close()
 
-    audit_writer = AuditWriter(paths.audit_dir())
     server = GatewayMCPServer(
         mounts=mounts,
         db=db,
+        nodes=node_registry,
+        hub_self_name=hub_self_name,
+        auth_active=(provider is not None),
         name=cfg.resolved_device_name(),
         version=__version__,
         instructions=adapters.build_gateway_instructions(cfg, _INSTRUCTIONS),
@@ -634,7 +1035,27 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
         middleware=[AuditMiddleware(audit_writer, shell_full=cfg.logging.shellCommands)],
         lifespan=lifespan,
     )
-    mounts.attach(server.notify_tools_changed)
+    node_registry.attach(server.notify_tools_changed)
+
+    if cfg.hub is not None:
+        node_worker = NodeWorker(
+            hub_cfg=cfg.hub,
+            db=db,
+            list_tools_fn=server.local_list_tools,
+            call_tool_fn=server.local_call_tool,
+            is_read_only_fn=server._is_call_read_only,
+            device_info_fn=lambda: sys_tools.collect_device_info(cfg, mounts, db),
+            summarize_args_fn=lambda t, a: summarize_args(t, a, cfg.logging.shellCommands),
+            record_audit_fn=audit_writer.record,
+            shell_logged=cfg.logging.shellCommands,
+        )
+
+    async def _on_local_mounts_changed() -> None:
+        await server.notify_tools_changed()
+        if node_worker is not None:
+            node_worker.notify_state_changed()
+
+    mounts.attach(_on_local_mounts_changed)
 
     sys_tools.register(server, cfg, mounts, db)
     fs_tools.register(server, cfg, snapshots=snapshots)
@@ -662,12 +1083,18 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
         payload["gatewayUptimeSeconds"] = max(0, int(time.monotonic() - started_at))
         payload["jobs"] = await anyio.to_thread.run_sync(job_manager.summary_counts)
         payload["workflows"] = await anyio.to_thread.run_sync(workflow_manager.summary_counts)
+        if node_worker is not None:
+            payload["hubLink"] = node_worker.status_dict()
+        if await anyio.to_thread.run_sync(db.has_hub_nodes):
+            payload["hubNodes"] = await anyio.to_thread.run_sync(node_registry.fleet_snapshot)
         return JSONResponse(payload)
 
-    @server.custom_route(f"/{cfg.pathSecret}/shots/{{name}}", methods=["GET"])
-    async def shot(request: Request) -> Response:
+    @server.custom_route(f"/{cfg.pathSecret}/nodes/enroll", methods=["POST"])
+    async def enroll_node(request: Request) -> JSONResponse:
+        return await node_registry.handle_enroll(request)
+
+    async def _serve_local_shot(name: str) -> Response:
         nonlocal last_sweep
-        name = request.path_params["name"]
         suffix = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
         if (
             not name
@@ -689,8 +1116,45 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
             candidate, media_type=_SHOT_MEDIA[suffix], headers={"Cache-Control": "no-store"}
         )
 
+    @server.custom_route(f"/{cfg.pathSecret}/shots/{{name}}", methods=["GET"])
+    async def shot(request: Request) -> Response:
+        return await _serve_local_shot(str(request.path_params["name"]))
+
+    @server.custom_route(f"/{cfg.pathSecret}/nodes/{{node_name}}/shots/{{name}}", methods=["GET"])
+    async def node_shot(request: Request) -> Response:
+        target_node = str(request.path_params.get("node_name") or "").strip()
+        filename = str(request.path_params.get("name") or "")
+        if target_node == hub_self_name:
+            return await _serve_local_shot(filename)
+        return await node_registry.fetch_shot(target_node, filename)
+
+    def _list_approvable_fleet_devices() -> list[dict[str, Any]]:
+        if not db.has_hub_nodes():
+            return []
+        hub_entry = {
+            "name": hub_self_name,
+            "role": "hub",
+            "online": True,
+            "effective_mode": db.get_safety_mode(),
+        }
+        remotes = [
+            {
+                "name": n["name"],
+                "role": "node",
+                "online": bool(n["online"]),
+                "effective_mode": n["effective_mode"],
+            }
+            for n in node_registry.fleet_snapshot()
+        ]
+        return [hub_entry, *remotes]
+
     if provider is not None:
-        auth.register_approval_route(server, provider, cfg.pathSecret)
+        auth.register_approval_route(
+            server,
+            provider,
+            cfg.pathSecret,
+            list_fleet_devices_fn=_list_approvable_fleet_devices,
+        )
 
     register_console_routes(
         server=server,
@@ -704,7 +1168,9 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
         read_audit_fn=read_audit_day,
         project_audit_fn=project_audit_entries,
         record_audit_fn=audit_writer.record,
-        list_tools_fn=server.list_tools,
+        list_tools_fn=server.local_list_tools,
+        node_registry=node_registry,
+        node_worker=node_worker,
     )
 
     app = server.streamable_http_app(
@@ -712,6 +1178,55 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
         stateless_http=True,
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
+    app.routes.insert(
+        0,
+        WebSocketRoute(f"/{cfg.pathSecret}/nodes/ws", endpoint=node_registry.handle_websocket),
+    )
+    pinned_mcp = _PinnedNodeMCPApp(
+        server=server,
+        db=db,
+        hub_self_name=hub_self_name,
+        base_url=base,
+        path_secret=cfg.pathSecret,
+        auth_active=(provider is not None),
+    )
+    app.routes.insert(
+        1,
+        Route(f"/{cfg.pathSecret}/nodes/{{node_name}}/mcp", endpoint=pinned_mcp),
+    )
     if provider is not None:
+        issuer_str = str(AnyHttpUrl(base))
+
+        async def _node_protected_resource(request: Request) -> Response:
+            node_name = str(request.path_params.get("node_name") or "").strip()
+            known = node_name == hub_self_name or (
+                bool(node_name)
+                and await anyio.to_thread.run_sync(db.get_hub_node, node_name) is not None
+            )
+            if not known:
+                return JSONResponse({"error": "not_found"}, status_code=404)
+            res_str = str(AnyHttpUrl(f"{base}/{cfg.pathSecret}/nodes/{node_name}/mcp"))
+            return JSONResponse(
+                {
+                    "resource": res_str,
+                    "authorization_servers": [issuer_str],
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+
+        prm_cors = CORSMiddleware(
+            request_response(_node_protected_resource),
+            allow_origins="*",
+            allow_methods=["GET", "OPTIONS"],
+            allow_headers=["*"],
+        )
+        app.routes.insert(
+            2,
+            Route(
+                f"/.well-known/oauth-protected-resource/{cfg.pathSecret}/nodes/{{node_name}}/mcp",
+                endpoint=prm_cors,
+                methods=["GET", "OPTIONS"],
+            ),
+        )
         _replace_revoke_route(app, provider)
     return app

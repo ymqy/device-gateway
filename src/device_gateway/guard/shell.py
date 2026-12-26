@@ -617,11 +617,16 @@ def _filter_rm_args(args: list[str]) -> list[str]:
     return out
 
 
+def trash_or_vault_available() -> bool:
+    """True when `trash` CLI exists (macOS) or platform uses snapshot trash vault (Linux)."""
+    return shutil.which("trash") is not None or sys.platform.startswith("linux")
+
+
 def shell_env(policy: PolicyConfig) -> dict[str, str]:
     """Environment for spawned shells: `os.environ` copy + rm-shim PATH prepend."""
     env = os.environ.copy()
     env["DG_RM_MAX_FILES"] = str(policy.maxRmBatchFiles)
-    if policy.rewriteRmToTrash and shutil.which("trash") is not None:
+    if policy.rewriteRmToTrash and trash_or_vault_available():
         shim_dir = str(ensure_rm_shim().parent)
         env["PATH"] = f"{shim_dir}{os.pathsep}{env['PATH']}" if env.get("PATH") else shim_dir
     return env
@@ -918,7 +923,7 @@ def evaluate(
         return Decision(action="allow", cmd=cmd)
 
     if trash_available is None:
-        trash_available = shutil.which("trash") is not None
+        trash_available = trash_or_vault_available()
     if not trash_available:
         return Decision(
             action="deny",

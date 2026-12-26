@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import os
+import platform
 import re
 import shutil
 import sqlite3
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import json5
@@ -190,6 +191,7 @@ def ensure_dirs() -> None:
 
 _SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _MOUNT_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_NODE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 DEFAULT_AGENT_TEMPLATES: dict[str, str] = {
     "opencode": "opencode run {prompt}",
     "codex": "codex exec {prompt}",
@@ -267,6 +269,34 @@ class PolicyConfig(BaseModel):
     snapshotRetentionDays: int = Field(default=30, ge=1, le=365)
 
 
+class HubLinkConfig(BaseModel):
+    model_config = _CFG
+    url: str
+    pathSecret: str = Field(pattern=_SECRET_RE)
+    nodeName: str = Field(pattern=_NODE_NAME_RE)
+    nodeToken: str = Field(min_length=16)
+    maxMode: Literal["normal", "read_only", "paused"] = "normal"
+
+    @field_validator("url")
+    @classmethod
+    def _check_url(cls, v: str) -> str:
+        p = urlparse(v)
+        if p.scheme not in ("http", "https", "ws", "wss") or not p.netloc:
+            raise ValueError(f"'hub.url' must be an absolute http(s)/ws(s) URL, got {v!r}")
+        if v.endswith("/") or p.query or p.fragment:
+            raise ValueError(f"'hub.url' must have no trailing slash/query/fragment, got {v!r}")
+        return v
+
+    def ws_url(self) -> str:
+        if self.url.startswith("https://"):
+            ws_base = "wss://" + self.url[len("https://") :]
+        elif self.url.startswith("http://"):
+            ws_base = "ws://" + self.url[len("http://") :]
+        else:
+            ws_base = self.url
+        return f"{ws_base}/{self.pathSecret}/nodes/ws"
+
+
 class Config(BaseModel):
     model_config = _CFG
     schema_: str | None = Field(default=None, alias="$schema", exclude=True)
@@ -283,6 +313,7 @@ class Config(BaseModel):
     jobs: JobsConfig = Field(default_factory=JobsConfig)
     policy: PolicyConfig = Field(default_factory=PolicyConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    hub: HubLinkConfig | None = None
 
     @field_validator("publicBaseUrl")
     @classmethod
@@ -321,6 +352,17 @@ class Config(BaseModel):
     def resolved_device_name(self) -> str:
         return self.deviceName or "device-gateway"
 
+    def resolved_node_name(self) -> str:
+        if self.deviceName:
+            clean = re.sub(r"[^A-Za-z0-9_-]+", "-", self.deviceName.strip()).strip("-_")
+            if clean:
+                return clean[:64]
+        if self.hub is not None and self.hub.nodeName:
+            return self.hub.nodeName
+        host = platform.node().split(".", 1)[0].strip()
+        clean_host = re.sub(r"[^A-Za-z0-9_-]+", "-", host).strip("-_")
+        return clean_host[:64] if clean_host else "local"
+
     def resolved_agents(self) -> dict[str, str]:
         return {**DEFAULT_AGENT_TEMPLATES, **self.agents}
 
@@ -353,6 +395,7 @@ def default_init_config(path_secret: str) -> dict[str, Any]:
                 "resetTool": "js_reset",
                 "idleResetSeconds": 300,
                 "descriptionNote": DEFAULT_GUI_DESCRIPTION_NOTE,
+                "enabled": Path(os.path.expanduser(DEFAULT_GUI_COMMAND)).is_file(),
             }
         },
         "policy": cfg.policy.model_dump(),

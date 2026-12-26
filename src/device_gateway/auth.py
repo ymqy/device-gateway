@@ -9,7 +9,7 @@ import json
 import secrets
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -39,6 +39,8 @@ REFRESH_TTL = 30 * 24 * 3600
 COOKIE_NAME = "dg_audit_sess"
 LANG_COOKIE = "dg_lang"
 COOKIE_TTL = 12 * 3600
+NODE_SCOPE_PREFIX = "dg_node:"
+_NODE_GRANT_MODES = frozenset({"normal", "read_only"})
 _SCRYPT_PARAMS = (16384, 8, 1, 32)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _PROXY_HEADERS = (
@@ -143,6 +145,73 @@ def _token() -> str:
     return secrets.token_urlsafe(32)
 
 
+def encode_node_scope(node_name: str, mode: str) -> str:
+    clean_mode = mode.strip().lower()
+    if clean_mode not in _NODE_GRANT_MODES:
+        raise ValueError(f"invalid node grant mode {mode!r}")
+    return f"{NODE_SCOPE_PREFIX}{node_name.strip()}:{clean_mode}"
+
+
+def parse_token_node_grants(scopes: Sequence[str] | None) -> dict[str, str] | None:
+    """Parse `dg_node:<name>:<normal|read_only>` scopes; None if token has no `dg_node:` marker."""
+    if not scopes:
+        return None
+    grants: dict[str, str] = {}
+    saw_marker = False
+    for raw in scopes:
+        if not isinstance(raw, str) or not raw.startswith(NODE_SCOPE_PREFIX):
+            continue
+        saw_marker = True
+        rest = raw[len(NODE_SCOPE_PREFIX) :]
+        if ":" not in rest:
+            continue
+        node, mode = rest.rsplit(":", 1)
+        if node and mode in _NODE_GRANT_MODES:
+            grants[node] = mode
+    return grants if saw_marker else None
+
+
+def clamp_refresh_scopes(refresh_scopes: list[str], requested_scopes: list[str]) -> list[str]:
+    """Ensure token refresh never widens or strips Owner-approved `dg_node:` grants."""
+    orig_grants = parse_token_node_grants(refresh_scopes)
+    base_non_node = [
+        s
+        for s in (requested_scopes or refresh_scopes)
+        if not s.startswith(NODE_SCOPE_PREFIX)
+    ]
+    if orig_grants is None:
+        return base_non_node
+    req_grants = parse_token_node_grants(requested_scopes)
+    if req_grants is None:
+        clamped = [encode_node_scope(n, m) for n, m in orig_grants.items()]
+        return [*base_non_node, *clamped]
+    narrowed: list[str] = []
+    for node, orig_mode in orig_grants.items():
+        if node not in req_grants:
+            continue
+        req_mode = req_grants[node]
+        eff_mode = "read_only" if "read_only" in (orig_mode, req_mode) else "normal"
+        narrowed.append(encode_node_scope(node, eff_mode))
+    if not narrowed and orig_grants:
+        return [*base_non_node, f"{NODE_SCOPE_PREFIX}__none__:read_only"]
+    return [*base_non_node, *narrowed]
+
+
+def extract_pinned_node_from_resource(resource: Any, secret: str) -> str | None:
+    """If `resource` URL points to `/<secret>/nodes/<node>/mcp`, return `<node>`."""
+    if not resource:
+        return None
+    try:
+        path = urlparse(str(resource)).path.rstrip("/")
+    except ValueError:
+        return None
+    prefix = f"/{secret}/nodes/"
+    if not path.startswith(prefix) or not path.endswith("/mcp"):
+        return None
+    middle = path[len(prefix) : -len("/mcp")].strip("/")
+    return middle if (middle and "/" not in middle) else None
+
+
 class OAuthProvider:
     """Implements the mcp SDK's OAuthAuthorizationServerProvider protocol on GatewayDB."""
 
@@ -219,7 +288,13 @@ class OAuthProvider:
         )
         return f"{self.public_base_url}/{self._secret}/approve?ticket={ticket}"
 
-    async def approve(self, ticket: str) -> str:
+    async def peek_ticket(self, ticket: str) -> dict[str, Any] | None:
+        if not ticket:
+            return None
+        entry = await self._bg(self._db.get_oauth, "ticket", ticket)
+        return entry if isinstance(entry, dict) else None
+
+    async def approve(self, ticket: str, *, extra_scopes: list[str] | None = None) -> str:
         now = time.time()
         entry, expired = await self._bg(self._db.pop_oauth, "ticket", ticket, now=now)
         if expired:
@@ -228,10 +303,14 @@ class OAuthProvider:
             raise ApproveError("Authorization request is invalid or was already used.")
         params = AuthorizationParams.model_validate(entry["params"])
         client_id = str(entry.get("client_id", ""))
+        clean_base_scopes = [
+            s for s in (params.scopes or []) if not s.startswith(NODE_SCOPE_PREFIX)
+        ]
+        final_scopes = [*clean_base_scopes, *(extra_scopes or [])]
         code, exp = _token(), now + CODE_TTL
         record = AuthorizationCode(
             code=code,
-            scopes=params.scopes or [],
+            scopes=final_scopes,
             expires_at=exp,
             client_id=client_id,
             code_challenge=params.code_challenge,
@@ -275,9 +354,10 @@ class OAuthProvider:
     async def exchange_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]
     ) -> OAuthToken:
+        effective_scopes = clamp_refresh_scopes(refresh_token.scopes, scopes)
         return await self._issue_pair(
             client_id=client.client_id,
-            scopes=scopes or refresh_token.scopes,
+            scopes=effective_scopes,
             resource=refresh_token.resource,
             consume=("refresh", refresh_token.token),
         )
@@ -457,6 +537,14 @@ _CARD_CSS = (
     "font-weight:500;cursor:pointer}.btn-primary{background:var(--accent);"
     "border-color:transparent;color:#fff;font-weight:550}.btn-full{width:100%;height:36px;"
     "margin-top:14px;font-size:13px}"
+    ".scope-box{margin:10px 0 12px;border:1px solid var(--border);border-radius:8px;"
+    "background:var(--surface2);padding:10px 12px}.scope-head{font-size:11.5px;"
+    "font-weight:600;color:var(--text2);margin-bottom:8px}.scope-row{display:flex;"
+    "align-items:center;justify-content:space-between;gap:8px;padding:6px 0;"
+    "border-top:1px solid var(--border)}.scope-row:first-of-type{border-top:none}"
+    ".scope-name{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;"
+    "font-weight:600}.scope-sel{background:var(--surface);color:var(--text);"
+    "border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px}"
 )
 _CARD_THEME_JS = (
     "(()=>{const s=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';"
@@ -477,9 +565,11 @@ def render_login_card(
     *,
     button: str,
     hidden: str = "",
+    extra_fields: str = "",
     error: str | None = None,
     badge: str = "",
     lang: str = "zh",
+    wide: bool = False,
 ) -> str:
     """Render localized Owner password / pairing-code gate for /approve and /audit."""
     zh = lang != "en"
@@ -488,62 +578,251 @@ def render_login_card(
     badge_html = f"<span class='pill'>{escape(badge)}</span>" if badge else ""
     nxt, lbl = ("en", "EN") if zh else ("zh", "中文")
     ph = "请输入 Owner 密码（或一次性配对码）" if zh else "Owner password or pairing code"
+    card_style = " style='width:460px'" if wide else ""
     return (
         f"<!doctype html><html lang='{html_lang}'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>{escape(title)}</title><script>{_CARD_THEME_JS}</script>"
         f"<style>{_CARD_CSS}</style></head>"
-        "<body><div class='card-wrap'><div class='auth-card'>"
+        f"<body><div class='card-wrap'><div class='auth-card'{card_style}>"
         f"<div class='brand-row'><div class='brand'><span class='dot'></span>"
         f"{escape(title)}</div><div class='actions'>{badge_html}"
         f"<button type='button' id='lang-btn' class='btn' data-next-lang='{nxt}'>{lbl}</button>"
         f"</div></div><p class='muted'>{intro}</p>{err}"
-        f"<form method='post' action=''>{hidden}"
+        f"<form method='post' action=''>{hidden}{extra_fields}"
         f"<input type='password' name='password' placeholder='{escape(ph)}' autofocus>"
         f"<button type='submit' class='btn btn-primary btn-full'>{escape(button)}</button>"
         f"</form></div></div><script>{_CARD_LANG_JS}</script></body></html>"
     )
 
 
-def register_approval_route(server: MCPServer[Any], provider: OAuthProvider, secret: str) -> None:
-    """Register GET/POST /<pathSecret>/approve on the MCPServer."""
+def _render_fleet_scope_selector(
+    devices: list[dict[str, Any]],
+    *,
+    pinned_node: str | None,
+    selected: dict[str, str] | None,
+    lang: str,
+) -> str:
+    zh = lang != "en"
+    sel_map = selected or {}
+    if pinned_node:
+        cur = sel_map.get(pinned_node, "normal")
+        head = (
+            f"单机物理隔离端点 — 仅授予节点 {escape(pinned_node)} 权限（其他机器物理不可见）"
+            if zh
+            else f"Isolated Node Endpoint — Scoped strictly to {escape(pinned_node)}"
+        )
+        opt_rw = "读写控制 (normal)" if zh else "Read & Write (normal)"
+        opt_ro = "仅只读 (read_only)" if zh else "Read-Only (read_only)"
+        return (
+            f"<div class='scope-box'><div class='scope-head'>{head}</div>"
+            f"<div class='scope-row'><span class='scope-name'>{escape(pinned_node)}</span>"
+            f"<select class='scope-sel' name='grant_{escape(pinned_node, quote=True)}'>"
+            f"<option value='normal'{' selected' if cur == 'normal' else ''}>{opt_rw}</option>"
+            f"<option value='read_only'{' selected' if cur == 'read_only' else ''}>"
+            f"{opt_ro}</option></select></div></div>"
+        )
 
-    def page(lang: str, ticket: str = "", error: str | None = None) -> str:
+    if not devices:
+        return ""
+
+    head = (
+        "按设备最小权限授权（默认全部禁止，仅勾选设备对该客户端可见）"
+        if zh
+        else "Per-Device Access Scope (Deny-by-Default; unselected devices stay invisible)"
+    )
+    opt_deny = "禁止访问 (默认)" if zh else "Deny (default)"
+    opt_ro = "仅只读" if zh else "Read-Only"
+    opt_rw = "读写控制" if zh else "Read & Write"
+    rows: list[str] = []
+    for dev in devices:
+        dname = str(dev.get("name") or "")
+        role = "Hub" if dev.get("role") == "hub" else "Node"
+        online = bool(dev.get("online", True))
+        state_lbl = ("在线" if online else "离线") if zh else ("online" if online else "offline")
+        cur = sel_map.get(dname, "none")
+        rows.append(
+            "<div class='scope-row'>"
+            f"<div><span class='scope-name'>{escape(dname)}</span> "
+            f"<span class='pill'>{role} · {state_lbl}</span></div>"
+            f"<select class='scope-sel' name='grant_{escape(dname, quote=True)}'>"
+            f"<option value='none'{' selected' if cur == 'none' else ''}>{opt_deny}</option>"
+            f"<option value='read_only'{' selected' if cur == 'read_only' else ''}>"
+            f"{opt_ro}</option>"
+            f"<option value='normal'{' selected' if cur == 'normal' else ''}>{opt_rw}</option>"
+            "</select></div>"
+        )
+    return f"<div class='scope-box'><div class='scope-head'>{head}</div>{''.join(rows)}</div>"
+
+
+def register_approval_route(
+    server: MCPServer[Any],
+    provider: OAuthProvider,
+    secret: str,
+    *,
+    list_fleet_devices_fn: Callable[[], list[dict[str, Any]]] | None = None,
+) -> None:
+    """Register GET/POST /<pathSecret>/approve with per-node deny-by-default OAuth scoping."""
+
+    async def _resolve_ticket_context(
+        ticket: str,
+    ) -> tuple[str | None, list[dict[str, Any]]]:
+        entry = await provider.peek_ticket(ticket)
+        res_url = (entry.get("params") or {}).get("resource") if isinstance(entry, dict) else None
+        pinned = extract_pinned_node_from_resource(res_url, secret)
+        devices: list[dict[str, Any]] = []
+        if list_fleet_devices_fn is not None:
+            devices = await anyio.to_thread.run_sync(list_fleet_devices_fn)
+        return pinned, devices
+
+    def page(
+        lang: str,
+        ticket: str = "",
+        error: str | None = None,
+        *,
+        pinned_node: str | None = None,
+        devices: list[dict[str, Any]] | None = None,
+        selected: dict[str, str] | None = None,
+    ) -> str:
         zh = lang != "en"
         hidden = f'<input type="hidden" name="ticket" value="{escape(ticket, quote=True)}">'
-        intro = (
-            "有 MCP 客户端正在请求访问这台 Mac。<br>"
-            "请输入 Owner 密码或 <code>dg pair</code> 配对码完成授权。"
-            if zh
-            else (
-                "An MCP client is requesting access to this Mac.<br>"
-                "Enter the Owner password or a <code>dg pair</code> code to approve."
+        fleet_list = devices or []
+        is_multi = bool(pinned_node or fleet_list)
+        if pinned_node:
+            intro = (
+                f"有 MCP 客户端请求访问专属节点 <code>{escape(pinned_node)}</code>。<br>"
+                "请输入 Owner 密码或 <code>dg pair</code> 配对码完成单节点授权。"
+                if zh
+                else (
+                    f"An MCP client is requesting isolated access to node "
+                    f"<code>{escape(pinned_node)}</code>.<br>"
+                    "Enter the Owner password or a <code>dg pair</code> code to approve."
+                )
             )
+        elif fleet_list:
+            intro = (
+                "有 MCP 客户端请求接入统一网关。<br>"
+                "请显式选择允许该客户端访问的设备与权限上限（未授权设备完全隐藏）。"
+                if zh
+                else (
+                    "An MCP client is requesting access to the Fleet Hub.<br>"
+                    "Select which devices this token may access (unselected devices stay hidden)."
+                )
+            )
+        else:
+            intro = (
+                "有 MCP 客户端正在请求访问这台 Mac。<br>"
+                "请输入 Owner 密码或 <code>dg pair</code> 配对码完成授权。"
+                if zh
+                else (
+                    "An MCP client is requesting access to this Mac.<br>"
+                    "Enter the Owner password or a <code>dg pair</code> code to approve."
+                )
+            )
+        extra_html = _render_fleet_scope_selector(
+            fleet_list, pinned_node=pinned_node, selected=selected, lang=lang
         )
         return render_login_card(
             "DeviceGateway",
             intro,
             button="批准授权" if zh else "Approve",
             hidden=hidden,
+            extra_fields=extra_html,
             error=error,
             badge="OAuth 2.1",
             lang=lang,
+            wide=is_multi,
         )
 
     @server.custom_route(f"/{secret}/approve", methods=["GET", "POST"])
     async def approve(request: Request) -> Response:
         lang = resolve_lang(request)
+        zh = lang != "en"
         if request.method == "GET":
-            resp = HTMLResponse(page(lang, request.query_params.get("ticket", "")))
+            ticket = request.query_params.get("ticket", "")
+            pinned_node, devices = await _resolve_ticket_context(ticket)
+            resp = HTMLResponse(
+                page(lang, ticket, pinned_node=pinned_node, devices=devices)
+            )
             return maybe_set_lang_cookie(resp, request, lang)
 
         form = await request.form()
         ticket, password = str(form.get("ticket") or ""), str(form.get("password") or "")
+        pinned_node, devices = await _resolve_ticket_context(ticket)
+        selected: dict[str, str] = {}
+        for k, v in form.items():
+            if k.startswith("grant_"):
+                selected[k[len("grant_") :]] = str(v or "none").strip().lower()
+
         ok, status, err = await verify_post_owner(request, provider, password, lang)
         if not ok:
-            return HTMLResponse(page(lang, ticket, err), status_code=status)
+            return HTMLResponse(
+                page(
+                    lang,
+                    ticket,
+                    err,
+                    pinned_node=pinned_node,
+                    devices=devices,
+                    selected=selected,
+                ),
+                status_code=status,
+            )
+
+        extra_scopes: list[str] | None = None
+        if pinned_node:
+            known_names = {str(d.get("name") or "") for d in devices}
+            if devices and pinned_node not in known_names:
+                msg = (
+                    f"未知节点 {pinned_node}，请先在 Hub 注册该节点。"
+                    if zh
+                    else f"Unknown node {pinned_node!r}."
+                )
+                return HTMLResponse(
+                    page(lang, ticket, msg, pinned_node=pinned_node, devices=devices),
+                    status_code=404,
+                )
+            chosen_mode = selected.get(pinned_node, "normal")
+            if chosen_mode not in _NODE_GRANT_MODES:
+                chosen_mode = "read_only"
+            extra_scopes = [encode_node_scope(pinned_node, chosen_mode)]
+        elif devices:
+            grants: list[str] = []
+            for dev in devices:
+                dname = str(dev.get("name") or "")
+                gmode = selected.get(dname, "none")
+                if dname and gmode in _NODE_GRANT_MODES:
+                    grants.append(encode_node_scope(dname, gmode))
+            if not grants:
+                msg = (
+                    "默认全部禁止：请至少为一台设备授予「仅只读」或「读写控制」权限。"
+                    if zh
+                    else "Deny-by-default: grant Read-Only or Read & Write to at least one device."
+                )
+                return HTMLResponse(
+                    page(
+                        lang,
+                        ticket,
+                        msg,
+                        pinned_node=pinned_node,
+                        devices=devices,
+                        selected=selected,
+                    ),
+                    status_code=400,
+                )
+            extra_scopes = grants
+
         try:
-            redirect_url = await provider.approve(ticket)
+            redirect_url = await provider.approve(ticket, extra_scopes=extra_scopes)
         except ApproveError as exc:
-            return HTMLResponse(page(lang, ticket, str(exc)), status_code=400)
+            return HTMLResponse(
+                page(
+                    lang,
+                    ticket,
+                    str(exc),
+                    pinned_node=pinned_node,
+                    devices=devices,
+                    selected=selected,
+                ),
+                status_code=400,
+            )
         return RedirectResponse(redirect_url, status_code=302)

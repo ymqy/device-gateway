@@ -1,0 +1,754 @@
+"""Multi-machine Fleet Mesh: Hub WebSocket NodeRegistry, Enrollment, and Outbound NodeWorker."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+import secrets
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+import anyio
+import mcp.types as types
+import websockets
+import websockets.asyncio.client
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.websockets import WebSocket, WebSocketDisconnect
+
+from . import __version__
+from .auth import RateLimiter, client_key
+from .core import config as paths
+from .core import json_tool_result
+from .core.config import HubLinkConfig
+from .core.db import GatewayDB
+from .guard.shell import redact_command_secrets, scrub_egress_text
+
+_SHOT_MEDIA = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
+_MAX_SHOT_BYTES = 15 * 1024 * 1024
+_MODE_RANK = {"normal": 0, "read_only": 1, "paused": 2, "locked": 2}
+
+
+def strictest_mode(*modes: str) -> str:
+    """Return the most restrictive mode across multiple policy layers."""
+    best = "normal"
+    best_rank = 0
+    for m in modes:
+        clean = m.strip().lower()
+        rank = _MODE_RANK.get(clean, 2)
+        if rank > best_rank:
+            best_rank = rank
+            best = "paused" if clean == "paused" else ("locked" if clean == "locked" else clean)
+    return best
+
+
+@dataclass
+class LiveNodeSession:
+    name: str
+    ws: WebSocket
+    connected_at: float = field(default_factory=time.time)
+    last_seen_at: float = field(default_factory=time.time)
+    version: str = ""
+    max_mode: str = "normal"
+    safety_mode: str = "normal"
+    device_info: dict[str, Any] = field(default_factory=dict)
+    tools: list[types.Tool] = field(default_factory=list)
+    read_only_tools: set[str] = field(default_factory=set)
+    pending: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
+    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+class NodeRegistry:
+    """Hub-side registry tracking enrolled worker nodes and active outbound WebSocket tunnels."""
+
+    def __init__(
+        self,
+        db: GatewayDB,
+        *,
+        on_tools_changed: Callable[[], Awaitable[None]] | None = None,
+        limiter: RateLimiter | None = None,
+    ):
+        self._db = db
+        self._on_tools_changed = on_tools_changed
+        self._limiter = limiter or RateLimiter(max_failures=8, window_seconds=60.0)
+        self._live: dict[str, LiveNodeSession] = {}
+        self._lock = asyncio.Lock()
+
+    def attach(self, on_tools_changed: Callable[[], Awaitable[None]]) -> None:
+        self._on_tools_changed = on_tools_changed
+
+    async def _notify_changed(self) -> None:
+        if self._on_tools_changed is not None:
+            with contextlib.suppress(Exception):
+                await self._on_tools_changed()
+
+    def is_online(self, name: str) -> bool:
+        return name in self._live
+
+    def live_names(self) -> list[str]:
+        return sorted(self._live)
+
+    def get_live_tools(self, name: str) -> list[types.Tool] | None:
+        sess = self._live.get(name)
+        return list(sess.tools) if sess is not None else None
+
+    def is_remote_tool_read_only(
+        self, node_name: str, tool_name: str, args: dict[str, Any]
+    ) -> bool:
+        sess = self._live.get(node_name)
+        if sess is None:
+            return False
+        if tool_name == "mount.call":
+            inner = str(args.get("tool") or "")
+            return bool(inner and inner in sess.read_only_tools)
+        return tool_name in sess.read_only_tools
+
+    def fleet_snapshot(self, *, now: float | None = None) -> list[dict[str, Any]]:
+        """Merge persistent `hub_nodes` DB rows with live WebSocket connection telemetry."""
+        rows = self._db.list_hub_nodes(now=now)
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            name = row["name"]
+            live = self._live.get(name)
+            meta = dict(row.get("meta") or {})
+            item = dict(row)
+            item["online"] = live is not None
+            item["version"] = (live.version if live else "") or str(meta.get("version") or "")
+            item["max_mode"] = (live.max_mode if live else "") or str(
+                meta.get("max_mode") or "normal"
+            )
+            item["node_safety_mode"] = (
+                (live.safety_mode if live else "") or str(meta.get("safety_mode") or "normal")
+            )
+            item["tool_count"] = len(live.tools) if live else int(meta.get("tool_count") or 0)
+            item["os"] = (
+                (live.device_info.get("os") if live else None) or meta.get("os") or {}
+            )
+            if live is not None:
+                item["last_seen_at"] = live.last_seen_at
+                item["effective_ceiling"] = strictest_mode(
+                    row["effective_mode"], live.max_mode, live.safety_mode
+                )
+            else:
+                item["effective_ceiling"] = strictest_mode(
+                    row["effective_mode"], item["max_mode"], item["node_safety_mode"]
+                )
+            out.append(item)
+        return out
+
+    async def handle_enroll(self, request: Request) -> JSONResponse:
+        key = client_key(request)
+        if not self._limiter.allow(key):
+            return JSONResponse(
+                {"ok": False, "error": "Too many failed enrollment attempts; wait 60s."},
+                status_code=429,
+            )
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body."}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "Expected JSON object."}, status_code=400)
+
+        raw_code = str(body.get("code") or "").strip()
+        node_name = str(body.get("node_name") or "").strip()
+        meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+        if not raw_code or not node_name:
+            return JSONResponse(
+                {"ok": False, "error": "Both 'code' and 'node_name' are required."},
+                status_code=400,
+            )
+
+        enrolled = await anyio.to_thread.run_sync(
+            lambda: self._db.consume_node_enrollment(
+                raw_code, expected_name=node_name, meta=meta
+            )
+        )
+        if enrolled is None:
+            self._limiter.failure(key)
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "Invalid, expired, or node-mismatched enrollment token.",
+                },
+                status_code=401,
+            )
+        return JSONResponse({"ok": True, **enrolled})
+
+    async def handle_websocket(self, ws: WebSocket) -> None:
+        node_name = ws.headers.get("x-dg-node", "").strip()
+        auth_hdr = ws.headers.get("authorization", "").strip()
+        raw_tok = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        valid = bool(
+            node_name
+            and raw_tok
+            and await anyio.to_thread.run_sync(
+                self._db.verify_hub_node_token, node_name, raw_tok
+            )
+        )
+        if not valid:
+            await ws.close(code=1008)
+            return
+
+        await ws.accept()
+        sess = LiveNodeSession(
+            name=node_name,
+            ws=ws,
+            version=ws.headers.get("x-dg-version", "").strip(),
+        )
+        replaced: LiveNodeSession | None = None
+        async with self._lock:
+            replaced = self._live.get(node_name)
+            self._live[node_name] = sess
+        if replaced is not None:
+            self._fail_pending(replaced, "node session superseded by reconnect")
+            with contextlib.suppress(Exception):
+                await replaced.ws.close(code=1012)
+
+        await anyio.to_thread.run_sync(self._db.touch_hub_node, node_name)
+        try:
+            while True:
+                raw_msg = await ws.receive_text()
+                sess.last_seen_at = time.time()
+                try:
+                    frame = json.loads(raw_msg)
+                except ValueError:
+                    continue
+                if not isinstance(frame, dict):
+                    continue
+                ftype = str(frame.get("type") or "")
+                if ftype in ("hello", "state"):
+                    await self._apply_node_state(sess, frame)
+                elif ftype in ("result", "shot_result"):
+                    req_id = str(frame.get("id") or "")
+                    fut = sess.pending.pop(req_id, None)
+                    if fut is not None and not fut.done():
+                        fut.set_result(frame)
+                elif ftype == "ping":
+                    async with sess.send_lock:
+                        await ws.send_text(json.dumps({"type": "pong", "ts": time.time()}))
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            removed = False
+            async with self._lock:
+                if self._live.get(node_name) is sess:
+                    del self._live[node_name]
+                    removed = True
+            self._fail_pending(sess, f"node {node_name!r} disconnected")
+            if removed:
+                await anyio.to_thread.run_sync(self._db.touch_hub_node, node_name)
+                await self._notify_changed()
+
+    @staticmethod
+    def _fail_pending(sess: LiveNodeSession, reason: str) -> None:
+        while sess.pending:
+            _, fut = sess.pending.popitem()
+            if not fut.done():
+                fut.set_result({"type": "error", "error": reason})
+
+    async def _apply_node_state(self, sess: LiveNodeSession, frame: dict[str, Any]) -> None:
+        sess.version = str(frame.get("version") or sess.version)
+        if str(frame.get("max_mode") or "") in ("normal", "read_only", "paused"):
+            sess.max_mode = str(frame["max_mode"])
+        if str(frame.get("safety_mode") or "") in ("normal", "read_only", "paused"):
+            sess.safety_mode = str(frame["safety_mode"])
+        if isinstance(frame.get("device_info"), dict):
+            sess.device_info = dict(frame["device_info"])
+
+        parsed_tools: list[types.Tool] = []
+        for raw_t in frame.get("tools") or []:
+            if isinstance(raw_t, dict):
+                with contextlib.suppress(Exception):
+                    parsed_tools.append(types.Tool.model_validate(raw_t))
+        old_names = [t.name for t in sess.tools]
+        sess.tools = parsed_tools
+
+        ro_set: set[str] = set()
+        if isinstance(frame.get("read_only_tools"), list):
+            ro_set.update(str(x) for x in frame["read_only_tools"] if isinstance(x, str))
+        for t in parsed_tools:
+            if t.annotations and t.annotations.read_only_hint is True:
+                ro_set.add(t.name)
+        sess.read_only_tools = ro_set
+
+        meta = {
+            "version": sess.version,
+            "max_mode": sess.max_mode,
+            "safety_mode": sess.safety_mode,
+            "tool_count": len(sess.tools),
+            "os": sess.device_info.get("os") if isinstance(sess.device_info, dict) else {},
+        }
+        await anyio.to_thread.run_sync(
+            lambda: self._db.touch_hub_node(sess.name, meta=meta)
+        )
+        if [t.name for t in parsed_tools] != old_names or frame.get("type") == "hello":
+            await self._notify_changed()
+
+    async def disconnect_node(self, name: str) -> None:
+        async with self._lock:
+            sess = self._live.pop(name, None)
+        if sess is not None:
+            self._fail_pending(sess, f"node {name!r} removed by owner")
+            with contextlib.suppress(Exception):
+                await sess.ws.close(code=1008)
+            await self._notify_changed()
+
+    async def call_tool(
+        self,
+        node_name: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        hub_effective_mode: str,
+        timeout: float = 120.0,
+    ) -> types.CallToolResult:
+        sess = self._live.get(node_name)
+        if sess is None:
+            exists = await anyio.to_thread.run_sync(self._db.get_hub_node, node_name)
+            if exists is None:
+                return json_tool_result(
+                    {
+                        "ok": False,
+                        "error": f"unknown node {node_name!r}",
+                        "rule": "hub_node:unknown",
+                    }
+                )
+            return json_tool_result(
+                {
+                    "ok": False,
+                    "error": f"node {node_name!r} is currently offline",
+                    "rule": "hub_node:offline",
+                    "hint": f"Ensure `dg up` is running on {node_name!r}.",
+                }
+            )
+
+        req_id = secrets.token_hex(8)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        sess.pending[req_id] = fut
+        payload = {
+            "type": "call",
+            "id": req_id,
+            "tool": tool_name,
+            "arguments": arguments,
+            "hub_effective_mode": hub_effective_mode,
+        }
+        try:
+            async with sess.send_lock:
+                await sess.ws.send_text(json.dumps(payload, ensure_ascii=False))
+            reply = await asyncio.wait_for(fut, timeout=timeout)
+        except TimeoutError:
+            sess.pending.pop(req_id, None)
+            return json_tool_result(
+                {
+                    "ok": False,
+                    "error": (
+                        f"remote call to {node_name!r}:{tool_name} "
+                        f"timed out after {timeout:g}s"
+                    ),
+                    "rule": "hub_node:timeout",
+                }
+            )
+        except Exception as exc:
+            sess.pending.pop(req_id, None)
+            return json_tool_result(
+                {
+                    "ok": False,
+                    "error": f"failed to reach node {node_name!r}: {type(exc).__name__}",
+                    "rule": "hub_node:transport_error",
+                }
+            )
+
+        if reply.get("type") == "error":
+            return json_tool_result(
+                {
+                    "ok": False,
+                    "error": scrub_egress_text(str(reply.get("error") or "node disconnected")),
+                    "rule": "hub_node:disconnected",
+                }
+            )
+        raw_res = reply.get("result")
+        if isinstance(raw_res, dict):
+            with contextlib.suppress(Exception):
+                return types.CallToolResult.model_validate(raw_res)
+        return json_tool_result(
+            {"ok": False, "error": f"malformed response from node {node_name!r}"}
+        )
+
+    async def fetch_shot(self, node_name: str, filename: str, *, timeout: float = 15.0) -> Response:
+        suffix = ("." + filename.rsplit(".", 1)[-1].lower()) if "." in filename else ""
+        if (
+            not filename
+            or len(filename) > 128
+            or suffix not in _SHOT_MEDIA
+            or "/" in filename
+            or filename.startswith(".")
+        ):
+            return Response("invalid shot name", status_code=400)
+        sess = self._live.get(node_name)
+        if sess is None:
+            return Response("node offline", status_code=503)
+        req_id = secrets.token_hex(8)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        sess.pending[req_id] = fut
+        try:
+            async with sess.send_lock:
+                await sess.ws.send_text(
+                    json.dumps({"type": "shot", "id": req_id, "name": filename})
+                )
+            reply = await asyncio.wait_for(fut, timeout=timeout)
+        except Exception:
+            sess.pending.pop(req_id, None)
+            return Response("shot relay timeout", status_code=504)
+        if not reply.get("ok") or not isinstance(reply.get("data_b64"), str):
+            code = int(reply.get("status") or 404)
+            return Response(str(reply.get("error") or "not found"), status_code=code)
+        try:
+            raw_bytes = base64.b64decode(reply["data_b64"])
+        except ValueError:
+            return Response("corrupt shot payload", status_code=502)
+        return Response(
+            raw_bytes,
+            media_type=_SHOT_MEDIA[suffix],
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+class NodeWorker:
+    """Worker-side outbound WebSocket client maintaining reverse link & Layer 2 local ceiling."""
+
+    def __init__(
+        self,
+        *,
+        hub_cfg: HubLinkConfig,
+        db: GatewayDB,
+        list_tools_fn: Callable[[], Awaitable[list[types.Tool]]],
+        call_tool_fn: Callable[
+            [str, dict[str, Any]], Awaitable[types.CallToolResult | types.InputRequiredResult]
+        ],
+        is_read_only_fn: Callable[[str, dict[str, Any]], bool],
+        device_info_fn: Callable[[], dict[str, Any]],
+        summarize_args_fn: Callable[[str, dict[str, Any]], dict[str, Any]],
+        record_audit_fn: Callable[[dict[str, Any]], None],
+        shell_logged: bool = False,
+    ):
+        self._hub = hub_cfg
+        self._db = db
+        self._list_tools_fn = list_tools_fn
+        self._call_tool_fn = call_tool_fn
+        self._is_read_only_fn = is_read_only_fn
+        self._device_info_fn = device_info_fn
+        self._summarize_args_fn = summarize_args_fn
+        self._record_audit_fn = record_audit_fn
+        self._shell_logged = shell_logged
+        self._task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+        self._state_dirty = asyncio.Event()
+        self._connected = False
+        self._last_error = ""
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    @property
+    def last_error(self) -> str:
+        return self._last_error
+
+    def status_dict(self) -> dict[str, Any]:
+        return {
+            "hubUrl": self._hub.url,
+            "nodeName": self._hub.nodeName,
+            "maxMode": self._hub.maxMode,
+            "connected": self._connected,
+            **({"lastError": self._last_error} if self._last_error else {}),
+        }
+
+    def notify_state_changed(self) -> None:
+        self._state_dirty.set()
+
+    def start(self) -> None:
+        if self._task is None:
+            self._stop_event.clear()
+            self._task = asyncio.create_task(
+                self._run_loop(), name=f"dg-worker-{self._hub.nodeName}"
+            )
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+        self._connected = False
+
+    async def _build_state_frame(self, kind: str) -> dict[str, Any]:
+        tools = await self._list_tools_fn()
+        dev_info = await anyio.to_thread.run_sync(self._device_info_fn)
+        safety = await anyio.to_thread.run_sync(self._db.get_safety_mode)
+        ro_names = [
+            t.name
+            for t in tools
+            if (t.annotations and t.annotations.read_only_hint is True)
+            or self._is_read_only_fn(t.name, {})
+        ]
+        return {
+            "type": kind,
+            "node": self._hub.nodeName,
+            "version": __version__,
+            "max_mode": self._hub.maxMode,
+            "safety_mode": safety,
+            "device_info": dev_info,
+            "tools": [t.model_dump(mode="json", by_alias=True, exclude_none=True) for t in tools],
+            "read_only_tools": sorted(set(ro_names)),
+        }
+
+    async def _run_loop(self) -> None:
+        backoff = 1.0
+        ws_url = self._hub.ws_url()
+        headers = {
+            "Authorization": f"Bearer {self._hub.nodeToken}",
+            "X-DG-Node": self._hub.nodeName,
+            "X-DG-Version": __version__,
+        }
+        while not self._stop_event.is_set():
+            try:
+                async with websockets.asyncio.client.connect(
+                    ws_url,
+                    additional_headers=headers,
+                    max_size=32 * 1024 * 1024,
+                    ping_interval=20.0,
+                    ping_timeout=20.0,
+                ) as ws:
+                    send_lock = asyncio.Lock()
+                    hello = await self._build_state_frame("hello")
+                    async with send_lock:
+                        await ws.send(json.dumps(hello, ensure_ascii=False))
+                    self._connected = True
+                    self._last_error = ""
+                    backoff = 1.0
+                    self._state_dirty.clear()
+                    await self._serve_connection(ws, send_lock)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._connected = False
+                self._last_error = f"{type(exc).__name__}: {scrub_egress_text(str(exc))[:160]}"
+            finally:
+                self._connected = False
+
+            if self._stop_event.is_set():
+                break
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=backoff)
+            backoff = min(30.0, backoff * 1.8)
+
+    async def _serve_connection(self, ws: Any, send_lock: asyncio.Lock) -> None:
+        in_flight: set[asyncio.Task[None]] = set()
+
+        async def _state_watcher() -> None:
+            last_safety = await anyio.to_thread.run_sync(self._db.get_safety_mode)
+            while not self._stop_event.is_set():
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._state_dirty.wait(), timeout=10.0)
+                cur_safety = await anyio.to_thread.run_sync(self._db.get_safety_mode)
+                if self._state_dirty.is_set() or cur_safety != last_safety:
+                    self._state_dirty.clear()
+                    last_safety = cur_safety
+                    frame = await self._build_state_frame("state")
+                    async with send_lock:
+                        await ws.send(json.dumps(frame, ensure_ascii=False))
+
+        watcher = asyncio.create_task(_state_watcher())
+        try:
+            async for raw in ws:
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    frame = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(frame, dict):
+                    continue
+                ftype = str(frame.get("type") or "")
+                if ftype == "call":
+                    t = asyncio.create_task(self._dispatch_call(ws, send_lock, frame))
+                    in_flight.add(t)
+                    t.add_done_callback(in_flight.discard)
+                elif ftype == "shot":
+                    t = asyncio.create_task(self._dispatch_shot(ws, send_lock, frame))
+                    in_flight.add(t)
+                    t.add_done_callback(in_flight.discard)
+        finally:
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await watcher
+            for t in list(in_flight):
+                t.cancel()
+            if in_flight:
+                await asyncio.gather(*in_flight, return_exceptions=True)
+
+    async def _dispatch_shot(
+        self, ws: Any, send_lock: asyncio.Lock, frame: dict[str, Any]
+    ) -> None:
+        req_id = str(frame.get("id") or "")
+        name = str(frame.get("name") or "")
+        suffix = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+
+        def _read_local_shot() -> dict[str, Any]:
+            if (
+                not name
+                or len(name) > 128
+                or suffix not in _SHOT_MEDIA
+                or "/" in name
+                or name.startswith(".")
+            ):
+                return {"ok": False, "status": 400, "error": "invalid shot name"}
+            root = paths.shots_dir()
+            candidate = (root / name).resolve()
+            if not candidate.is_relative_to(root.resolve()) or not candidate.is_file():
+                return {"ok": False, "status": 404, "error": "not found"}
+            size = candidate.stat().st_size
+            if size > _MAX_SHOT_BYTES:
+                return {"ok": False, "status": 413, "error": "shot too large"}
+            data = candidate.read_bytes()
+            return {"ok": True, "data_b64": base64.b64encode(data).decode("ascii")}
+
+        res = await anyio.to_thread.run_sync(_read_local_shot)
+        async with send_lock:
+            await ws.send(json.dumps({"type": "shot_result", "id": req_id, **res}))
+
+    async def _dispatch_call(
+        self, ws: Any, send_lock: asyncio.Lock, frame: dict[str, Any]
+    ) -> None:
+        req_id = str(frame.get("id") or "")
+        tool = str(frame.get("tool") or "")
+        args = frame.get("arguments") if isinstance(frame.get("arguments"), dict) else {}
+        hub_eff = str(frame.get("hub_effective_mode") or "read_only")
+
+        start = time.perf_counter()
+        entry: dict[str, Any] = {
+            "ts": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            "tool": tool,
+            "via": "hub",
+            "args": self._summarize_args_fn(tool, args),
+        }
+        if (
+            tool == "shell.exec"
+            and not self._shell_logged
+            and isinstance(args.get("cmd"), str)
+            and args["cmd"].strip()
+        ):
+            entry["cmd_local"] = redact_command_secrets(args["cmd"])
+
+        res = await self._execute_with_local_sovereignty(tool, args, hub_eff=hub_eff)
+        dur_ms = round((time.perf_counter() - start) * 1000, 1)
+        entry["duration_ms"] = dur_ms
+
+        ok_flag = not bool(getattr(res, "is_error", False))
+        err_msg: str | None = None
+        rule_msg: str | None = None
+        if isinstance(res, types.CallToolResult):
+            for blk in res.content or ():
+                if isinstance(blk, types.TextContent) and blk.text.lstrip().startswith("{"):
+                    with contextlib.suppress(ValueError):
+                        parsed = json.loads(blk.text)
+                        if isinstance(parsed, dict) and parsed.get("ok") is False:
+                            ok_flag = False
+                            if parsed.get("error"):
+                                err_msg = str(parsed["error"])[:200]
+                            if isinstance(parsed.get("rule"), str):
+                                rule_msg = parsed["rule"]
+                            break
+        entry["ok"] = ok_flag
+        if err_msg:
+            entry["error"] = err_msg
+        if rule_msg:
+            entry["rule"] = rule_msg
+        await anyio.to_thread.run_sync(self._record_audit_fn, entry)
+
+        serialized = (
+            res.model_dump(mode="json", by_alias=True, exclude_none=True)
+            if isinstance(res, types.CallToolResult)
+            else json_tool_result({"ok": False, "error": "unsupported tool result"}).model_dump(
+                mode="json", by_alias=True, exclude_none=True
+            )
+        )
+        async with send_lock:
+            await ws.send(
+                json.dumps(
+                    {"type": "result", "id": req_id, "result": serialized},
+                    ensure_ascii=False,
+                )
+            )
+
+    async def _execute_with_local_sovereignty(
+        self, tool: str, args: dict[str, Any], *, hub_eff: str
+    ) -> types.CallToolResult | types.InputRequiredResult:
+        """Enforce Layer 2 Node-Local Sovereignty before touching local tools."""
+        node = self._hub.nodeName
+        local_safety = await anyio.to_thread.run_sync(self._db.get_safety_mode)
+
+        if self._hub.maxMode == "paused" or local_safety == "paused":
+            return json_tool_result(
+                {
+                    "ok": False,
+                    "error": f"node {node!r} is locally paused by its owner",
+                    "rule": "node_local:paused",
+                    "hint": f"Run `dg mode normal` locally on {node!r} to resume.",
+                }
+            )
+        if hub_eff == "locked":
+            return json_tool_result(
+                {
+                    "ok": False,
+                    "error": f"node {node!r} is locked on Hub",
+                    "rule": "hub_node:locked",
+                }
+            )
+
+        is_ro = self._is_read_only_fn(tool, args)
+        if not is_ro:
+            if self._hub.maxMode == "read_only":
+                return json_tool_result(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"tool {tool!r} denied by {node!r} local ceiling (maxMode=read_only)"
+                        ),
+                        "rule": "node_local:max_mode_read_only",
+                        "hint": (
+                            f"{node!r} joined Hub with `--max-mode read_only`; "
+                            "Hub cannot escalate a worker's local ceiling."
+                        ),
+                    }
+                )
+            if local_safety == "read_only":
+                return json_tool_result(
+                    {
+                        "ok": False,
+                        "error": f"tool {tool!r} blocked: {node!r} is locally in read_only mode",
+                        "rule": "node_local:read_only",
+                        "hint": f"Run `dg mode normal` locally on {node!r} to allow writes.",
+                    }
+                )
+            if hub_eff == "read_only":
+                return json_tool_result(
+                    {
+                        "ok": False,
+                        "error": f"tool {tool!r} blocked: {node!r} is in read_only mode on Hub",
+                        "rule": "hub_node:read_only",
+                    }
+                )
+
+        return await self._call_tool_fn(tool, args)

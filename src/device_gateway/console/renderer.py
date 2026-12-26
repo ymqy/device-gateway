@@ -2050,6 +2050,161 @@ def _render_sessions_layer(snapshot: dict[str, Any], day: str, lang: str) -> str
     )
 
 
+def _render_fleet_strip(snapshot: dict[str, Any], day: str, lang: str) -> str:
+    zh = lang != "en"
+    fleet_nodes = snapshot.get("fleet_nodes") or []
+    hub_link = snapshot.get("hub_link")
+    if not fleet_nodes and not hub_link:
+        return ""
+
+    parts: list[str] = []
+    if isinstance(hub_link, dict):
+        conn = bool(hub_link.get("connected"))
+        st_pill = _pill(
+            ("已连入 Hub" if zh else "Connected to Hub")
+            if conn
+            else ("正在重连 Hub" if zh else "Reconnecting to Hub"),
+            "ok" if conn else "warn",
+        )
+        max_m = str(hub_link.get("maxMode") or "normal")
+        parts.append(
+            "<div class='panel' style='margin-bottom:14px'>"
+            "<div class='panel-head' style='margin-bottom:4px'>"
+            "<div class='actions'>"
+            f"<strong>{'反向接入状态 · Worker Uplink' if zh else 'Worker Uplink'}</strong> "
+            f"{st_pill} "
+            f"{_pill('node:' + str(hub_link.get('nodeName') or ''), 'acc')} "
+            f"{_pill('localCeiling:' + max_m, 'info')}</div>"
+            f"<code class='muted xs'>{_esc(hub_link.get('hubUrl') or '')}</code>"
+            "</div>"
+            + (
+                f"<div class='muted xs'>{_esc(hub_link.get('lastError'))}</div>"
+                if hub_link.get("lastError")
+                else ""
+            )
+            + "</div>"
+        )
+
+    if fleet_nodes:
+        proto = snapshot.get("protocol") if isinstance(snapshot.get("protocol"), dict) else {}
+        pub = str(proto.get("public_base_url") or "")
+        hub_self = str(snapshot.get("hub_self_name") or "hub")
+        online_n = sum(1 for n in fleet_nodes if n.get("online"))
+        rows: list[str] = []
+        for n in fleet_nodes:
+            nname = str(n["name"])
+            online = bool(n.get("online"))
+            st_pill = _pill(
+                ("在线" if online else "离线") if zh else ("online" if online else "offline"),
+                "ok" if online else "bad",
+            )
+            eff_m = str(n.get("effective_mode") or "read_only")
+            base_m = str(n.get("hub_mode") or "read_only")
+            max_m = str(n.get("max_mode") or "normal")
+            os_obj = n.get("os") if isinstance(n.get("os"), dict) else {}
+            os_lbl = " ".join(
+                str(x)
+                for x in (os_obj.get("platform"), os_obj.get("arch"))
+                if x
+            ).strip()
+            iso_path = (
+                f"{pub}/<pathSecret>/nodes/{nname}/mcp"
+                if pub
+                else f"/<pathSecret>/nodes/{nname}/mcp"
+            )
+            lease_pill = ""
+            lease_ctrl = ""
+            if n.get("lease_active"):
+                rem_m = max(1, round(int(n.get("lease_remaining_seconds") or 0) / 60))
+                lease_pill = _pill(
+                    f"租约解锁 {eff_m} ({rem_m}m)" if zh else f"Lease {eff_m} ({rem_m}m)",
+                    "acc",
+                )
+                lease_ctrl = (
+                    f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
+                    "<input type='hidden' name='action' value='clear_node_lease'>"
+                    f"<input type='hidden' name='node_name' value='{_esc(nname)}'>"
+                    "<button type='submit' class='btn btn-sm btn-warn'>"
+                    f"{'收回租约' if zh else 'Revoke Lease'}</button></form>"
+                )
+            elif eff_m in ("locked", "read_only"):
+                lease_ctrl = (
+                    f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
+                    "<input type='hidden' name='action' value='unlock_node_lease'>"
+                    f"<input type='hidden' name='node_name' value='{_esc(nname)}'>"
+                    "<input type='hidden' name='lease_mode' value='normal'>"
+                    "<input type='hidden' name='ttl_seconds' value='900'>"
+                    "<button type='submit' class='btn btn-sm btn-primary'>"
+                    f"{'临时解锁 15m' if zh else 'Unlock 15m'}</button></form>"
+                )
+
+            mode_btns: list[str] = []
+            for m_val, m_lbl in (
+                ("locked", "锁定" if zh else "Locked"),
+                ("read_only", "只读" if zh else "RO"),
+                ("normal", "读写" if zh else "RW"),
+            ):
+                if base_m == m_val and not n.get("lease_active"):
+                    tone = (
+                        "btn-danger"
+                        if m_val == "locked"
+                        else ("btn-warn" if m_val == "read_only" else "btn-primary")
+                    )
+                    mode_btns.append(f"<span class='btn btn-sm {tone}'>{_esc(m_lbl)}</span>")
+                else:
+                    mode_btns.append(
+                        f"<form method='post' action='?day={_esc(day)}' class='inline-form'>"
+                        "<input type='hidden' name='action' value='set_node_mode'>"
+                        f"<input type='hidden' name='node_name' value='{_esc(nname)}'>"
+                        f"<input type='hidden' name='hub_mode' value='{m_val}'>"
+                        f"<button type='submit' class='btn btn-sm btn-ghost'>{_esc(m_lbl)}</button>"
+                        "</form>"
+                    )
+            del_confirm = (
+                f"确认从 Hub 移除节点 {nname}？移除后该节点需重新 dg join。"
+                if zh
+                else f"Remove node {nname} from Hub?"
+            )
+            del_btn = (
+                f"<form method='post' action='?day={_esc(day)}' class='inline-form' "
+                f"data-confirm='{_esc(del_confirm)}'>"
+                "<input type='hidden' name='action' value='delete_node'>"
+                f"<input type='hidden' name='node_name' value='{_esc(nname)}'>"
+                "<button type='submit' class='btn btn-sm btn-ghost'>"
+                f"{'移除' if zh else 'Remove'}</button></form>"
+            )
+            rows.append(
+                "<tr>"
+                f"<td><code>{_esc(nname)}</code> {st_pill} "
+                f"<span class='muted xs'>{_esc(os_lbl)} · "
+                f"{int(n.get('tool_count') or 0)} tools</span>"
+                f"<div class='muted xs'><code>{_esc(iso_path)}</code></div></td>"
+                f"<td>{_pill('hub:' + base_m, 'info')} {lease_pill} "
+                f"{_pill('nodeMax:' + max_m, 'pill-muted')}</td>"
+                f"<td><div class='actions' style='flex-wrap:wrap'>"
+                f"{''.join(mode_btns)}{lease_ctrl}{del_btn}</div></td>"
+                "</tr>"
+            )
+        title = (
+            f"统一域名节点编排 · Fleet Hub ({hub_self} + {online_n}/{len(fleet_nodes)} 在线节点)"
+            if zh
+            else f"Fleet Hub ({hub_self} + {online_n}/{len(fleet_nodes)} nodes online)"
+        )
+        parts.append(
+            "<div class='panel' style='margin-bottom:14px'>"
+            "<div class='panel-head'><h2>"
+            f"{_esc(title)}</h2>"
+            f"<span class='muted xs'><code>dg node token --name &lt;node&gt;</code> · "
+            "<code>dg join</code></span></div>"
+            "<table><thead><tr>"
+            f"<th>{'节点与专属物理隔离端点' if zh else 'Node & Isolated Endpoint'}</th>"
+            f"<th>{'三层权限状态' if zh else '3-Layer Guard'}</th>"
+            f"<th>{'Hub 档位与限时租约' if zh else 'Hub Mode & Lease'}</th>"
+            f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
+        )
+    return "".join(parts)
+
+
 def render_audit_dashboard(
     snapshot: dict[str, Any],
     *,
@@ -2153,6 +2308,7 @@ def render_audit_dashboard(
         "<div class='wrap'>"
         f"{flash_html}"
         f"{_render_launcher(snapshot, day, lang)}"
+        f"{_render_fleet_strip(snapshot, day, lang)}"
         "<div class='sys-strip'>"
         f"{_render_protocol_layer(snapshot, lang)}"
         f"{_render_capabilities_layer(snapshot, lang)}"

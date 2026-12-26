@@ -23,10 +23,11 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from .. import __version__, auth
 from ..core import config as paths
 from ..core.config import Config
-from ..core.db import SAFETY_MODES, GatewayDB
+from ..core.db import HUB_LEASE_MODES, HUB_NODE_MODES, SAFETY_MODES, GatewayDB
 from ..guard import paths as fs_guard
 from ..guard.snapshots import SnapshotStore
 from ..mounts import MountManager
+from ..nodes import NodeRegistry, NodeWorker
 from ..orchestration import adapters, jobs, workflows
 from ..tools import system as sys_tools
 from .renderer import get_static_asset, render_audit_dashboard
@@ -104,6 +105,8 @@ def build_console_snapshot(
     auth_on: bool = True,
     snapshots: SnapshotStore | None = None,
     audit_limit: int = 500,
+    node_registry: NodeRegistry | None = None,
+    node_worker: NodeWorker | None = None,
 ) -> dict[str, Any]:
     _ = (job_manager, workflow_manager, snapshots)
     dev = sys_tools.collect_device_info(cfg, mounts, db)
@@ -281,6 +284,9 @@ def build_console_snapshot(
         "shell_commands_logged": cfg.logging.shellCommands,
         "viewer_local": is_local,
         "available_days": avail_days,
+        "hub_self_name": cfg.resolved_node_name(),
+        "fleet_nodes": node_registry.fleet_snapshot() if node_registry is not None else [],
+        "hub_link": node_worker.status_dict() if node_worker is not None else None,
     }
 
 
@@ -290,9 +296,27 @@ def _compute_state_sig(
     mounts: MountManager,
     audit_total: int,
     latest_ts: str,
+    node_registry: NodeRegistry | None = None,
+    node_worker: NodeWorker | None = None,
 ) -> str:
     j_top = db.recent_jobs(3)
     w_top = db.recent_workflow_runs(3)
+    fleet = (
+        [
+            (
+                n["name"],
+                n["online"],
+                n["effective_mode"],
+                n["max_mode"],
+                n["node_safety_mode"],
+                n["tool_count"],
+            )
+            for n in node_registry.fleet_snapshot()
+        ]
+        if node_registry is not None
+        else []
+    )
+    link_connected = bool(node_worker.connected) if node_worker is not None else None
     blob = json.dumps(
         {
             "mode": db.get_safety_mode(),
@@ -304,6 +328,8 @@ def _compute_state_sig(
             "at": audit_total,
             "lts": latest_ts,
             "pr": len(db.list_path_rules()),
+            "fleet": fleet,
+            "link": link_connected,
         },
         sort_keys=True,
     )
@@ -319,6 +345,7 @@ async def handle_console_action(
     workflow_manager: workflows.WorkflowManager,
     snapshots: SnapshotStore | None = None,
     record_audit_fn: Callable[[dict[str, Any]], None] | None = None,
+    node_registry: NodeRegistry | None = None,
     lang: str = "zh",
 ) -> tuple[str, str]:
     zh = lang != "en"
@@ -484,6 +511,100 @@ async def handle_console_action(
             return f"{lbl}: {raw_path}", ""
         return "", f"{'未找到规则' if zh else 'Rule not found'}: {raw_path}"
 
+    if action == "set_node_mode":
+        node_name = str(get_f("node_name") or "").strip()
+        hub_mode = str(get_f("hub_mode") or "").strip().lower()
+        if not node_name or hub_mode not in HUB_NODE_MODES:
+            return "", "节点名或档位无效。" if zh else "Invalid node name or mode."
+        updated = await anyio.to_thread.run_sync(db.set_hub_node_mode, node_name, hub_mode)
+        if updated is None:
+            return "", f"{'未知节点' if zh else 'Unknown node'}: {node_name}"
+        if record_audit_fn is not None:
+            await anyio.to_thread.run_sync(
+                record_audit_fn,
+                {
+                    "ts": now_iso(),
+                    "tool": "console.node_mode_set",
+                    "args": {"node": node_name, "hub_mode": hub_mode},
+                    "ok": True,
+                    "duration_ms": 0.0,
+                },
+            )
+        lbl = "已切换节点 Hub 档位" if zh else "Updated node Hub mode"
+        return f"{lbl}: {node_name} -> {hub_mode}", ""
+
+    if action == "unlock_node_lease":
+        node_name = str(get_f("node_name") or "").strip()
+        lease_mode = str(get_f("lease_mode") or "normal").strip().lower()
+        try:
+            ttl = max(60, min(86400, int(str(get_f("ttl_seconds") or "900"))))
+        except ValueError:
+            ttl = 900
+        if not node_name or lease_mode not in HUB_LEASE_MODES:
+            return "", "节点名或解锁档位无效。" if zh else "Invalid node name or lease mode."
+        updated = await anyio.to_thread.run_sync(
+            lambda: db.set_hub_node_lease(node_name, lease_mode=lease_mode, ttl_seconds=ttl)
+        )
+        if updated is None:
+            return "", f"{'未知节点' if zh else 'Unknown node'}: {node_name}"
+        if record_audit_fn is not None:
+            await anyio.to_thread.run_sync(
+                record_audit_fn,
+                {
+                    "ts": now_iso(),
+                    "tool": "console.node_lease_unlock",
+                    "args": {"node": node_name, "lease_mode": lease_mode, "ttl_seconds": ttl},
+                    "ok": True,
+                    "duration_ms": 0.0,
+                },
+            )
+        mins = max(1, round(ttl / 60))
+        msg = (
+            f"已临时解锁节点 {node_name} ({lease_mode}，{mins} 分钟后自动恢复默认档位)"
+            if zh
+            else f"Temporarily unlocked {node_name} ({lease_mode} for {mins}m)"
+        )
+        return msg, ""
+
+    if action == "clear_node_lease":
+        node_name = str(get_f("node_name") or "").strip()
+        cleared = await anyio.to_thread.run_sync(db.clear_hub_node_lease, node_name)
+        if not cleared:
+            return "", f"{'未知节点' if zh else 'Unknown node'}: {node_name}"
+        if record_audit_fn is not None:
+            await anyio.to_thread.run_sync(
+                record_audit_fn,
+                {
+                    "ts": now_iso(),
+                    "tool": "console.node_lease_clear",
+                    "args": {"node": node_name},
+                    "ok": True,
+                    "duration_ms": 0.0,
+                },
+            )
+        msg = f"已立即收回节点 {node_name} 临时解锁租约" if zh else f"Revoked lease on {node_name}"
+        return msg, ""
+
+    if action == "delete_node":
+        node_name = str(get_f("node_name") or "").strip()
+        deleted = await anyio.to_thread.run_sync(db.delete_hub_node, node_name)
+        if node_registry is not None and node_name:
+            await node_registry.disconnect_node(node_name)
+        if not deleted:
+            return "", f"{'未知节点' if zh else 'Unknown node'}: {node_name}"
+        if record_audit_fn is not None:
+            await anyio.to_thread.run_sync(
+                record_audit_fn,
+                {
+                    "ts": now_iso(),
+                    "tool": "console.node_delete",
+                    "args": {"node": node_name},
+                    "ok": True,
+                    "duration_ms": 0.0,
+                },
+            )
+        return f"{'已移除节点' if zh else 'Removed node'}: {node_name}", ""
+
     return "", f"{'未知操作' if zh else 'Unknown console action'}: {action}"
 
 
@@ -501,6 +622,8 @@ def register_console_routes(
     project_audit_fn: Callable[..., list[dict[str, Any]]],
     record_audit_fn: Callable[[dict[str, Any]], None] | None = None,
     list_tools_fn: Callable[[], Awaitable[list[Any]]],
+    node_registry: NodeRegistry | None = None,
+    node_worker: NodeWorker | None = None,
 ) -> None:
     """Register `/<pathSecret>/audit` HTML, static assets, diff, check-path, and delta state API."""
     fallback_key = secrets.token_bytes(32)
@@ -624,6 +747,7 @@ def register_console_routes(
                 workflow_manager=workflow_manager,
                 snapshots=snapshots,
                 record_audit_fn=record_audit_fn,
+                node_registry=node_registry,
                 lang=lang,
             )
             if view := str(form.get("view") or "").strip():
@@ -660,6 +784,8 @@ def register_console_routes(
                 auth_on=(provider is not None),
                 snapshots=snapshots,
                 audit_limit=audit_limit,
+                node_registry=node_registry,
+                node_worker=node_worker,
             )
         )
         registered = await list_tools_fn()
@@ -680,6 +806,8 @@ def register_console_routes(
                 mounts=mounts,
                 audit_total=int(snapshot["audit_total"]),
                 latest_ts=latest_ts,
+                node_registry=node_registry,
+                node_worker=node_worker,
             )
         )
         html = render_audit_dashboard(
@@ -705,7 +833,12 @@ def register_console_routes(
             recent, total = read_audit_fn(paths.audit_dir(), day, 1)
             latest_ts = str(recent[0].get("ts") or "") if recent else ""
             sig = _compute_state_sig(
-                db=db, mounts=mounts, audit_total=total, latest_ts=latest_ts
+                db=db,
+                mounts=mounts,
+                audit_total=total,
+                latest_ts=latest_ts,
+                node_registry=node_registry,
+                node_worker=node_worker,
             )
             return {
                 "ok": True,
