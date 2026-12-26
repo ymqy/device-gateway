@@ -7,12 +7,15 @@ import contextlib
 import copy
 import json
 import os
+import platform
+import re
 import secrets
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import click
 import httpx2 as httpx
@@ -24,12 +27,47 @@ from .. import __version__
 from ..auth import read_auth_file, write_auth_file
 from ..core import config as paths
 from ..core.config import ConfigError, config_json_schema, default_init_config, load_config
-from ..core.db import SAFETY_MODES, GatewayDB
+from ..core.db import HUB_LEASE_MODES, HUB_NODE_MODES, SAFETY_MODES, GatewayDB
 from ..core.utils import atomic_write
 from ..guard.snapshots import SnapshotStore
 from ..orchestration.adapters import scan_profiles, template_binary
 from ..server import auth_enabled, build_asgi_app
 from . import service
+
+_TTL_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def _parse_ttl_seconds(raw: str) -> int:
+    val = str(raw).strip().lower()
+    if not val:
+        raise click.BadParameter("duration must not be empty")
+    m = re.fullmatch(r"(\d+)\s*([smhd]?)", val)
+    if not m:
+        raise click.BadParameter(f"invalid duration {raw!r} (examples: 900, 15m, 1h)")
+    return int(m.group(1)) * _TTL_UNITS[m.group(2) or "s"]
+
+
+def _parse_hub_target(raw_target: str, explicit_secret: str | None) -> tuple[str, str]:
+    clean = raw_target.strip().rstrip("/")
+    parsed = urlparse(clean if "://" in clean else f"https://{clean}")
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise click.ClickException(f"Invalid Hub URL {raw_target!r} (expected http(s)://host[/<pathSecret>]).")
+    base_url = f"{parsed.scheme}://{parsed.netloc}"
+    segs = [s for s in parsed.path.split("/") if s]
+    if explicit_secret and explicit_secret.strip():
+        return base_url, explicit_secret.strip()
+    if segs:
+        return base_url, segs[0]
+    raise click.ClickException(
+        "Hub pathSecret missing: pass `https://<hub-domain>/<pathSecret>` "
+        "or `--path-secret <secret>`."
+    )
+
+
+def _default_local_node_name() -> str:
+    host = platform.node().split(".", 1)[0].strip().lower()
+    clean = re.sub(r"[^a-z0-9_-]+", "-", host).strip("-_")
+    return clean[:64] if clean else "node"
 
 
 def _pbcopy(text: str) -> bool:
@@ -145,7 +183,9 @@ def _has_remote_public_url(cfg: Any) -> bool:
 def _should_manage_tunnel(explicit: bool | None, *, cfg: Any | None = None) -> bool:
     if explicit is not None:
         return explicit
-    if service.tunnel_plist_path().is_file():
+    if cfg is not None and getattr(cfg, "hub", None) is not None:
+        return False
+    if service.tunnel_service_file_path().is_file():
         return True
     if cfg is not None and _has_remote_public_url(cfg):
         return (
@@ -218,9 +258,16 @@ def up(port: int | None, tunnel: bool | None) -> None:
         )
     cfg = load_config()
     with_tunnel = _should_manage_tunnel(tunnel, cfg=cfg)
+    retired_tunnel = False
     try:
-        plist = service.install(port=port)
-        tunnel_plist = service.install_tunnel() if with_tunnel else None
+        if (
+            cfg.hub is not None
+            and tunnel is None
+            and service.tunnel_service_file_path().is_file()
+        ):
+            retired_tunnel = service.uninstall_tunnel_only()
+        svc_file = service.install(port=port)
+        tunnel_svc = service.install_tunnel() if with_tunnel else None
     except service.ServiceError as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -231,10 +278,18 @@ def up(port: int | None, tunnel: bool | None) -> None:
         if port and not cfg.publicBaseUrl
         else cfg.resolved_public_base_url()
     )
-    click.echo(f"app:      {service.app_bundle_path()}")
-    click.echo(f"gateway:  {plist} (KeepAlive)")
-    if tunnel_plist is not None:
-        click.echo(f"tunnel:   {tunnel_plist} (KeepAlive)")
+    if sys.platform == "darwin":
+        click.echo(f"app:      {service.app_bundle_path()}")
+    click.echo(f"gateway:  {svc_file} (KeepAlive)")
+    if tunnel_svc is not None:
+        click.echo(f"tunnel:   {tunnel_svc} (KeepAlive)")
+    elif retired_tunnel:
+        click.echo("tunnel:   retired local tunnel daemon (joined Hub outbound mode)")
+    if cfg.hub is not None:
+        click.echo(
+            f"hub:      {cfg.hub.url}/{cfg.hub.pathSecret}/nodes/{cfg.hub.nodeName}/mcp"
+            f"  [maxMode={cfg.hub.maxMode}]"
+        )
     click.echo(f"endpoint: {pub_base}/{cfg.pathSecret}/mcp")
     click.echo(f"console:  {local_base}/{cfg.pathSecret}/audit  (run `dg open` for instant login)")
     click.echo(f"logs:     {service.logs_dir()}")
@@ -291,11 +346,13 @@ def uninstall(remove_app: bool, tunnel: bool | None) -> None:
         removed = service.uninstall(remove_app=remove_app, include_tunnel=inc_tn)
     except service.ServiceError as exc:
         raise click.ClickException(str(exc)) from exc
-    click.echo("unloaded: launchctl bootout issued" if removed else "nothing loaded to remove")
-    click.echo(f"plist:   {service.plist_path()} {'removed' if removed else 'not present'}")
+    click.echo("unloaded: service disabled" if removed else "nothing loaded to remove")
+    click.echo(
+        f"service: {service.service_file_path()} {'removed' if removed else 'not present'}"
+    )
     if inc_tn:
-        click.echo(f"tunnel:  {service.tunnel_plist_path()} removed if present")
-    if remove_app:
+        click.echo(f"tunnel:  {service.tunnel_service_file_path()} removed if present")
+    if remove_app and sys.platform == "darwin":
         click.echo(f"app:     {service.app_bundle_path()} removed if present")
 
 
@@ -472,9 +529,25 @@ def status(timeout: float, check_public: bool, as_json: bool) -> None:
     tn_label = (
         "running"
         if tn["running"]
-        else ("installed (stopped)" if tn["installed"] else "not installed")
+        else (
+            "not needed (joined Hub)"
+            if cfg.hub is not None
+            else ("installed (stopped)" if tn["installed"] else "not installed")
+        )
     )
     click.echo(f"tunnel:  {tn_label}")
+    if hub_link := info.get("hubLink"):
+        l_state = "CONNECTED" if hub_link.get("connected") else "RECONNECTING"
+        click.echo(
+            f"hub:     {l_state} -> {hub_link.get('hubUrl')}"
+            f" (node={hub_link.get('nodeName')}, maxMode={hub_link.get('maxMode')})"
+        )
+    if hub_nodes := info.get("hubNodes"):
+        on_list = [str(n["name"]) for n in hub_nodes if n.get("online")]
+        all_list = [str(n["name"]) for n in hub_nodes]
+        click.echo(
+            f"nodes:   {len(on_list)}/{len(all_list)} online ({', '.join(all_list)})"
+        )
     if public_probe is not None:
         err_or_code = public_probe.get("error") or public_probe.get("code")
         p_state = "OK" if public_probe.get("ok") else f"UNREACHABLE ({err_or_code})"
@@ -619,9 +692,16 @@ def doctor(grant: bool, open_pane: str | None) -> None:
     if cfg is not None:
         if cfg.policy.rewriteRmToTrash:
             t = shutil.which("trash") or (
-                "/usr/bin/trash" if os.path.isfile("/usr/bin/trash") else None
+                "/usr/bin/trash"
+                if (not service.is_linux() and os.path.isfile("/usr/bin/trash"))
+                else None
             )
-            report("OK" if t else "FAIL", "trash", t or "missing on PATH")
+            if t:
+                report("OK", "trash", t)
+            elif service.is_linux():
+                report("OK", "trash", f"snapshot trash vault ({paths.snapshot_trash_dir()})")
+            else:
+                report("FAIL", "trash", "missing on PATH")
         for prefix, m in cfg.mounts.items():
             if not m.enabled:
                 report("OK", f"mount.{prefix}", "disabled")
@@ -833,6 +913,353 @@ def undo(snapshot_id: str, target_path: str, list_only: bool, show_diff: bool) -
         click.echo(f"{res['action']}: {res['path']} ({res['snapshot_id']})")
     finally:
         db.close()
+
+
+@main.command()
+@click.argument("hub_target")
+@click.option(
+    "--name",
+    "node_name",
+    default=None,
+    help="Node identifier registered on Hub (defaults to deviceName or hostname).",
+)
+@click.option(
+    "--token",
+    "enroll_token",
+    default=None,
+    help="One-time `dg node token` enrollment code.",
+)
+@click.option("--token-stdin", is_flag=True, help="Read one-time enrollment code from stdin.")
+@click.option(
+    "--path-secret",
+    default=None,
+    help="Hub pathSecret (optional when included in HUB_TARGET URL path).",
+)
+@click.option(
+    "--max-mode",
+    type=click.Choice(["normal", "read_only", "paused"]),
+    default="normal",
+    show_default=True,
+    help="Local permission ceiling enforced by this node (Hub cannot override).",
+)
+@click.option("--dev", is_flag=True, help="Use ./.dev as DG_HOME (repo-local).")
+def join(
+    hub_target: str,
+    node_name: str | None,
+    enroll_token: str | None,
+    token_stdin: bool,
+    path_secret: str | None,
+    max_mode: str,
+    dev: bool,
+) -> None:
+    """Enroll this machine into a unified-domain Hub (`config.jsonc` only; run `dg up` next)."""
+    if dev and not os.environ.get("DG_HOME"):
+        os.environ["DG_HOME"] = str(Path.cwd() / ".dev")
+    if enroll_token and token_stdin:
+        raise click.ClickException("Use either --token or --token-stdin, not both.")
+
+    hub_base_url, hub_secret = _parse_hub_target(hub_target, path_secret)
+
+    if not paths.config_file().is_file() or not paths.auth_file().is_file():
+        _init_home()
+    else:
+        paths.ensure_dirs()
+
+    cfg_file = paths.config_file()
+    raw_obj: dict[str, Any] = {}
+    if cfg_file.is_file():
+        loaded = json5.loads(cfg_file.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            raw_obj = dict(loaded)
+
+    resolved_name = (
+        (node_name or "").strip()
+        or str(raw_obj.get("deviceName") or "").strip()
+        or _default_local_node_name()
+    )
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", resolved_name):
+        raise click.ClickException(
+            f"Invalid node name {resolved_name!r}; expected [A-Za-z0-9][A-Za-z0-9_-]*."
+        )
+
+    code = enroll_token or ""
+    if token_stdin:
+        code = sys.stdin.readline().strip()
+    elif not code and sys.stdin.isatty():
+        code = click.prompt("Hub enrollment code (`dg node token`)", hide_input=True).strip()
+    if not code:
+        raise click.ClickException(
+            "Enrollment code is required (`--token <code>` or `--token-stdin`)."
+        )
+
+    enroll_url = f"{hub_base_url}/{hub_secret}/nodes/enroll"
+    req_body = {
+        "code": code,
+        "node_name": resolved_name,
+        "meta": {
+            "platform": "macOS" if platform.system() == "Darwin" else platform.system(),
+            "arch": platform.machine(),
+            "version": __version__,
+            "max_mode": max_mode,
+        },
+    }
+    try:
+        resp = httpx.post(enroll_url, json=req_body, timeout=15.0)
+    except Exception as exc:
+        raise click.ClickException(
+            f"Failed to reach Hub at {hub_base_url}: {type(exc).__name__}: {exc}"
+        ) from exc
+
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise click.ClickException(
+            f"Hub returned HTTP {resp.status_code} (non-JSON); check Hub URL and pathSecret."
+        ) from exc
+
+    if resp.status_code != 200 or not isinstance(data, dict) or not data.get("ok"):
+        err_msg = data.get("error") if isinstance(data, dict) else None
+        raise click.ClickException(
+            str(err_msg or f"Hub enrollment failed (HTTP {resp.status_code}).")
+        )
+
+    node_token = str(data.get("node_token") or "")
+    hub_mode = str(data.get("hub_mode") or "read_only")
+    if len(node_token) < 16:
+        raise click.ClickException("Hub returned an invalid node token.")
+
+    if not str(raw_obj.get("deviceName") or "").strip():
+        raw_obj["deviceName"] = resolved_name
+    raw_obj["hub"] = {
+        "url": hub_base_url,
+        "pathSecret": hub_secret,
+        "nodeName": resolved_name,
+        "nodeToken": node_token,
+        "maxMode": max_mode,
+    }
+    atomic_write(cfg_file, json.dumps(raw_obj, indent=2) + "\n", mode=0o600)
+
+    click.echo(
+        f"enrolled: {resolved_name} -> {hub_base_url} "
+        f"(hubMode={hub_mode}, maxMode={max_mode})"
+    )
+    click.echo(f"config:   updated {cfg_file} (0600)")
+    click.echo(f"isolated: {hub_base_url}/{hub_secret}/nodes/{resolved_name}/mcp")
+    click.echo("done. Start or apply the outbound worker link with `dg up`.")
+
+
+@main.command()
+def leave() -> None:
+    """Disconnect this machine's config from a Hub (`hub` block removed from `config.jsonc`)."""
+    cfg_file = paths.config_file()
+    if not cfg_file.is_file():
+        click.echo(f"config not found: {cfg_file}")
+        return
+    loaded = json5.loads(cfg_file.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict) or "hub" not in loaded:
+        click.echo("this gateway is not joined to a Hub.")
+        return
+    raw_obj = dict(loaded)
+    prev = raw_obj.pop("hub", None)
+    atomic_write(cfg_file, json.dumps(raw_obj, indent=2) + "\n", mode=0o600)
+    prev_url = prev.get("url") if isinstance(prev, dict) else "Hub"
+    click.echo(f"left Hub ({prev_url}); updated {cfg_file}. Run `dg restart` to apply.")
+
+
+@main.group("node")
+def node_group() -> None:
+    """Manage fleet worker nodes, enrollment tokens, Hub modes, and time-bounded unlock leases."""
+
+
+@node_group.command("list")
+@click.option("--json", "as_json", is_flag=True, help="Emit machine-readable JSON.")
+def node_list(as_json: bool) -> None:
+    """List enrolled worker nodes, online status, Hub mode, leases, and isolated endpoints."""
+    cfg = load_config()
+    paths.ensure_dirs()
+    live_by_name: dict[str, dict[str, Any]] = {}
+    local_base = f"http://{cfg.host}:{cfg.port}"
+    with contextlib.suppress(Exception):
+        st = httpx.get(f"{local_base}/{cfg.pathSecret}/status", timeout=2.0).json()
+        if isinstance(st, dict) and isinstance(st.get("hubNodes"), list):
+            for item in st["hubNodes"]:
+                if isinstance(item, dict) and item.get("name"):
+                    live_by_name[str(item["name"])] = item
+
+    db = GatewayDB(paths.gateway_db())
+    try:
+        rows = db.list_hub_nodes()
+    finally:
+        db.close()
+
+    merged: list[dict[str, Any]] = []
+    pub = cfg.resolved_public_base_url()
+    for r in rows:
+        name = str(r["name"])
+        live = live_by_name.get(name, {})
+        meta = r.get("meta") if isinstance(r.get("meta"), dict) else {}
+        entry = {
+            **r,
+            "online": bool(live.get("online", False)),
+            "max_mode": str(live.get("max_mode") or meta.get("max_mode") or "normal"),
+            "tool_count": int(live.get("tool_count") or meta.get("tool_count") or 0),
+            "endpoint": f"{pub}/{cfg.pathSecret}/nodes/{name}/mcp",
+        }
+        merged.append(entry)
+
+    if as_json:
+        click.echo(json.dumps(merged, indent=2))
+        return
+
+    if not merged:
+        click.echo("no worker nodes enrolled yet (issue one with `dg node token --name <node>`).")
+        return
+
+    for item in merged:
+        st_lbl = "ONLINE " if item["online"] else "offline"
+        mode_lbl = str(item["effective_mode"])
+        if item.get("lease_active"):
+            rem = int(item.get("lease_remaining_seconds") or 0)
+            mode_lbl = f"{mode_lbl} (lease {rem}s, base={item['hub_mode']})"
+        click.echo(
+            f"{item['name']:<16} {st_lbl}  hub={mode_lbl:<26} "
+            f"nodeMax={item['max_mode']:<10} tools={item['tool_count']:<3} "
+            f"{item['endpoint']}"
+        )
+
+
+@node_group.command("token")
+@click.option(
+    "--name",
+    "node_name",
+    required=True,
+    help="Node name to authorize (`[A-Za-z0-9_-]+`).",
+)
+@click.option(
+    "--mode",
+    "hub_mode",
+    type=click.Choice(sorted(HUB_NODE_MODES)),
+    default="read_only",
+    show_default=True,
+    help="Initial Hub access mode assigned to this node upon enrollment.",
+)
+@click.option(
+    "--ttl",
+    default="5m",
+    show_default=True,
+    help="Enrollment code lifetime (e.g. `300`, `5m`, `1h`).",
+)
+@click.option("--copy", "copy_clip", is_flag=True, help="Copy enrollment code to clipboard.")
+def node_token(node_name: str, hub_mode: str, ttl: str, copy_clip: bool) -> None:
+    """Issue a single-use enrollment token for `dg join` on a worker machine."""
+    ttl_sec = _parse_ttl_seconds(ttl)
+    cfg = load_config()
+    paths.ensure_dirs()
+    db = GatewayDB(paths.gateway_db())
+    try:
+        try:
+            issued = db.issue_node_enrollment(
+                node_name, hub_mode=hub_mode, ttl_seconds=ttl_sec
+            )
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+    finally:
+        db.close()
+
+    code = str(issued["code"])
+    copied = " [copied to clipboard]" if (copy_clip and _pbcopy(code)) else ""
+    hub_target = f"{cfg.resolved_public_base_url()}/{cfg.pathSecret}"
+    click.echo(
+        f"enrollment code: {code}{copied}  "
+        f"(node={issued['node_name']}, mode={hub_mode}, expires in {issued['ttl_seconds']}s)"
+    )
+    click.echo(f"run on worker:   dg join {hub_target} --name {issued['node_name']} --token {code}")
+
+
+@node_group.command("mode")
+@click.argument("node_name")
+@click.argument("hub_mode", type=click.Choice(sorted(HUB_NODE_MODES)))
+def node_mode(node_name: str, hub_mode: str) -> None:
+    """Set a node's persistent Hub mode (`locked`, `read_only`, `normal`)."""
+    paths.ensure_dirs()
+    db = GatewayDB(paths.gateway_db())
+    try:
+        updated = db.set_hub_node_mode(node_name, hub_mode)
+    finally:
+        db.close()
+    if updated is None:
+        raise click.ClickException(f"Unknown node {node_name!r}.")
+    click.echo(f"node {node_name}: hub_mode={updated['hub_mode']} (effective immediately)")
+
+
+@node_group.command("unlock")
+@click.argument("node_name")
+@click.option(
+    "--ttl",
+    default="15m",
+    show_default=True,
+    help="Temporary lease duration (e.g. `15m`, `1h`, `900`).",
+)
+@click.option(
+    "--mode",
+    "lease_mode",
+    type=click.Choice(sorted(HUB_LEASE_MODES)),
+    default="normal",
+    show_default=True,
+    help="Temporary unlocked mode during lease.",
+)
+@click.option("--revoke", is_flag=True, help="Immediately revoke an active lease.")
+def node_unlock(node_name: str, ttl: str, lease_mode: str, revoke: bool) -> None:
+    """Grant (or `--revoke`) a time-bounded unlock lease on a `locked` / `read_only` node."""
+    paths.ensure_dirs()
+    db = GatewayDB(paths.gateway_db())
+    try:
+        if revoke:
+            if not db.clear_hub_node_lease(node_name):
+                raise click.ClickException(f"Unknown node {node_name!r}.")
+            base_m = db.effective_hub_node_mode(node_name) or "locked"
+            click.echo(f"node {node_name}: lease revoked (reverted to {base_m})")
+            return
+        ttl_sec = _parse_ttl_seconds(ttl)
+        updated = db.set_hub_node_lease(node_name, lease_mode=lease_mode, ttl_seconds=ttl_sec)
+    finally:
+        db.close()
+    if updated is None:
+        raise click.ClickException(f"Unknown node {node_name!r}.")
+    click.echo(
+        f"node {node_name}: unlocked as {lease_mode} for {updated['lease_remaining_seconds']}s "
+        f"(auto-reverts to {updated['hub_mode']})"
+    )
+
+
+@node_group.command("lock")
+@click.argument("node_name")
+def node_lock(node_name: str) -> None:
+    """Immediately lock a node on the Hub and clear any active lease."""
+    paths.ensure_dirs()
+    db = GatewayDB(paths.gateway_db())
+    try:
+        updated = db.set_hub_node_mode(node_name, "locked")
+    finally:
+        db.close()
+    if updated is None:
+        raise click.ClickException(f"Unknown node {node_name!r}.")
+    click.echo(f"node {node_name}: locked (effective immediately)")
+
+
+@node_group.command("remove")
+@click.argument("node_name")
+def node_remove(node_name: str) -> None:
+    """Remove an enrolled worker node from the Hub registry."""
+    paths.ensure_dirs()
+    db = GatewayDB(paths.gateway_db())
+    try:
+        deleted = db.delete_hub_node(node_name)
+    finally:
+        db.close()
+    if not deleted:
+        raise click.ClickException(f"Unknown node {node_name!r}.")
+    click.echo(f"removed node: {node_name}")
 
 
 if __name__ == "__main__":

@@ -25,7 +25,13 @@ TUNNEL_LABEL = "io.local.dg-tunnel"
 APP_NAME = "DeviceGateway"
 PLIST_NAME = f"{LABEL}.plist"
 TUNNEL_PLIST_NAME = f"{TUNNEL_LABEL}.plist"
+SYSTEMD_UNIT = "device-gateway.service"
+SYSTEMD_TUNNEL_UNIT = "dg-tunnel.service"
 THROTTLE_INTERVAL = 10
+
+
+def is_linux() -> bool:
+    return sys.platform.startswith("linux")
 
 PRIVACY_PANES: dict[str, str] = {
     "accessibility": (
@@ -169,6 +175,28 @@ def plist_path() -> Path:
 
 def tunnel_plist_path() -> Path:
     return Path.home() / "Library" / "LaunchAgents" / TUNNEL_PLIST_NAME
+
+
+def systemd_user_dir() -> Path:
+    if xdg := os.environ.get("XDG_CONFIG_HOME"):
+        return Path(xdg).expanduser() / "systemd" / "user"
+    return Path.home() / ".config" / "systemd" / "user"
+
+
+def systemd_unit_path() -> Path:
+    return systemd_user_dir() / SYSTEMD_UNIT
+
+
+def systemd_tunnel_unit_path() -> Path:
+    return systemd_user_dir() / SYSTEMD_TUNNEL_UNIT
+
+
+def service_file_path() -> Path:
+    return systemd_unit_path() if is_linux() else plist_path()
+
+
+def tunnel_service_file_path() -> Path:
+    return systemd_tunnel_unit_path() if is_linux() else tunnel_plist_path()
 
 
 def app_bundle_path() -> Path:
@@ -581,6 +609,101 @@ def render_tunnel_plist_xml(
     )
 
 
+def render_systemd_unit(port: int | None = None) -> str:
+    workdir = repo_root() if (repo_root() / "pyproject.toml").is_file() else Path.home()
+    dg_bin = dg_path()
+    port_arg = f" --port {int(port)}" if port is not None else ""
+    path_env = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    ldir = logs_dir()
+    return (
+        "[Unit]\n"
+        "Description=DeviceGateway MCP Service\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"WorkingDirectory={workdir}\n"
+        f'ExecStart="{dg_bin}" serve{port_arg}\n'
+        "Restart=always\n"
+        "RestartSec=5\n"
+        f'Environment="HOME={Path.home()}"\n'
+        f'Environment="DG_HOME={config.dg_home()}"\n'
+        f'Environment="PATH={path_env}"\n'
+        f"StandardOutput=append:{ldir / 'dg-server.out.log'}\n"
+        f"StandardError=append:{ldir / 'dg-server.err.log'}\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def render_tunnel_systemd_unit(
+    *,
+    cf_bin: str | None = None,
+    cfg_yml: Path | None = None,
+    token_file: Path | None = None,
+    token: str | None = None,
+) -> str:
+    resolved_cf = cf_bin or cloudflared_path()
+    if not resolved_cf:
+        raise ServiceError("`cloudflared` not found on PATH.")
+    resolved_cfg = cfg_yml or tunnel_config_path()
+    resolved_tok_file = token_file if token_file is not None else resolve_tunnel_token_file()
+    resolved_tok = token if token is not None else resolve_tunnel_token()
+    if not resolved_cfg.is_file() and resolved_tok_file is None and not resolved_tok:
+        raise ServiceError(
+            f"tunnel config missing at {resolved_cfg} (and no *.token / TUNNEL_TOKEN found)."
+        )
+    cfg_arg = f' --config "{resolved_cfg}"' if resolved_cfg.is_file() else ""
+    path_env = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    env_lines = [
+        f'Environment="HOME={Path.home()}"',
+        f'Environment="PATH={path_env}"',
+    ]
+    if resolved_tok_file is not None:
+        env_lines.append(f'Environment="TUNNEL_TOKEN_FILE={resolved_tok_file}"')
+    elif resolved_tok:
+        env_lines.append(f'Environment="TUNNEL_TOKEN={resolved_tok}"')
+    ldir = logs_dir()
+    return (
+        "[Unit]\n"
+        "Description=DeviceGateway Cloudflare Tunnel\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f'ExecStart="{resolved_cf}" tunnel{cfg_arg} run\n'
+        "Restart=always\n"
+        "RestartSec=5\n"
+        + "\n".join(env_lines)
+        + "\n"
+        f"StandardOutput=append:{ldir / 'dg-tunnel.out.log'}\n"
+        f"StandardError=append:{ldir / 'dg-tunnel.err.log'}\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def _systemctl_user(*args: str) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(  # noqa: S603
+            ["systemctl", "--user", *args],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise ServiceError("systemctl not found on this Linux host") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ServiceError(f"systemctl --user {' '.join(args)} timed out") from exc
+
+
+def _systemd_unit_for_label(label: str) -> str:
+    if label in (TUNNEL_LABEL, SYSTEMD_TUNNEL_UNIT):
+        return SYSTEMD_TUNNEL_UNIT
+    return SYSTEMD_UNIT
+
+
 def _domain() -> str:
     return f"gui/{os.getuid()}"
 
@@ -597,9 +720,31 @@ def _launchctl(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 def is_service_loaded(label: str = LABEL) -> bool:
+    if is_linux():
+        unit = _systemd_unit_for_label(label)
+        with contextlib.suppress(ServiceError):
+            return _systemctl_user("is-active", "--quiet", unit).returncode == 0
+        return False
     with contextlib.suppress(ServiceError):
         return _launchctl("print", f"{_domain()}/{label}").returncode == 0
     return False
+
+
+def _install_systemd_unit(unit_name: str, unit_path: Path, content: str) -> Path:
+    config.ensure_dirs()
+    logs_dir().mkdir(parents=True, exist_ok=True)
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(unit_path, content, mode=0o644)
+    reload_res = _systemctl_user("daemon-reload")
+    if reload_res.returncode != 0:
+        detail = (reload_res.stderr or reload_res.stdout).strip()
+        raise ServiceError(f"systemctl --user daemon-reload failed: {detail}")
+    en_res = _systemctl_user("enable", "--now", unit_name)
+    if en_res.returncode != 0:
+        detail = (en_res.stderr or en_res.stdout).strip()
+        raise ServiceError(f"systemctl --user enable --now {unit_name} failed: {detail}")
+    _systemctl_user("restart", unit_name)
+    return unit_path
 
 
 def _bootstrap_plist(label: str, plist: Path, xml_bytes: bytes) -> Path:
@@ -625,15 +770,26 @@ def _bootstrap_plist(label: str, plist: Path, xml_bytes: bytes) -> Path:
 
 def install(port: int | None = None) -> Path:
     _ = dg_path()
+    if is_linux():
+        return _install_systemd_unit(SYSTEMD_UNIT, systemd_unit_path(), render_systemd_unit(port))
     ensure_app_bundle()
     return _bootstrap_plist(LABEL, plist_path(), render_plist_xml(port))
 
 
 def install_tunnel() -> Path:
+    if is_linux():
+        return _install_systemd_unit(
+            SYSTEMD_TUNNEL_UNIT, systemd_tunnel_unit_path(), render_tunnel_systemd_unit()
+        )
     return _bootstrap_plist(TUNNEL_LABEL, tunnel_plist_path(), render_tunnel_plist_xml())
 
 
 def stop(*, include_tunnel: bool = False) -> dict[str, bool]:
+    if is_linux():
+        out = {LABEL: _systemctl_user("stop", SYSTEMD_UNIT).returncode == 0}
+        if include_tunnel:
+            out[TUNNEL_LABEL] = _systemctl_user("stop", SYSTEMD_TUNNEL_UNIT).returncode == 0
+        return out
     out = {LABEL: _launchctl("bootout", f"{_domain()}/{LABEL}").returncode == 0}
     if include_tunnel:
         out[TUNNEL_LABEL] = _launchctl("bootout", f"{_domain()}/{TUNNEL_LABEL}").returncode == 0
@@ -641,6 +797,23 @@ def stop(*, include_tunnel: bool = False) -> dict[str, bool]:
 
 
 def restart(*, include_tunnel: bool = False) -> list[str]:
+    if is_linux():
+        restarted_units: list[str] = []
+        units: list[tuple[str, Path]] = [(SYSTEMD_UNIT, systemd_unit_path())]
+        if include_tunnel:
+            units.append((SYSTEMD_TUNNEL_UNIT, systemd_tunnel_unit_path()))
+        for unit_name, unit_file in units:
+            if not unit_file.is_file():
+                raise ServiceError(
+                    f"{unit_name} is not installed ({unit_file}); run `dg up` first."
+                )
+            rs = _systemctl_user("restart", unit_name)
+            if rs.returncode != 0:
+                detail = (rs.stderr or rs.stdout).strip()
+                raise ServiceError(f"systemctl --user restart {unit_name} failed: {detail}")
+            restarted_units.append(unit_name)
+        return restarted_units
+
     restarted: list[str] = []
     targets: list[tuple[str, Path]] = [(LABEL, plist_path())]
     if include_tunnel:
@@ -662,7 +835,26 @@ def restart(*, include_tunnel: bool = False) -> list[str]:
     return restarted
 
 
+def uninstall_tunnel_only() -> bool:
+    if is_linux():
+        _systemctl_user("disable", "--now", SYSTEMD_TUNNEL_UNIT)
+        removed = _remove_path(systemd_tunnel_unit_path())
+        _systemctl_user("daemon-reload")
+        return removed
+    _launchctl("bootout", f"{_domain()}/{TUNNEL_LABEL}")
+    return _remove_path(tunnel_plist_path())
+
+
 def uninstall(*, remove_app: bool = False, include_tunnel: bool = False) -> bool:
+    if is_linux():
+        _systemctl_user("disable", "--now", SYSTEMD_UNIT)
+        removed = _remove_path(systemd_unit_path())
+        if include_tunnel:
+            _systemctl_user("disable", "--now", SYSTEMD_TUNNEL_UNIT)
+            removed = _remove_path(systemd_tunnel_unit_path()) or removed
+        _systemctl_user("daemon-reload")
+        return removed
+
     _launchctl("bootout", f"{_domain()}/{LABEL}")
     plist = plist_path()
     removed = _remove_path(plist)
@@ -681,11 +873,12 @@ def tunnel_status() -> dict[str, Any]:
     cf = cloudflared_path()
     loaded = is_service_loaded(TUNNEL_LABEL)
     pgrep_running = False
-    if Path("/usr/bin/pgrep").is_file():
+    pgrep = shutil.which("pgrep") or "/usr/bin/pgrep"
+    if Path(pgrep).is_file():
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             pgrep_running = (
                 subprocess.run(  # noqa: S603
-                    ["/usr/bin/pgrep", "-x", "cloudflared"],
+                    [pgrep, "-x", "cloudflared"],
                     capture_output=True,
                     timeout=2,
                     check=False,
@@ -693,13 +886,14 @@ def tunnel_status() -> dict[str, Any]:
                 == 0
             )
     cfg = tunnel_config_path()
+    svc_file = tunnel_service_file_path()
     return {
         "installed": cf is not None,
         "binary": cf,
         "config": str(cfg),
         "configExists": cfg.is_file(),
-        "plist": str(tunnel_plist_path()),
-        "plistExists": tunnel_plist_path().is_file(),
+        "plist": str(svc_file),
+        "plistExists": svc_file.is_file(),
         "loaded": loaded,
         "running": loaded or pgrep_running,
     }

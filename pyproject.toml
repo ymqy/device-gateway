@@ -1,7 +1,7 @@
 [project]
 name = "device-gateway"
-version = "0.2.1"
-description = "Expose a Mac to Gemini (Cloud MCP) as one device = one MCP endpoint."
+version = "0.3.0"
+description = "Expose machines to Gemini (Cloud MCP) via a unified single-domain Hub or standalone endpoint."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -11,6 +11,7 @@ dependencies = [
     "mcp>=2.3,<3.0",
     "pydantic>=2.10",
     "uvicorn>=0.31",
+    "websockets>=13.0",
 ]
 
 [project.scripts]
