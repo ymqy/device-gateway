@@ -160,6 +160,7 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "view_jobs": ("近期作业", "Recent Jobs"),
     "view_workflows": ("近期工作流", "Recent Workflows"),
     "view_permissions": ("目录权限", "Permissions"),
+    "view_security": ("授权与密码", "Tokens & Password"),
     "perm_title": (
         "目录读写权限管理（最长路径优先 · 保存即热生效）",
         "Directory Permissions (Longest-Prefix · Hot Reload)",
@@ -2019,6 +2020,21 @@ def _render_sessions_layer(snapshot: dict[str, Any], day: str, lang: str) -> str
         f"<div data-view-panel='permissions' class='hide'>"
         f"{_render_permissions_section(snapshot, day, lang)}</div>"
     )
+    has_ss = isinstance(snapshot.get("self_service"), dict)
+    grants = snapshot.get("oauth_grants") or []
+    sec_tab_btn = (
+        "<button type='button' role='tab' aria-selected='false' class='tab' "
+        "data-view='security'>"
+        f"{_esc(t(lang, 'view_security'))} ({len(grants)})</button>"
+        if has_ss
+        else ""
+    )
+    sec_html = (
+        f"<div data-view-panel='security' class='hide'>"
+        f"{_render_security_section(snapshot, day, lang)}</div>"
+        if has_ss
+        else ""
+    )
 
     view_tabs = (
         "<div class='view-tabs' role='tablist'>"
@@ -2035,6 +2051,7 @@ def _render_sessions_layer(snapshot: dict[str, Any], day: str, lang: str) -> str
         "<button type='button' role='tab' aria-selected='false' class='tab' "
         "data-view='permissions'>"
         f"{_esc(t(lang, 'view_permissions'))} ({rules_n})</button>"
+        f"{sec_tab_btn}"
         "</div>"
     )
 
@@ -2046,7 +2063,255 @@ def _render_sessions_layer(snapshot: dict[str, Any], day: str, lang: str) -> str
         f"<span class='muted xs'>{_esc(tz_lbl)}</span>"
         "</div>"
         f"{_render_date_nav(day, snapshot['available_days'], lang)}</div>"
-        f"{explorer_html}{audit_html}{jobs_html}{wfs_html}{perms_html}</section>"
+        f"{explorer_html}{audit_html}{jobs_html}{wfs_html}{perms_html}{sec_html}</section>"
+    )
+
+
+def _render_self_service_drawers(snapshot: dict[str, Any], lang: str) -> str:
+    ss = snapshot.get("self_service")
+    if not isinstance(ss, dict):
+        return ""
+    zh = lang != "en"
+    fleet_nodes = snapshot.get("fleet_nodes") or []
+    hub_self = str(ss.get("hub_self_name") or snapshot.get("hub_self_name") or "hub")
+    hub_mcp = str(ss.get("hub_self_mcp_url") or "")
+    root_mcp = str(ss.get("root_mcp_url") or "")
+    tailnet_only = bool(ss.get("tailnet_only"))
+
+    add_sum = (
+        "+ 添加新机器节点 — 一键生成安装与反向接入命令"
+        if zh
+        else "+ Add Machine Node — Generate Install & Join Command"
+    )
+    add_ph = "机器标识，如 gcp-tw、aliyun、mbp-air" if zh else "Node name, e.g. gcp-tw"
+    hm_ro = "Hub 默认: 仅只读 (推荐)" if zh else "Hub Mode: Read-Only"
+    hm_rw = "Hub 默认: 正常读写" if zh else "Hub Mode: Read & Write"
+    hm_lk = "Hub 默认: 锁定 (按需限时解锁)" if zh else "Hub Mode: Locked"
+    mm_rw = "节点本地上限: 允许读写" if zh else "Node Ceiling: Normal"
+    mm_ro = "节点本地上限: 锁死只读" if zh else "Node Ceiling: Read-Only"
+    add_drawer = (
+        "<details id='add-node-drawer' class='drawer-panel'>"
+        f"<summary style='font-weight:600;color:var(--text)'>{_esc(add_sum)}</summary>"
+        "<div class='muted xs' style='margin-top:6px'>"
+        + (
+            "新机器无需公网 IP、无需配子域名、无需装 cloudflared；"
+            "在下方填好机器名点击生成，去目标机器终端粘贴一次即可自动安装并反向连入本 Hub。"
+            if zh
+            else "No public IP, DNS subdomain, or cloudflared needed on worker machines."
+        )
+        + "</div>"
+        "<form id='add-node-form' class='form-row' style='margin-top:10px'>"
+        "<input id='add-node-name' type='text' name='node_name' required "
+        "pattern='[A-Za-z0-9][A-Za-z0-9_-]{0,63}' "
+        f"placeholder='{_esc(add_ph)}' style='min-width:210px'>"
+        "<select name='hub_mode'>"
+        f"<option value='read_only'>{_esc(hm_ro)}</option>"
+        f"<option value='normal'>{_esc(hm_rw)}</option>"
+        f"<option value='locked'>{_esc(hm_lk)}</option>"
+        "</select>"
+        "<select name='max_mode'>"
+        f"<option value='normal'>{_esc(mm_rw)}</option>"
+        f"<option value='read_only'>{_esc(mm_ro)}</option>"
+        "</select>"
+        "<select name='ttl_seconds'>"
+        f"<option value='600'>{'接入码 10 分钟有效' if zh else 'TTL: 10m'}</option>"
+        f"<option value='3600'>{'接入码 1 小时有效' if zh else 'TTL: 1h'}</option>"
+        "</select>"
+        "<button id='add-node-submit' type='submit' class='btn btn-primary'>"
+        f"{'生成接入码与一键命令' if zh else 'Generate Join Command'}</button>"
+        "</form>"
+        "<div id='add-node-out' class='hide' style='margin-top:10px'></div>"
+        "</details>"
+    )
+
+    ep_rows: list[str] = [
+        "<div class='cmd-block'>"
+        f"<span class='pill acc'>{_esc(hub_self)} (Hub)</span>"
+        f"<code>{_esc(hub_mcp)}</code>"
+        f"<button type='button' class='btn btn-sm btn-primary' data-copy='{_esc(hub_mcp)}'>"
+        f"{'复制专属 MCP' if zh else 'Copy MCP URL'}</button></div>"
+    ]
+    for n in fleet_nodes:
+        nname = str(n["name"])
+        nmcp = str(n.get("mcp_url") or "")
+        st_cls = "ok" if n.get("online") else "warn"
+        ep_rows.append(
+            "<div class='cmd-block'>"
+            f"<span class='pill {st_cls}'>{_esc(nname)}</span>"
+            f"<code>{_esc(nmcp)}</code>"
+            f"<button type='button' class='btn btn-sm btn-primary' data-copy='{_esc(nmcp)}'>"
+            f"{'复制专属 MCP' if zh else 'Copy MCP URL'}</button></div>"
+        )
+
+    plane_tip = (
+        "当前控制台仅限 Tailscale 内网访问；下方复制的 MCP 地址走公网隧道供云端连接。"
+        "且当前浏览器已登录控制台，OAuth 跳转授权时自动跳入内网免密一键批准！"
+        if (zh and tailnet_only)
+        else (
+            "当前浏览器已登录控制台，在同一浏览器中添加连接器跳转授权时将自动免密批准。"
+            if zh
+            else "Current browser session is active: OAuth /approve here is passwordless."
+        )
+    )
+    conn_sum = (
+        "接入 AI 客户端 — 一键复制 MCP 连接器地址与免密配对码"
+        if zh
+        else "Connect AI Clients — Copy MCP URLs & Pairing Code"
+    )
+    sec1_lbl = (
+        "1. 单机物理隔离 MCP 地址（推荐：客户端仅能看见并操作对应单机）"
+        if zh
+        else "1. Isolated Per-Machine MCP Endpoints (Recommended)"
+    )
+    sec2_lbl = (
+        "2. 统一总入口 MCP 地址（授权页默认全禁，按需为该客户端勾选一台或多台机器）"
+        if zh
+        else "2. Unified Root MCP Endpoint (Per-Token Device Matrix on /approve)"
+    )
+    pair_hint = (
+        "跨设备（如手机未登录浏览器）授权免输长密码："
+        if zh
+        else "Approving on another device:"
+    )
+    connect_drawer = (
+        "<details id='connect-ai-drawer' class='drawer-panel'>"
+        f"<summary style='font-weight:600;color:var(--text)'>{_esc(conn_sum)}</summary>"
+        f"<div class='muted xs' style='margin-top:6px'>{_esc(plane_tip)}</div>"
+        "<div style='margin-top:10px'>"
+        f"<strong>{_esc(sec1_lbl)}</strong>"
+        f"{''.join(ep_rows)}</div>"
+        "<div style='margin-top:12px'>"
+        f"<strong>{_esc(sec2_lbl)}</strong>"
+        "<div class='cmd-block'>"
+        f"<span class='pill info'>{'总入口' if zh else 'Fleet Root'}</span>"
+        f"<code>{_esc(root_mcp)}</code>"
+        f"<button type='button' class='btn btn-sm' data-copy='{_esc(root_mcp)}'>"
+        f"{'复制总入口地址' if zh else 'Copy Root URL'}</button></div></div>"
+        "<div class='form-row' style='margin-top:12px'>"
+        f"<span class='muted xs'>{_esc(pair_hint)}</span>"
+        "<button type='button' id='issue-pair-btn' class='btn btn-sm'>"
+        f"{'生成 90 秒一次性配对码' if zh else 'Generate 90s Pairing Code'}</button>"
+        "<div id='pair-code-out' class='actions hide'></div>"
+        "</div></details>"
+    )
+    return add_drawer + connect_drawer
+
+
+def _render_security_section(snapshot: dict[str, Any], day: str, lang: str) -> str:
+    zh = lang != "en"
+    grants = snapshot.get("oauth_grants") or []
+    revoke_all_btn = ""
+    if grants:
+        conf_all = (
+            "确认吊销全部已授权的 AI 客户端令牌？所有连接器需重新授权。"
+            if zh
+            else "Revoke ALL active OAuth tokens across every client?"
+        )
+        revoke_all_btn = (
+            f"<form method='post' action='?day={_esc(day)}' class='inline-form' "
+            f"data-confirm='{_esc(conf_all)}'>"
+            "<input type='hidden' name='action' value='revoke_all_oauth'>"
+            "<input type='hidden' name='view' value='security'>"
+            "<button type='submit' class='btn btn-sm btn-danger'>"
+            f"{'一键吊销全部客户端' if zh else 'Revoke All Clients'}</button></form>"
+        )
+
+    grant_rows: list[str] = []
+    for g in grants:
+        cid = str(g.get("client_id") or "")
+        cname = str(g.get("client_name") or cid[:12])
+        ng_list = g.get("node_grants") or []
+        if g.get("scoped_to_nodes"):
+            pills_list: list[str] = []
+            for ng in ng_list:
+                mode_zh = "只读" if ng["mode"] == "read_only" else "读写"
+                mode_lbl = mode_zh if zh else str(ng["mode"])
+                tone = "warn" if ng["mode"] == "read_only" else "ok"
+                pills_list.append(_pill(f"{ng['node']}: {mode_lbl}", tone))
+            scope_pills = "".join(pills_list) or _pill("无授权设备" if zh else "none", "bad")
+        else:
+            scope_pills = _pill("Hub 本机读写" if zh else "Hub local RW", "info")
+        tok_meta = (
+            f"{int(g.get('access_count') or 0)} access · {int(g.get('refresh_count') or 0)} refresh"
+        )
+        issued_str = datetime.fromtimestamp(float(g["latest_issued_at"])).astimezone().strftime(
+            "%Y-%m-%d %H:%M"
+        )
+        conf_one = (
+            f"确认吊销客户端 {cname} 的访问权限？"
+            if zh
+            else f"Revoke OAuth tokens for {cname}?"
+        )
+        grant_rows.append(
+            "<tr>"
+            f"<td><strong>{_esc(cname)}</strong> "
+            f"<code class='muted xs'>{_esc(cid[:12])}</code></td>"
+            f"<td><div class='actions'>{scope_pills}</div></td>"
+            f"<td class='muted xs'>{_esc(tok_meta)} · {_esc(issued_str)}</td>"
+            "<td>"
+            f"<form method='post' action='?day={_esc(day)}' class='inline-form' "
+            f"data-confirm='{_esc(conf_one)}'>"
+            "<input type='hidden' name='action' value='revoke_oauth_client'>"
+            "<input type='hidden' name='view' value='security'>"
+            f"<input type='hidden' name='client_id' value='{_esc(cid)}'>"
+            f"<input type='hidden' name='client_name' value='{_esc(cname)}'>"
+            "<button type='submit' class='btn btn-sm btn-danger'>"
+            f"{'吊销授权' if zh else 'Revoke'}</button></form></td></tr>"
+        )
+
+    grants_table = (
+        "<table><thead><tr>"
+        f"<th>{'已授权客户端' if zh else 'Authorized Client'}</th>"
+        f"<th>{'允许访问的设备范围' if zh else 'Granted Device Scopes'}</th>"
+        f"<th>{'活跃令牌与最近签发' if zh else 'Active Tokens & Issued'}</th>"
+        f"<th>{'操作' if zh else 'Action'}</th>"
+        f"</tr></thead><tbody>{''.join(grant_rows)}</tbody></table>"
+        if grant_rows
+        else (
+            "<div class='muted xs' style='padding:10px 0'>"
+            + (
+                "当前暂无活跃的 OAuth 客户端令牌。点击顶部「接入 AI 客户端」复制 MCP 地址即可接入。"
+                if zh
+                else "No active OAuth client tokens yet."
+            )
+            + "</div>"
+        )
+    )
+
+    pw_head = (
+        "修改或随机轮换 Owner 登录密码（加盐 scrypt · 热生效）"
+        if zh
+        else "Rotate Owner Password (scrypt · Live)"
+    )
+    pw_gen_lbl = "随机生成 24 位强密码并复制" if zh else "Generate 24-Char Password & Copy"
+    pw_cur_ph = "当前 Owner 密码（或一次性配对码）" if zh else "Current Owner password"
+    pw_new_ph = "新 Owner 密码（至少 10 位）" if zh else "New password (>=10 chars)"
+    sec_h2 = "已授权 AI 连接器与密码安全" if zh else "Authorized MCP Clients & Owner Password"
+    pw_card = (
+        "<div class='telem-card' style='margin-top:16px'>"
+        "<div class='telem-head'>"
+        f"<strong>{_esc(pw_head)}</strong>"
+        "<button type='button' id='gen-pw-btn' class='btn btn-sm'>"
+        f"{_esc(pw_gen_lbl)}</button>"
+        "</div>"
+        "<form id='pw-change-form' class='form-row'>"
+        "<input type='password' name='current_password' required "
+        f"placeholder='{_esc(pw_cur_ph)}' style='min-width:220px'>"
+        "<input id='new-pw-input' type='password' name='new_password' required minlength='10' "
+        f"placeholder='{_esc(pw_new_ph)}' style='min-width:240px;flex:1'>"
+        "<button type='submit' class='btn btn-primary'>"
+        f"{'保存新密码' if zh else 'Update Password'}</button>"
+        "</form>"
+        "<div id='pw-change-out' class='hide' style='margin-top:10px'></div>"
+        "</div>"
+    )
+
+    return (
+        "<div class='panel'>"
+        "<div class='panel-head'>"
+        f"<h2>{_esc(sec_h2)}</h2>"
+        f"{revoke_all_btn}</div>"
+        f"{grants_table}{pw_card}</div>"
     )
 
 
@@ -2054,7 +2319,8 @@ def _render_fleet_strip(snapshot: dict[str, Any], day: str, lang: str) -> str:
     zh = lang != "en"
     fleet_nodes = snapshot.get("fleet_nodes") or []
     hub_link = snapshot.get("hub_link")
-    if not fleet_nodes and not hub_link:
+    ss = snapshot.get("self_service") if isinstance(snapshot.get("self_service"), dict) else None
+    if not fleet_nodes and not hub_link and ss is None:
         return ""
 
     parts: list[str] = []
@@ -2085,12 +2351,34 @@ def _render_fleet_strip(snapshot: dict[str, Any], day: str, lang: str) -> str:
             + "</div>"
         )
 
-    if fleet_nodes:
+    if fleet_nodes or (ss is not None and not isinstance(hub_link, dict)):
         proto = snapshot.get("protocol") if isinstance(snapshot.get("protocol"), dict) else {}
         pub = str(proto.get("public_base_url") or "")
-        hub_self = str(snapshot.get("hub_self_name") or "hub")
+        hub_self = str(
+            (ss or {}).get("hub_self_name") or snapshot.get("hub_self_name") or "hub"
+        )
         online_n = sum(1 for n in fleet_nodes if n.get("online"))
         rows: list[str] = []
+        if ss is not None:
+            dev_os = (snapshot.get("device") or {}).get("os") or {}
+            hub_os_lbl = " ".join(
+                str(x) for x in (dev_os.get("platform"), dev_os.get("arch")) if x
+            ).strip()
+            hub_mcp_url = str(ss.get("hub_self_mcp_url") or "")
+            hub_safety = str(snapshot.get("safety_mode") or "normal")
+            tools_n = len(snapshot.get("tools") or [])
+            hub_role_pill = _pill("Hub 本机" if zh else "Hub Host", "acc")
+            rows.append(
+                "<tr>"
+                f"<td><code>{_esc(hub_self)}</code> {hub_role_pill} "
+                f"{_pill('在线' if zh else 'online', 'ok')} "
+                f"<span class='muted xs'>{_esc(hub_os_lbl)} · {tools_n} tools</span></td>"
+                f"<td>{_pill('mode:' + hub_safety, 'info')}</td>"
+                "<td><div class='actions' style='flex-wrap:wrap'>"
+                f"<button type='button' class='btn btn-sm' data-copy='{_esc(hub_mcp_url)}'>"
+                f"{'复制专属 MCP 地址' if zh else 'Copy Isolated MCP'}</button>"
+                "</div></td></tr>"
+            )
         for n in fleet_nodes:
             nname = str(n["name"])
             online = bool(n.get("online"))
@@ -2111,6 +2399,19 @@ def _render_fleet_strip(snapshot: dict[str, Any], day: str, lang: str) -> str:
                 f"{pub}/<pathSecret>/nodes/{nname}/mcp"
                 if pub
                 else f"/<pathSecret>/nodes/{nname}/mcp"
+            )
+            copy_mcp_btn = (
+                f"<button type='button' class='btn btn-sm' data-copy='{_esc(n['mcp_url'])}'>"
+                f"{'复制专属 MCP 地址' if zh else 'Copy MCP'}</button>"
+                if n.get("mcp_url")
+                else ""
+            )
+            reenroll_btn = (
+                f"<button type='button' class='btn btn-sm btn-ghost' "
+                f"data-open-add-node='{_esc(nname)}'>"
+                f"{'接入命令' if zh else 'Join Cmd'}</button>"
+                if ss is not None
+                else ""
             )
             lease_pill = ""
             lease_ctrl = ""
@@ -2161,7 +2462,7 @@ def _render_fleet_strip(snapshot: dict[str, Any], day: str, lang: str) -> str:
                         "</form>"
                     )
             del_confirm = (
-                f"确认从 Hub 移除节点 {nname}？移除后该节点需重新 dg join。"
+                f"确认从 Hub 移除节点 {nname}？移除后该节点需重新接入。"
                 if zh
                 else f"Remove node {nname} from Hub?"
             )
@@ -2173,33 +2474,44 @@ def _render_fleet_strip(snapshot: dict[str, Any], day: str, lang: str) -> str:
                 "<button type='submit' class='btn btn-sm btn-ghost'>"
                 f"{'移除' if zh else 'Remove'}</button></form>"
             )
+            sub_line = (
+                ""
+                if copy_mcp_btn
+                else f"<div class='muted xs'><code>{_esc(iso_path)}</code></div>"
+            )
             rows.append(
                 "<tr>"
                 f"<td><code>{_esc(nname)}</code> {st_pill} "
                 f"<span class='muted xs'>{_esc(os_lbl)} · "
                 f"{int(n.get('tool_count') or 0)} tools</span>"
-                f"<div class='muted xs'><code>{_esc(iso_path)}</code></div></td>"
+                f"{sub_line}</td>"
                 f"<td>{_pill('hub:' + base_m, 'info')} {lease_pill} "
                 f"{_pill('nodeMax:' + max_m, 'pill-muted')}</td>"
                 f"<td><div class='actions' style='flex-wrap:wrap'>"
-                f"{''.join(mode_btns)}{lease_ctrl}{del_btn}</div></td>"
-                "</tr>"
+                f"{copy_mcp_btn}{''.join(mode_btns)}{lease_ctrl}{reenroll_btn}{del_btn}"
+                "</div></td></tr>"
             )
         title = (
-            f"统一域名节点编排 · Fleet Hub ({hub_self} + {online_n}/{len(fleet_nodes)} 在线节点)"
+            f"设备节点总控台 · Fleet Hub ({1 + online_n}/{1 + len(fleet_nodes)} 台设备在线)"
             if zh
-            else f"Fleet Hub ({hub_self} + {online_n}/{len(fleet_nodes)} nodes online)"
+            else f"Fleet Hub ({1 + online_n}/{1 + len(fleet_nodes)} devices online)"
+        )
+        head_btns = (
+            "<div class='actions'>"
+            f"<button type='button' class='btn btn-sm btn-primary' data-open-add-node=''>"
+            f"{'+ 添加新机器' if zh else '+ Add Machine'}</button>"
+            "</div>"
+            if ss is not None
+            else ""
         )
         parts.append(
             "<div class='panel' style='margin-bottom:14px'>"
             "<div class='panel-head'><h2>"
-            f"{_esc(title)}</h2>"
-            f"<span class='muted xs'><code>dg node token --name &lt;node&gt;</code> · "
-            "<code>dg join</code></span></div>"
+            f"{_esc(title)}</h2>{head_btns}</div>"
             "<table><thead><tr>"
-            f"<th>{'节点与专属物理隔离端点' if zh else 'Node & Isolated Endpoint'}</th>"
+            f"<th>{'设备节点' if zh else 'Device Node'}</th>"
             f"<th>{'三层权限状态' if zh else '3-Layer Guard'}</th>"
-            f"<th>{'Hub 档位与限时租约' if zh else 'Hub Mode & Lease'}</th>"
+            f"<th>{'快捷接入与权限控制' if zh else 'Connect & Access Controls'}</th>"
             f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div>"
         )
     return "".join(parts)
@@ -2284,6 +2596,19 @@ def render_audit_dashboard(
         style_tag = f"<style>{_CSS_BYTES.decode('utf-8')}</style>"
         script_tag = f"<script>{_JS_BYTES.decode('utf-8')}</script>"
 
+    has_ss = isinstance(snapshot.get("self_service"), dict)
+    ss_top_btns = (
+        f"<button type='button' id='open-add-node' class='btn btn-primary'>"
+        f"{'+ 添加机器' if zh else '+ Add Machine'}</button>"
+        f"<button type='button' id='open-connect-ai' class='btn'>"
+        f"{'接入 AI 客户端' if zh else 'Connect AI'}</button>"
+        f"<button type='button' id='open-security-view' class='btn btn-ghost'>"
+        f"{'授权与密码' if zh else 'Security'}</button>"
+        if has_ss
+        else ""
+    )
+    launch_cls = "btn" if has_ss else "btn btn-primary"
+
     sig_attr = f" data-state-sig='{_esc(state_sig)}'" if state_sig else ""
     return (
         f"<!doctype html><html lang='{html_lang}'{sig_attr}><head><meta charset='utf-8'>"
@@ -2297,7 +2622,8 @@ def render_audit_dashboard(
         f"<span class='muted xs'>v{_esc(snapshot['version'])}</span></div>"
         f"{_render_safety_controls(safety_mode, day, lang)}</div>"
         "<div class='actions'>"
-        f"<button type='button' id='open-launcher' class='btn btn-primary'>"
+        f"{ss_top_btns}"
+        f"<button type='button' id='open-launcher' class='{launch_cls}'>"
         f"{_esc(t(lang, 'launch_btn'))}</button>"
         f"<button type='button' id='auto-btn' class='btn btn-ghost'>"
         f"{_esc(t(lang, 'auto_off'))}</button>"
@@ -2307,6 +2633,7 @@ def render_audit_dashboard(
         f"{logout_btn}</div></div></header>"
         "<div class='wrap'>"
         f"{flash_html}"
+        f"{_render_self_service_drawers(snapshot, lang)}"
         f"{_render_launcher(snapshot, day, lang)}"
         f"{_render_fleet_strip(snapshot, day, lang)}"
         "<div class='sys-strip'>"

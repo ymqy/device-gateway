@@ -285,8 +285,29 @@ def build_console_snapshot(
         "viewer_local": is_local,
         "available_days": avail_days,
         "hub_self_name": cfg.resolved_node_name(),
-        "fleet_nodes": node_registry.fleet_snapshot() if node_registry is not None else [],
+        "fleet_nodes": [
+            {
+                **n,
+                "mcp_url": (
+                    f"{cfg.resolved_public_base_url()}/{cfg.pathSecret}"
+                    f"/nodes/{n['name']}/mcp"
+                ),
+            }
+            for n in (node_registry.fleet_snapshot() if node_registry is not None else [])
+        ],
         "hub_link": node_worker.status_dict() if node_worker is not None else None,
+        "oauth_grants": db.list_oauth_grants(),
+        "self_service": {
+            "public_base_url": cfg.resolved_public_base_url(),
+            "console_url": cfg.resolved_console_url(),
+            "tailnet_only": cfg.console.tailnetOnly,
+            "root_mcp_url": f"{cfg.resolved_public_base_url()}/{cfg.pathSecret}/mcp",
+            "hub_self_name": cfg.resolved_node_name(),
+            "hub_self_mcp_url": (
+                f"{cfg.resolved_public_base_url()}/{cfg.pathSecret}"
+                f"/nodes/{cfg.resolved_node_name()}/mcp"
+            ),
+        },
     }
 
 
@@ -328,6 +349,7 @@ def _compute_state_sig(
             "at": audit_total,
             "lts": latest_ts,
             "pr": len(db.list_path_rules()),
+            "oa": db.oauth_summary(),
             "fleet": fleet,
             "link": link_connected,
         },
@@ -605,6 +627,50 @@ async def handle_console_action(
             )
         return f"{'已移除节点' if zh else 'Removed node'}: {node_name}", ""
 
+    if action == "revoke_oauth_client":
+        cid = str(get_f("client_id") or "").strip()
+        cname = str(get_f("client_name") or cid[:12]).strip()
+        if not cid:
+            return "", "缺少客户端 ID。" if zh else "Missing client_id."
+        removed = await anyio.to_thread.run_sync(db.revoke_oauth_client, cid)
+        if record_audit_fn is not None:
+            await anyio.to_thread.run_sync(
+                record_audit_fn,
+                {
+                    "ts": now_iso(),
+                    "tool": "console.oauth_client_revoke",
+                    "args": {"client_id": cid[:16], "client_name": cname, "revoked": removed},
+                    "ok": True,
+                    "duration_ms": 0.0,
+                },
+            )
+        msg = (
+            f"已吊销客户端 {cname} 的授权令牌 ({removed} 条记录)"
+            if zh
+            else f"Revoked client {cname} ({removed} token records)"
+        )
+        return msg, ""
+
+    if action == "revoke_all_oauth":
+        removed = await anyio.to_thread.run_sync(db.revoke_all_oauth_tokens)
+        if record_audit_fn is not None:
+            await anyio.to_thread.run_sync(
+                record_audit_fn,
+                {
+                    "ts": now_iso(),
+                    "tool": "console.oauth_revoke_all",
+                    "args": {"revoked": removed},
+                    "ok": True,
+                    "duration_ms": 0.0,
+                },
+            )
+        msg = (
+            f"已吊销全部已签发的客户端令牌 ({removed} 条记录)"
+            if zh
+            else f"Revoked all OAuth tokens ({removed} records)"
+        )
+        return msg, ""
+
     return "", f"{'未知操作' if zh else 'Unknown console action'}: {action}"
 
 
@@ -624,24 +690,43 @@ def register_console_routes(
     list_tools_fn: Callable[[], Awaitable[list[Any]]],
     node_registry: NodeRegistry | None = None,
     node_worker: NodeWorker | None = None,
-) -> None:
-    """Register `/<pathSecret>/audit` HTML, static assets, diff, check-path, and delta state API."""
+) -> Callable[[Request], bool]:
+    """Register `/` (Tailnet/local root Console) and `/<pathSecret>/audit` routes."""
     fallback_key = secrets.token_bytes(32)
     path_secret = cfg.pathSecret
     audit_path = f"/{path_secret}/audit"
-    static_base = f"{audit_path}/static"
     base_url = cfg.resolved_public_base_url()
+    console_url = cfg.console.url.rstrip("/")
+    extra_origins = (console_url,) if console_url else ()
+    no_index_hdrs = {"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"}
+
+    def _plane_allowed(request: Request) -> bool:
+        return auth.is_control_plane_request(
+            request, tailnet_only=cfg.console.tailnetOnly, console_url=console_url
+        )
 
     def login_page(lang: str, error: str | None = None) -> str:
         zh = lang != "en"
-        title = "DeviceGateway 控制台" if zh else "DeviceGateway Console"
-        intro = (
-            "请输入 Owner 密码或 <code>dg pair</code> 配对码，"
-            "查看 L1–L4 编排栈、工作流、作业与审计日志。"
-            if zh
-            else "Enter the Owner password or a <code>dg pair</code> code to inspect the console."
+        title = "DeviceGateway 总控台" if zh else "DeviceGateway Console"
+        net_note = (
+            "（仅限 Tailscale 内网访问）"
+            if (zh and cfg.console.tailnetOnly)
+            else (" (Tailscale-only)" if cfg.console.tailnetOnly else "")
         )
-        badge = "主人控制台" if zh else "Owner Console"
+        intro = (
+            f"请输入 Owner 密码或 <code>dg pair</code> 配对码{net_note}，"
+            "管理多机节点、AI 连接器、权限策略与审计时间线。"
+            if zh
+            else (
+                f"Enter the Owner password or a <code>dg pair</code> code{net_note} "
+                "to manage fleet nodes, MCP connectors, and audit logs."
+            )
+        )
+        badge = (
+            ("Tailnet 总控台" if zh else "Tailnet Console")
+            if cfg.console.tailnetOnly
+            else ("主人控制台" if zh else "Owner Console")
+        )
         return auth.render_login_card(
             title,
             intro,
@@ -652,6 +737,8 @@ def register_console_routes(
         )
 
     def _is_authenticated(request: Request) -> bool:
+        if not _plane_allowed(request):
+            return False
         if provider is None:
             return True
         key, sig = auth.derive_signing_key(provider, path_secret, fallback_key)
@@ -665,13 +752,17 @@ def register_console_routes(
             tok,
             max_age=auth.COOKIE_TTL,
             httponly=True,
-            samesite="strict",
-            path=audit_path,
+            samesite="lax",
+            path="/",
             secure=request.url.scheme == "https",
         )
+        # Clear any legacy path-scoped cookie so logout/rotation stays clean.
+        if request.url.path.startswith(audit_path):
+            resp.delete_cookie(auth.COOKIE_NAME, path=audit_path)
 
-    @server.custom_route(f"{static_base}/{{asset}}", methods=["GET"])
-    async def console_static(request: Request) -> Response:
+    async def _serve_static(request: Request) -> Response:
+        if not _plane_allowed(request):
+            return Response("not found", status_code=404)
         asset_name = str(request.path_params.get("asset") or "")
         found = get_static_asset(asset_name)
         if found is None:
@@ -688,30 +779,40 @@ def register_console_routes(
         return Response(
             body,
             media_type=content_type,
-            headers={"ETag": quoted_etag, "Cache-Control": cache},
+            headers={
+                "ETag": quoted_etag,
+                "Cache-Control": cache,
+                "X-Robots-Tag": "noindex, nofollow",
+            },
         )
 
-    @server.custom_route(audit_path, methods=["GET", "POST"])
-    async def audit_view(request: Request) -> Response:
+    async def _serve_console_view(request: Request, *, mount_prefix: str) -> Response:
+        if not _plane_allowed(request):
+            return Response("not found", status_code=404)
         lang = auth.resolve_lang(request)
         zh = lang != "en"
+        entry_path = mount_prefix or "/"
+        local_static_base = f"{mount_prefix}/static" if mount_prefix else "/static"
 
         if (
             request.method == "GET"
             and (unlock := request.query_params.get("unlock", "").strip())
             and provider is not None
-            and auth.is_local_request(request)
+            and (
+                auth.is_local_request(request)
+                or (cfg.console.tailnetOnly and _plane_allowed(request))
+            )
         ):
             consumed = await anyio.to_thread.run_sync(db.consume_pairing_code, unlock)
             if consumed:
-                resp = RedirectResponse(audit_path, status_code=303)
+                resp = RedirectResponse(entry_path, status_code=303)
                 _attach_session_cookie(resp, request)
                 return resp
 
         if request.method == "POST":
-            if auth.is_cross_origin(request, base_url):
+            if auth.is_cross_origin(request, base_url, extra_origins=extra_origins):
                 err = "已拒绝跨站请求。" if zh else "Cross-origin request rejected."
-                return HTMLResponse(login_page(lang, err), status_code=403)
+                return HTMLResponse(login_page(lang, err), status_code=403, headers=no_index_hdrs)
             form = await request.form()
             action = str(form.get("action") or "")
             day = _safe_day(str(form.get("day") or request.query_params.get("day") or ""))
@@ -720,25 +821,32 @@ def register_console_routes(
                 q["lang"] = lang
 
             if action == "logout":
-                loc = f"{audit_path}?lang={lang}" if "lang" in request.query_params else audit_path
+                loc = (
+                    f"{entry_path}?lang={lang}"
+                    if "lang" in request.query_params
+                    else entry_path
+                )
                 resp = RedirectResponse(loc, status_code=303)
+                resp.delete_cookie(auth.COOKIE_NAME, path="/")
                 resp.delete_cookie(auth.COOKIE_NAME, path=audit_path)
                 return resp
 
             if not action:
                 if provider is None:
-                    return RedirectResponse(f"{audit_path}?{urlencode(q)}", status_code=303)
+                    return RedirectResponse(f"{entry_path}?{urlencode(q)}", status_code=303)
                 password = str(form.get("password") or "")
                 ok, status, err = await auth.verify_post_owner(request, provider, password, lang)
                 if not ok:
-                    return HTMLResponse(login_page(lang, err), status_code=status)
-                resp = RedirectResponse(f"{audit_path}?{urlencode(q)}", status_code=303)
+                    return HTMLResponse(
+                        login_page(lang, err), status_code=status, headers=no_index_hdrs
+                    )
+                resp = RedirectResponse(f"{entry_path}?{urlencode(q)}", status_code=303)
                 _attach_session_cookie(resp, request)
                 return resp
 
             if not _is_authenticated(request):
                 err = "会话已过期，请重新解锁。" if zh else "Session expired. Unlock again."
-                return HTMLResponse(login_page(lang, err), status_code=401)
+                return HTMLResponse(login_page(lang, err), status_code=401, headers=no_index_hdrs)
             flash_ok, flash_err = await handle_console_action(
                 action=action,
                 form=form,
@@ -756,10 +864,10 @@ def register_console_routes(
                 q["msg"] = flash_ok
             if flash_err:
                 q["err"] = flash_err
-            return RedirectResponse(f"{audit_path}?{urlencode(q)}", status_code=303)
+            return RedirectResponse(f"{entry_path}?{urlencode(q)}", status_code=303)
 
         if not _is_authenticated(request):
-            resp = HTMLResponse(login_page(lang))
+            resp = HTMLResponse(login_page(lang), headers=no_index_hdrs)
             return auth.maybe_set_lang_cookie(resp, request, lang)
 
         day = _safe_day(request.query_params.get("day"))
@@ -769,7 +877,9 @@ def register_console_routes(
         except ValueError:
             audit_limit = 500
 
-        is_local = auth.is_local_request(request)
+        is_local = auth.is_local_request(request) or (
+            cfg.console.tailnetOnly and _plane_allowed(request)
+        )
         snapshot = await anyio.to_thread.run_sync(
             lambda: build_console_snapshot(
                 cfg=cfg,
@@ -817,14 +927,15 @@ def register_console_routes(
             flash_ok=request.query_params.get("msg", ""),
             flash_err=request.query_params.get("err", ""),
             lang=lang,
-            static_base=static_base,
+            static_base=local_static_base,
             state_sig=sig,
         )
-        resp = HTMLResponse(html, headers={"Cache-Control": "no-store"})
+        resp = HTMLResponse(html, headers=no_index_hdrs)
         return auth.maybe_set_lang_cookie(resp, request, lang)
 
-    @server.custom_route(f"{audit_path}/api/state", methods=["GET"])
-    async def audit_state_api(request: Request) -> Response:
+    async def _serve_state_api(request: Request) -> Response:
+        if not _plane_allowed(request):
+            return Response("not found", status_code=404)
         if not _is_authenticated(request):
             return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
         day = _safe_day(request.query_params.get("day"))
@@ -840,6 +951,7 @@ def register_console_routes(
                 node_registry=node_registry,
                 node_worker=node_worker,
             )
+            online_nodes = node_registry.live_names() if node_registry is not None else []
             return {
                 "ok": True,
                 "sig": sig,
@@ -847,25 +959,194 @@ def register_console_routes(
                 "auditTotal": total,
                 "jobs": job_manager.summary_counts(),
                 "workflows": workflow_manager.summary_counts(),
+                "onlineNodes": online_nodes,
             }
 
         data = await anyio.to_thread.run_sync(_collect)
-        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+        return JSONResponse(data, headers=no_index_hdrs)
 
-    @server.custom_route(f"{audit_path}/diff", methods=["GET"])
-    async def audit_snapshot_diff(request: Request) -> Response:
+    async def _serve_diff_api(request: Request) -> Response:
+        if not _plane_allowed(request):
+            return Response("not found", status_code=404)
         if not _is_authenticated(request):
             return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
         if snapshots is None:
             return JSONResponse({"ok": False, "error": "unavailable"}, status_code=501)
         sid = str(request.query_params.get("snapshot_id") or "").strip()
         res = await anyio.to_thread.run_sync(lambda: snapshots.diff(snapshot_id=sid))
-        return JSONResponse(res, headers={"Cache-Control": "no-store"})
+        return JSONResponse(res, headers=no_index_hdrs)
 
-    @server.custom_route(f"{audit_path}/check-path", methods=["GET"])
-    async def audit_check_path(request: Request) -> Response:
+    async def _serve_check_path_api(request: Request) -> Response:
+        if not _plane_allowed(request):
+            return Response("not found", status_code=404)
         if not _is_authenticated(request):
             return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
         raw = str(request.query_params.get("path") or "")
         res = await anyio.to_thread.run_sync(fs_guard.evaluate_path_access, cfg, raw)
-        return JSONResponse(res, headers={"Cache-Control": "no-store"})
+        return JSONResponse(res, headers=no_index_hdrs)
+
+    async def _serve_self_service_api(request: Request) -> Response:
+        if not _plane_allowed(request):
+            return Response("not found", status_code=404)
+        if auth.is_cross_origin(request, base_url, extra_origins=extra_origins):
+            return JSONResponse({"ok": False, "error": "cross-origin rejected"}, status_code=403)
+        if not _is_authenticated(request):
+            return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "invalid JSON"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "expected JSON object"}, status_code=400)
+
+        act = str(body.get("action") or "").strip()
+        now_str = datetime.now().astimezone().isoformat(timespec="milliseconds")
+
+        if act == "issue_node_enroll":
+            node_name = str(body.get("node_name") or "").strip()
+            hub_mode = str(body.get("hub_mode") or "read_only").strip().lower()
+            max_mode = str(body.get("max_mode") or "normal").strip().lower()
+            if max_mode not in ("normal", "read_only"):
+                max_mode = "normal"
+            try:
+                ttl_sec = max(60, min(86400, int(body.get("ttl_seconds") or 600)))
+            except (TypeError, ValueError):
+                ttl_sec = 600
+            try:
+                issued = await anyio.to_thread.run_sync(
+                    lambda: db.issue_node_enrollment(
+                        node_name, hub_mode=hub_mode, ttl_seconds=ttl_sec
+                    )
+                )
+            except ValueError as exc:
+                return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+            if record_audit_fn is not None:
+                await anyio.to_thread.run_sync(
+                    record_audit_fn,
+                    {
+                        "ts": now_str,
+                        "tool": "console.node_token_issue",
+                        "args": {
+                            "node": issued["node_name"],
+                            "hub_mode": hub_mode,
+                            "max_mode": max_mode,
+                            "ttl_seconds": issued["ttl_seconds"],
+                        },
+                        "ok": True,
+                        "duration_ms": 0.0,
+                    },
+                )
+            code = str(issued["code"])
+            nname = str(issued["node_name"])
+            hub_target = f"{base_url}/{path_secret}"
+            join_cmd = (
+                f"dg join {hub_target} --name {nname} --token {code} "
+                f"--max-mode {max_mode} && dg up"
+            )
+            mise_cmd = f'mise use -g "pipx:ymqy/device-gateway@latest" && {join_cmd}'
+            uv_cmd = (
+                "uv tool install --upgrade git+https://github.com/ymqy/device-gateway && "
+                + join_cmd
+            )
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "node_name": nname,
+                    "hub_mode": hub_mode,
+                    "max_mode": max_mode,
+                    "code": code,
+                    "ttl_seconds": issued["ttl_seconds"],
+                    "expires_at": issued["expires_at"],
+                    "isolated_mcp_url": f"{base_url}/{path_secret}/nodes/{nname}/mcp",
+                    "mise_install_cmd": mise_cmd,
+                    "uv_install_cmd": uv_cmd,
+                    "join_only_cmd": join_cmd,
+                },
+                headers=no_index_hdrs,
+            )
+
+        if act == "issue_pair_code":
+            try:
+                ttl_sec = max(30, min(600, int(body.get("ttl_seconds") or 90)))
+            except (TypeError, ValueError):
+                ttl_sec = 90
+            issued = await anyio.to_thread.run_sync(
+                lambda: db.issue_pairing_code(ttl_seconds=ttl_sec)
+            )
+            if record_audit_fn is not None:
+                await anyio.to_thread.run_sync(
+                    record_audit_fn,
+                    {
+                        "ts": now_str,
+                        "tool": "console.pair_code_issue",
+                        "args": {"ttl_seconds": issued["ttl_seconds"]},
+                        "ok": True,
+                        "duration_ms": 0.0,
+                    },
+                )
+            return JSONResponse({"ok": True, **issued}, headers=no_index_hdrs)
+
+        if act == "change_owner_password":
+            cur_pw = str(body.get("current_password") or "")
+            new_pw = str(body.get("new_password") or "").strip()
+            if len(new_pw) < 10:
+                return JSONResponse(
+                    {"ok": False, "error": "New password must be at least 10 characters."},
+                    status_code=400,
+                )
+            if provider is not None:
+                lang = auth.resolve_lang(request)
+                ok_pw, st_code, err_msg = await auth.verify_post_owner(
+                    request, provider, cur_pw, lang
+                )
+                if not ok_pw:
+                    return JSONResponse({"ok": False, "error": err_msg}, status_code=st_code)
+            await anyio.to_thread.run_sync(auth.write_auth_file, paths.auth_file(), new_pw)
+            if record_audit_fn is not None:
+                await anyio.to_thread.run_sync(
+                    record_audit_fn,
+                    {
+                        "ts": now_str,
+                        "tool": "console.owner_password_rotate",
+                        "args": {},
+                        "ok": True,
+                        "duration_ms": 0.0,
+                    },
+                )
+            resp = JSONResponse({"ok": True}, headers=no_index_hdrs)
+            _attach_session_cookie(resp, request)
+            return resp
+
+        return JSONResponse({"ok": False, "error": f"unknown action: {act}"}, status_code=400)
+
+    def _mount_prefix_routes(prefix: str) -> None:
+        root_path = prefix or "/"
+
+        @server.custom_route(f"{prefix}/static/{{asset}}", methods=["GET"])
+        async def _st(request: Request) -> Response:
+            return await _serve_static(request)
+
+        @server.custom_route(root_path, methods=["GET", "POST"])
+        async def _vw(request: Request) -> Response:
+            return await _serve_console_view(request, mount_prefix=prefix)
+
+        @server.custom_route(f"{prefix}/api/state", methods=["GET"])
+        async def _api_st(request: Request) -> Response:
+            return await _serve_state_api(request)
+
+        @server.custom_route(f"{prefix}/api/self-service", methods=["POST"])
+        async def _api_ss(request: Request) -> Response:
+            return await _serve_self_service_api(request)
+
+        @server.custom_route(f"{prefix}/diff", methods=["GET"])
+        async def _api_df(request: Request) -> Response:
+            return await _serve_diff_api(request)
+
+        @server.custom_route(f"{prefix}/check-path", methods=["GET"])
+        async def _api_cp(request: Request) -> Response:
+            return await _serve_check_path_api(request)
+
+    _mount_prefix_routes("")
+    _mount_prefix_routes(audit_path)
+    return _is_authenticated

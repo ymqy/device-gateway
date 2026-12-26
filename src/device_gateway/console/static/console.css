@@ -410,5 +410,22 @@ th.col-dur{text-align:right}
   .col-dur{width:62px}
   th,td{padding:8px 4px;font-size:12px}
 }
+.drawer-panel{
+  margin:0 0 14px;padding:14px 16px;border:1px solid var(--border);
+  border-radius:10px;background:var(--surface2);
+}
+.drawer-panel:not([open]){display:none}
+.cmd-block{
+  display:flex;align-items:center;justify-content:space-between;gap:8px;
+  background:var(--term);color:#d7e2f1;border:1px solid var(--border);
+  border-radius:7px;padding:7px 10px;margin-top:5px;
+}
+.cmd-block code{
+  overflow-x:auto;white-space:nowrap;flex:1;min-width:0;color:#d7e2f1;
+}
+.pair-display{
+  font-family:var(--mono);font-size:18px;font-weight:700;letter-spacing:.08em;
+  padding:4px 10px;border-radius:7px;background:var(--accent-soft);color:var(--accent);
+}
 .hide{display:none!important}
 .inline-form{display:inline}

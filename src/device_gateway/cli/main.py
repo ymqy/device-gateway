@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import contextlib
 import copy
@@ -11,6 +12,7 @@ import platform
 import re
 import secrets
 import shutil
+import ssl
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +34,7 @@ from ..core.utils import atomic_write
 from ..guard.snapshots import SnapshotStore
 from ..orchestration.adapters import scan_profiles, template_binary
 from ..server import auth_enabled, build_asgi_app
+from ..tls import HotReloadSSLManager, TlsError, cert_expiry_info, ensure_certificate
 from . import service
 
 _TTL_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -430,6 +433,60 @@ def _uvicorn_log_config() -> dict[str, Any]:
     return cfg
 
 
+class _LifespanPassthroughApp:
+    """Forwards HTTP/WebSocket traffic to `app` while letting the primary server own lifespan."""
+
+    def __init__(self, app: Any):
+        self._app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "lifespan":
+            while True:
+                msg = await receive()
+                if msg["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif msg["type"] == "lifespan.shutdown":
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        else:
+            await self._app(scope, receive, send)
+
+
+async def _serve_dual_listeners(
+    app: Any,
+    *,
+    host: str,
+    http_port: int,
+    tls_port: int,
+    ssl_ctx: ssl.SSLContext,
+    log_cfg: dict[str, Any],
+) -> None:
+    primary = uvicorn.Server(
+        uvicorn.Config(app, host=host, port=http_port, log_level="info", log_config=log_cfg)
+    )
+    secondary_cfg = uvicorn.Config(
+        _LifespanPassthroughApp(app),
+        host=host,
+        port=tls_port,
+        log_level="info",
+        log_config=log_cfg,
+    )
+    secondary_cfg.load()
+    secondary_cfg.ssl = ssl_ctx
+    secondary = uvicorn.Server(secondary_cfg)
+    secondary.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+    t1 = asyncio.create_task(primary.serve())
+    t2 = asyncio.create_task(secondary.serve())
+    done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+    primary.should_exit = True
+    secondary.should_exit = True
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    for d in done:
+        d.result()
+
+
 @main.command()
 @click.option("--host", default=None, help="Override config host (default 127.0.0.1).")
 @click.option("--port", default=None, type=int, help="Override config port (default 7788).")
@@ -443,14 +500,35 @@ def serve(host: str | None, port: int | None) -> None:
     base = cfg.resolved_public_base_url()
     label = f"DeviceGateway {cfg.deviceName!r}" if cfg.deviceName else "DeviceGateway"
     click.echo(f"{label} -> {base}/{cfg.pathSecret}/mcp")
+    if cfg.console.url:
+        plane = " (Tailnet-only)" if cfg.console.tailnetOnly else ""
+        click.echo(f"Console -> {cfg.console.url}/{plane}")
     if not auth_enabled():
         click.echo("WARNING: DG_AUTH=disable - OAuth is OFF (debug only, never in production).")
+
+    app = build_asgi_app(cfg)
+    log_cfg = _uvicorn_log_config()
+    cert_p, key_p = cfg.resolved_tls_cert_path(), cfg.resolved_tls_key_path()
+    if cfg.console.tlsPort > 0 and cert_p.is_file() and key_p.is_file():
+        ssl_mgr = HotReloadSSLManager(cert_p, key_p)
+        asyncio.run(
+            _serve_dual_listeners(
+                app,
+                host=cfg.host,
+                http_port=cfg.port,
+                tls_port=cfg.console.tlsPort,
+                ssl_ctx=ssl_mgr.ssl_context,
+                log_cfg=log_cfg,
+            )
+        )
+        return
+
     uvicorn.run(
-        build_asgi_app(cfg),
+        app,
         host=cfg.host,
         port=cfg.port,
         log_level="info",
-        log_config=_uvicorn_log_config(),
+        log_config=log_cfg,
     )
 
 
@@ -826,11 +904,17 @@ def open_cmd(open_home: bool, copy_url: bool, no_browser: bool) -> None:
     finally:
         db.close()
     code = str(issued["code"])
-    unlock_url = f"http://{cfg.host}:{cfg.port}/{cfg.pathSecret}/audit?unlock={code}"
+    if cfg.console.url:
+        console_base = cfg.console.url.rstrip("/")
+        unlock_url = f"{console_base}/?unlock={code}"
+        shown_url = f"{console_base}/"
+    else:
+        unlock_url = f"http://{cfg.host}:{cfg.port}/{cfg.pathSecret}/audit?unlock={code}"
+        shown_url = f"http://{cfg.host}:{cfg.port}/{cfg.pathSecret}/audit"
     if no_browser or not _open_target(unlock_url):
         click.echo(unlock_url)
     else:
-        click.echo(f"opened Web Console: http://{cfg.host}:{cfg.port}/{cfg.pathSecret}/audit")
+        click.echo(f"opened Web Console: {shown_url}")
 
 
 @main.command()
@@ -839,8 +923,14 @@ def open_cmd(open_home: bool, copy_url: bool, no_browser: bool) -> None:
 def url(console: bool, copy_clip: bool) -> None:
     """Print (and optionally copy) the MCP endpoint URL or Web Console URL."""
     cfg = load_config()
-    suffix = "audit" if console else "mcp"
-    target = f"{cfg.resolved_public_base_url()}/{cfg.pathSecret}/{suffix}"
+    if console:
+        target = (
+            f"{cfg.console.url.rstrip('/')}/"
+            if cfg.console.url
+            else f"{cfg.resolved_public_base_url()}/{cfg.pathSecret}/audit"
+        )
+    else:
+        target = f"{cfg.resolved_public_base_url()}/{cfg.pathSecret}/mcp"
     copied = " [copied to clipboard]" if (copy_clip and _pbcopy(target)) else ""
     click.echo(f"{target}{copied}")
 
@@ -1260,6 +1350,94 @@ def node_remove(node_name: str) -> None:
     if not deleted:
         raise click.ClickException(f"Unknown node {node_name!r}.")
     click.echo(f"removed node: {node_name}")
+
+
+@main.group("tls")
+def tls_group() -> None:
+    """Manage built-in ACME DNS-01 TLS certificates for the Tailscale-only Web Console."""
+
+
+@tls_group.command("issue")
+@click.option(
+    "--domain",
+    required=True,
+    help="Tailnet Console domain (e.g. `dg-admin.example.com`).",
+)
+@click.option(
+    "--token-file",
+    required=True,
+    help="Path to 0600 file containing Cloudflare DNS API token.",
+)
+@click.option(
+    "--port",
+    "tls_port",
+    default=7789,
+    show_default=True,
+    type=int,
+    help="Local TLS port.",
+)
+@click.option(
+    "--tailnet-only/--no-tailnet-only",
+    default=True,
+    show_default=True,
+    help="Block public/Cloudflare access to Console and /approve.",
+)
+@click.option("--email", default="", help="Optional ACME contact email.")
+def tls_issue(
+    domain: str, token_file: str, tls_port: int, tailnet_only: bool, email: str
+) -> None:
+    """Issue/renew Let's Encrypt cert via Cloudflare DNS-01 and update `console` config."""
+    clean_host = service.normalize_domain(domain)
+    paths.ensure_dirs()
+    cfg = load_config()
+    try:
+        res = ensure_certificate(
+            domain=clean_host,
+            cloudflare_token_file=token_file,
+            cert_path=cfg.resolved_tls_cert_path(),
+            key_path=cfg.resolved_tls_key_path(),
+            email=email,
+        )
+    except TlsError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    cfg_file = paths.config_file()
+    raw_obj: dict[str, Any] = {}
+    if cfg_file.is_file():
+        loaded = json5.loads(cfg_file.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            raw_obj = dict(loaded)
+    else:
+        raw_obj = default_init_config(secrets.token_urlsafe(12))
+    raw_obj["console"] = {
+        "url": f"https://{clean_host}",
+        "tailnetOnly": tailnet_only,
+        "tlsPort": int(tls_port),
+        "cloudflareTokenFile": token_file,
+        **({"acmeEmail": email} if email else {}),
+    }
+    atomic_write(cfg_file, json.dumps(raw_obj, indent=2) + "\n", mode=0o600)
+    action = "issued" if res.get("renewed") else "reused"
+    click.echo(f"tls:     {action} {res['cert_path']} ({res.get('days_remaining')}d remaining)")
+    click.echo(f"console: https://{clean_host}/ (tlsPort={tls_port}, tailnetOnly={tailnet_only})")
+
+
+@tls_group.command("status")
+def tls_status() -> None:
+    """Print local Console TLS certificate validity and Console plane settings."""
+    cfg = load_config()
+    cert_p = cfg.resolved_tls_cert_path()
+    info = cert_expiry_info(cert_p)
+    click.echo(f"console.url:         {cfg.console.url or '(unset)'}")
+    click.echo(f"console.tailnetOnly: {cfg.console.tailnetOnly}")
+    click.echo(f"console.tlsPort:     {cfg.console.tlsPort}")
+    if info is None:
+        click.echo(f"certificate:         not present ({cert_p})")
+        return
+    click.echo(
+        f"certificate:         {cert_p} (domains={info['domains']}, "
+        f"{info['days_remaining']}d remaining)"
+    )
 
 
 if __name__ == "__main__":

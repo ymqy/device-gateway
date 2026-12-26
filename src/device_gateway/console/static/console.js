@@ -59,6 +59,35 @@
     });
   });
 
+  const copyText = async (txt) => {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(txt);
+      return;
+    }
+    const ta = document.createElement('textarea');
+    ta.value = txt;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  };
+
+  document.addEventListener('click', async (e) => {
+    const btn = e.target.closest?.('[data-copy]');
+    if (!btn) return;
+    const val = btn.getAttribute('data-copy') || '';
+    const orig = btn.getAttribute('data-orig-label') || btn.textContent || '';
+    if (!btn.hasAttribute('data-orig-label')) btn.setAttribute('data-orig-label', orig);
+    try {
+      await copyText(val);
+      btn.textContent = isZh ? '✓ 已复制' : '✓ Copied';
+      setTimeout(() => { btn.textContent = orig; }, 1500);
+    } catch {
+      btn.textContent = isZh ? '复制失败' : 'Failed';
+      setTimeout(() => { btn.textContent = orig; }, 1500);
+    }
+  });
+
   const attachCopyBtn = (pre) => {
     if (!pre || pre.parentElement?.classList.contains('term-wrap')) return;
     const wrap = document.createElement('div');
@@ -448,8 +477,10 @@
   let baselineSig = root.getAttribute('data-state-sig') || '';
   const autoBtn = document.getElementById('auto-btn');
   const isUserEditing = () => {
-    const l = document.getElementById('launcher');
-    if (l && l.open) return true;
+    for (const id of ['launcher', 'add-node-drawer', 'connect-ai-drawer']) {
+      const el = document.getElementById(id);
+      if (el && el.open) return true;
+    }
     const tag = (document.activeElement?.tagName || '').toUpperCase();
     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
   };
@@ -740,8 +771,264 @@
 
   document.getElementById('open-launcher')?.addEventListener('click', () => {
     const l = document.getElementById('launcher');
-    if (l) { l.open = true; l.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+    if (l) { l.open = !l.open; if (l.open) l.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
   });
+
+  const addNodeDrawer = document.getElementById('add-node-drawer');
+  const connectAiDrawer = document.getElementById('connect-ai-drawer');
+  document.getElementById('open-add-node')?.addEventListener('click', () => {
+    if (!addNodeDrawer) return;
+    addNodeDrawer.open = !addNodeDrawer.open;
+    if (addNodeDrawer.open) {
+      addNodeDrawer.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      document.getElementById('add-node-name')?.focus();
+    }
+  });
+  document.querySelectorAll('[data-open-add-node]').forEach((b) => {
+    b.addEventListener('click', () => {
+      if (!addNodeDrawer) return;
+      const prefill = b.getAttribute('data-open-add-node') || '';
+      addNodeDrawer.open = true;
+      const inp = document.getElementById('add-node-name');
+      if (inp && prefill) inp.value = prefill;
+      addNodeDrawer.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      (prefill ? document.getElementById('add-node-submit') : inp)?.focus();
+    });
+  });
+  document.getElementById('open-connect-ai')?.addEventListener('click', () => {
+    if (!connectAiDrawer) return;
+    connectAiDrawer.open = !connectAiDrawer.open;
+    if (connectAiDrawer.open) {
+      connectAiDrawer.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  });
+  document.getElementById('open-security-view')?.addEventListener('click', () => {
+    if (document.querySelector('[data-view="security"]')) {
+      setView('security');
+      document.getElementById('layer-sessions')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  });
+
+  const apiBase = () => location.pathname.replace(/\/+$/, '');
+
+  // Self-service 1: Add Machine Wizard
+  let nodeWatchTimer = null;
+  const addNodeForm = document.getElementById('add-node-form');
+  const addNodeOut = document.getElementById('add-node-out');
+  if (addNodeForm && addNodeOut) {
+    const mkCmdRow = (title, cmdTxt) => {
+      const box = document.createElement('div');
+      box.style.marginTop = '8px';
+      const lbl = document.createElement('div');
+      lbl.className = 'muted xs';
+      lbl.textContent = title;
+      const row = document.createElement('div');
+      row.className = 'cmd-block';
+      const c = document.createElement('code');
+      c.textContent = cmdTxt;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn btn-sm btn-primary';
+      b.setAttribute('data-copy', cmdTxt);
+      b.textContent = isZh ? '一键复制' : 'Copy';
+      row.appendChild(c);
+      row.appendChild(b);
+      box.appendChild(lbl);
+      box.appendChild(row);
+      return box;
+    };
+
+    addNodeForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (nodeWatchTimer) { clearInterval(nodeWatchTimer); nodeWatchTimer = null; }
+      const fd = new FormData(addNodeForm);
+      const nodeName = String(fd.get('node_name') || '').trim();
+      if (!nodeName) return;
+      addNodeOut.classList.remove('hide');
+      addNodeOut.textContent = isZh ? '正在签发一次性接入码...' : 'Issuing enrollment code...';
+      try {
+        const resp = await fetch(`${apiBase()}/api/self-service`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'issue_node_enroll',
+            node_name: nodeName,
+            hub_mode: fd.get('hub_mode') || 'read_only',
+            max_mode: fd.get('max_mode') || 'normal',
+            ttl_seconds: Number(fd.get('ttl_seconds') || 600),
+          }),
+        });
+        const data = await resp.json();
+        addNodeOut.textContent = '';
+        if (!resp.ok || !data.ok) {
+          const err = document.createElement('div');
+          err.className = 'err-inline';
+          err.textContent = data.error || `HTTP ${resp.status}`;
+          addNodeOut.appendChild(err);
+          return;
+        }
+        const liveBar = document.createElement('div');
+        liveBar.className = 'flash flash-warn';
+        liveBar.style.marginTop = '8px';
+        liveBar.textContent = isZh
+          ? `⏳ 已为节点 ${data.node_name} 生成单次接入码（有效期 ${Math.round(data.ttl_seconds / 60)} 分钟），正在等待目标机器执行命令连入...`
+          : `⏳ Waiting for ${data.node_name} to run command and connect...`;
+        addNodeOut.appendChild(liveBar);
+
+        addNodeOut.appendChild(mkCmdRow(
+          isZh ? '方式 A · 新机器一行全自动安装并接入（已装 mise 的 Mac / Linux 推荐）' : 'Option A · 1-line install + join + start (mise)',
+          data.mise_install_cmd
+        ));
+        addNodeOut.appendChild(mkCmdRow(
+          isZh ? '方式 B · 新机器一行安装并接入（使用 uv tool，适合普通 Linux 云服务器）' : 'Option B · 1-line install + join + start (uv tool)',
+          data.uv_install_cmd
+        ));
+        addNodeOut.appendChild(mkCmdRow(
+          isZh ? '方式 C · 已安装 dg 的机器仅注册并启动' : 'Option C · Existing dg binary (join + up)',
+          data.join_only_cmd
+        ));
+        addNodeOut.appendChild(mkCmdRow(
+          isZh ? '该节点专属物理隔离 MCP 地址（连入后可粘贴至 Gemini / Claude）' : 'Isolated Per-Node MCP URL',
+          data.isolated_mcp_url
+        ));
+
+        nodeWatchTimer = setInterval(async () => {
+          try {
+            const sr = await fetch(`${apiBase()}/api/state`, { credentials: 'same-origin' });
+            if (!sr.ok) return;
+            const st = await sr.json();
+            if (Array.isArray(st.onlineNodes) && st.onlineNodes.includes(data.node_name)) {
+              clearInterval(nodeWatchTimer);
+              nodeWatchTimer = null;
+              liveBar.className = 'flash flash-ok';
+              liveBar.textContent = isZh
+                ? `✓ 节点 ${data.node_name} 已成功建立反向连接上线！刷新页面即可在节点列表中管理。`
+                : `✓ Node ${data.node_name} is now ONLINE!`;
+            }
+          } catch {}
+        }, 2500);
+      } catch (err) {
+        addNodeOut.textContent = String(err);
+      }
+    });
+  }
+
+  // Self-service 2: 1-Click 90s Pairing Code Generator
+  let pairTick = null;
+  const pairBtn = document.getElementById('issue-pair-btn');
+  const pairOut = document.getElementById('pair-code-out');
+  if (pairBtn && pairOut) {
+    pairBtn.addEventListener('click', async () => {
+      if (pairTick) { clearInterval(pairTick); pairTick = null; }
+      pairOut.classList.remove('hide');
+      pairOut.textContent = isZh ? '正在生成...' : 'Generating...';
+      try {
+        const resp = await fetch(`${apiBase()}/api/self-service`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'issue_pair_code', ttl_seconds: 90 }),
+        });
+        const data = await resp.json();
+        pairOut.textContent = '';
+        if (!resp.ok || !data.ok) {
+          pairOut.textContent = data.error || `HTTP ${resp.status}`;
+          return;
+        }
+        const badge = document.createElement('span');
+        badge.className = 'pair-display';
+        badge.textContent = data.code;
+        const cpBtn = document.createElement('button');
+        cpBtn.type = 'button';
+        cpBtn.className = 'btn btn-sm btn-primary';
+        cpBtn.setAttribute('data-copy', data.code);
+        cpBtn.textContent = isZh ? '复制配对码' : 'Copy Code';
+        const remSpan = document.createElement('span');
+        remSpan.className = 'muted xs';
+        pairOut.appendChild(badge);
+        pairOut.appendChild(cpBtn);
+        pairOut.appendChild(remSpan);
+        try { await copyText(data.code); } catch {}
+        let left = Number(data.ttl_seconds || 90);
+        const renderRem = () => {
+          remSpan.textContent = left > 0
+            ? (isZh ? `单次有效 · ${left}s 后过期（已自动复制）` : `Single-use · expires in ${left}s`)
+            : (isZh ? '已过期，请重新生成' : 'Expired');
+        };
+        renderRem();
+        pairTick = setInterval(() => {
+          left -= 1;
+          renderRem();
+          if (left <= 0 && pairTick) { clearInterval(pairTick); pairTick = null; }
+        }, 1000);
+      } catch (err) {
+        pairOut.textContent = String(err);
+      }
+    });
+  }
+
+  // Self-service 3: Owner Password Rotation & Cryptographic Generator
+  const pwForm = document.getElementById('pw-change-form');
+  const genPwBtn = document.getElementById('gen-pw-btn');
+  const newPwInput = document.getElementById('new-pw-input');
+  const pwOut = document.getElementById('pw-change-out');
+  if (genPwBtn && newPwInput) {
+    genPwBtn.addEventListener('click', async () => {
+      const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789-_';
+      const arr = new Uint8Array(24);
+      crypto.getRandomValues(arr);
+      const generated = Array.from(arr, (b) => alphabet[b % alphabet.length]).join('');
+      newPwInput.type = 'text';
+      newPwInput.value = generated;
+      try {
+        await copyText(generated);
+        if (pwOut) {
+          pwOut.classList.remove('hide');
+          pwOut.className = 'flash flash-warn';
+          pwOut.textContent = isZh
+            ? '已随机生成 24 位强密码并复制到剪贴板，请先存入密码库，再输入当前密码点击「保存新密码」。'
+            : 'Generated 24-char password & copied to clipboard. Enter current password and click Save.';
+        }
+      } catch {}
+    });
+  }
+  if (pwForm && pwOut) {
+    pwForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(pwForm);
+      const curPw = String(fd.get('current_password') || '');
+      const nxtPw = String(fd.get('new_password') || '').trim();
+      pwOut.classList.remove('hide');
+      try {
+        const resp = await fetch(`${apiBase()}/api/self-service`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'change_owner_password',
+            current_password: curPw,
+            new_password: nxtPw,
+          }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) {
+          pwOut.className = 'flash flash-bad';
+          pwOut.textContent = data.error || `HTTP ${resp.status}`;
+          return;
+        }
+        pwOut.className = 'flash flash-ok';
+        pwOut.textContent = isZh
+          ? '✓ Owner 密码已热更新生效（其余旧登录会话已自动失效）。'
+          : '✓ Owner password updated immediately.';
+        pwForm.reset();
+        if (newPwInput) newPwInput.type = 'password';
+      } catch (err) {
+        pwOut.className = 'flash flash-bad';
+        pwOut.textContent = String(err);
+      }
+    });
+  }
 
   const permForm = document.getElementById('perm-check-form');
   const permInput = document.getElementById('perm-check-input');
