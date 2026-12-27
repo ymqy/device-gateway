@@ -761,15 +761,119 @@ def test_agent_device_attribution_console_split_and_soft_hints(tmp_path):
     assert console_s["title"].startswith("控制台操作")
     assert console_s["clients"] == ["控制台"]
 
-    # 3. Rendered Hub dashboard shows Hub badge, device/client filter bars, and soft hint pill
+    # 3. Rendered Hub dashboard uses unified fleet chrome (no macmini bias),
+    # device/client filter bars, and soft hint pill
     snap = _sample_snapshot(entries, audit_total=len(entries))
     snap["device_label"] = "macmini"
     snap["hub_self_name"] = "macmini"
+    snap["hub_tools_count"] = 21
+    snap["hub_self_policy"] = {
+        "hub_mode": "normal",
+        "lease_mode": None,
+        "lease_until": None,
+        "lease_active": False,
+        "lease_remaining_seconds": 0,
+        "effective_mode": "normal",
+    }
     snap["fleet_nodes"] = [
-        {"name": "macbook", "online": True, "effective_mode": "normal", "hub_mode": "normal"}
+        {
+            "name": "macbook",
+            "online": True,
+            "effective_mode": "normal",
+            "hub_mode": "normal",
+            "tool_count": 23,
+            "uptime_seconds": 7200,
+            "disk": {"freeBytes": 200 * 1024**3},
+        }
+    ]
+    snap["tools"] = [
+        {
+            "name": "device.info",
+            "title": "Device info",
+            "native": True,
+            "read_only": True,
+            "nodes": ["macmini", "macbook"],
+        },
+        {
+            "name": "fs.read",
+            "title": "Read file",
+            "native": True,
+            "read_only": True,
+            "nodes": ["macmini", "macbook"],
+        },
+        {
+            "name": "gui.js",
+            "title": "GUI JS",
+            "native": False,
+            "read_only": False,
+            "nodes": ["macbook"],
+        },
+        {
+            "name": "gui.js_reset",
+            "title": "GUI Reset",
+            "native": False,
+            "read_only": False,
+            "nodes": ["macbook"],
+        },
+    ]
+    snap["capability_profiles"] = [
+        {
+            "name": "macmini",
+            "role": "hub",
+            "online": True,
+            "tools": [t for t in snap["tools"] if "macmini" in t["nodes"]],
+            "mount_details": [
+                {
+                    "name": "gui",
+                    "status": "disabled",
+                    "enabled": False,
+                    "toolCount": 0,
+                    "command": "~/.local/share/lcu/current/bin/lcu mcp",
+                    "transport": "MCP stdio",
+                }
+            ],
+            "installed_adapters": ["opencode", "shell"],
+            "skills_count": 6,
+            "profiles_count": 0,
+            "jobs_max": 2,
+            "roots": [],
+        },
+        {
+            "name": "macbook",
+            "role": "node",
+            "online": True,
+            "tools": snap["tools"],
+            "mount_details": [
+                {
+                    "name": "gui",
+                    "status": "connected",
+                    "enabled": True,
+                    "toolCount": 2,
+                    "command": "~/.local/share/lcu/current/bin/lcu mcp",
+                    "transport": "MCP stdio",
+                }
+            ],
+            "installed_adapters": ["claude", "codex", "opencode", "shell"],
+            "skills_count": 10,
+            "profiles_count": 1,
+            "jobs_max": 2,
+            "roots": [],
+        },
     ]
     html = render_audit_dashboard(snap, day="2026-12-26", show_logout=True, lang="zh")
-    assert "<h1>DeviceGateway</h1><span class='brand-ver'>中枢: macmini</span>" in html
+    assert "<title>DeviceGateway 总控台</title>" in html
+    assert "<h1>DeviceGateway</h1><span class='brand-ver'>v" in html
+    assert "中枢: macmini" not in html
+    assert "统一入口与多机网格" in html
+    assert "Reverse WS Mesh" in html
+    assert "data-cap-filter='all'" in html
+    assert "data-cap-filter='macmini'" in html
+    assert "data-cap-filter='macbook'" in html
+    assert "已连接: macbook" in html
+    assert "未启用: macmini" in html
+    assert "<option value='*' selected>全部设备（对比试测）</option>" in html
+    assert "name='node_name' value='macmini'" in html
+    assert "200.0 GB 可用" in html
     assert "Gemini → macmini、macbook" in html
     assert "调用方: Gemini" in html
     assert "目标设备: macmini、macbook" in html
@@ -778,6 +882,22 @@ def test_agent_device_attribution_console_split_and_soft_hints(tmp_path):
     assert "data-sclient-filter='Gemini'" in html
     assert "data-anode-filter='macmini'" in html
     assert "data-aclient-filter='控制台'" in html
+
+    # Verify unified capability aggregation reports gui connected when macbook has it enabled
+    fleet_doms = {d["id"]: d for d in build_capability_domains(snap, lang="zh")}
+    assert fleet_doms["sys"]["backend"] == "macmini · macbook"
+    assert fleet_doms["mount:gui"]["status"] == "connected"
+    assert len(fleet_doms["mount:gui"]["tools"]) == 2
+    assert "claude" in fleet_doms["orch"]["backend"]
+
+    macmini_doms = {
+        d["id"]: d for d in build_capability_domains(snap, lang="zh", node_filter="macmini")
+    }
+    assert macmini_doms["mount:gui"]["status"] == "disabled"
+    macbook_doms = {
+        d["id"]: d for d in build_capability_domains(snap, lang="zh", node_filter="macbook")
+    }
+    assert macbook_doms["mount:gui"]["status"] == "connected"
 
     # 4. Default 4-zone baseline table is always rendered without misleading (0) tab badge
     assert "内置默认基线规则（常驻生效）" in html

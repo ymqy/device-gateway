@@ -995,3 +995,234 @@ async def test_fleet_path_rules_live_sync_and_remote_check_path_e2e(tmp_path: Pa
                     assert (blocked_dir / "synced.txt").read_text(encoding="utf-8") == (
                         "live-push-ok\n"
                     )
+
+
+async def test_unified_fleet_console_parity_e2e(tmp_path: Path) -> None:
+    """Verify v0.4.9 unified fleet parity:
+    1. Hub-self independent per-node mode (read_only / locked / 15m lease) without affecting workers
+    2. Multi-device `check-path?node=*` live comparison across Hub + online worker
+    3. Cross-node snapshot `GET /diff` & `POST action=undo_snapshot` restoring worker file from Hub
+    4. Worker background job visibility & remote `cancel_job` RPC from Hub console
+    """
+    hub_home = tmp_path / "unified_hub"
+    hub_ws = tmp_path / "unified_hub_ws"
+    hub_ws.mkdir()
+    worker_home = tmp_path / "unified_worker"
+    worker_ws = tmp_path / "unified_worker_ws"
+    worker_ws.mkdir()
+    target_file = worker_ws / "demo.txt"
+    target_file.write_text("original-v1\n", encoding="utf-8")
+
+    with running_gateway(
+        hub_home, config_extra={"deviceName": "hub-mini", "roots": [str(hub_ws)]}
+    ) as hub:
+        tok_out = _invoke_with_home(
+            hub_home, ["node", "token", "--name", "worker-mac", "--mode", "normal"]
+        )
+        assert tok_out.exit_code == 0, tok_out.output
+        code = re.search(r"enrollment code:\s+([A-Z0-9-]+)", tok_out.output).group(1)
+        join_res = _invoke_with_home(
+            worker_home,
+            [
+                "join",
+                f"{hub.base}/{SECRET}",
+                "--name",
+                "worker-mac",
+                "--token",
+                code,
+                "--max-mode",
+                "normal",
+            ],
+        )
+        assert join_res.exit_code == 0, join_res.output
+        worker_cfg = json.loads((worker_home / "config.jsonc").read_text(encoding="utf-8"))
+        worker_extra = {
+            "deviceName": "worker-mac",
+            "roots": [str(worker_ws)],
+            "hub": worker_cfg["hub"],
+            "mounts": {},
+        }
+        with running_gateway(worker_home, config_extra=worker_extra):
+            _wait_nodes_online(hub, {"worker-mac"})
+
+            with httpx.Client(base_url=hub.base, timeout=15.0) as http:
+                assert (
+                    http.post(
+                        f"/{SECRET}/audit",
+                        data={"password": PASSWORD},
+                        follow_redirects=False,
+                    ).status_code
+                    == 303
+                )
+
+                # 1. Unified console HTML has neutral title, symmetric hub-self controls,
+                # worker uptime/disk telemetry, and fleet capability filter bar.
+                html = http.get(f"/{SECRET}/audit").text
+                assert "<title>DeviceGateway 总控台</title>" in html
+                assert "中枢: hub-mini" not in html
+                assert "name='node_name' value='hub-mini'" in html
+                assert "data-cap-filter='all'" in html
+                assert "data-cap-filter='worker-mac'" in html
+                assert "<option value='*' selected>全部设备（对比试测）</option>" in html
+
+                # 2. Multi-device check-path?node=* evaluates both hub-mini & worker-mac live
+                multi_resp = http.get(
+                    f"/{SECRET}/audit/check-path",
+                    params={"path": "~/Documents/test.md", "node": "*"},
+                )
+                assert multi_resp.status_code == 200
+                mj = multi_resp.json()
+                assert mj["ok"] is True and mj["multi"] is True
+                by_node = {r["node"]: r for r in mj["results"]}
+                assert set(by_node) == {"hub-mini", "worker-mac"}
+                assert by_node["hub-mini"]["online"] is True
+                assert by_node["worker-mac"]["online"] is True
+
+                # 3. Hub-self independent per-node mode (read_only / locked / lease)
+                assert (
+                    http.post(
+                        f"/{SECRET}/audit",
+                        data={
+                            "action": "set_node_mode",
+                            "view": "fleet",
+                            "node_name": "hub-mini",
+                            "hub_mode": "read_only",
+                        },
+                        follow_redirects=False,
+                    ).status_code
+                    == 303
+                )
+                root_url = f"{hub.base}/{SECRET}/mcp"
+                tok, _ = _issue_scoped_token(
+                    http,
+                    resource_url=root_url,
+                    grants={"hub-mini": "normal", "worker-mac": "normal"},
+                )
+                async with _mcp_at_url(root_url, tok["access_token"]) as sess:
+                    # Hub-self write is blocked, while worker-mac write succeeds!
+                    hub_wr = await call_tool_json(
+                        sess,
+                        "fs.write",
+                        {
+                            "node": "hub-mini",
+                            "path": str(hub_ws / "blocked.txt"),
+                            "content": "nope",
+                        },
+                    )
+                    assert hub_wr["ok"] is False
+                    assert hub_wr["rule"] == "hub_node:read_only"
+
+                    w_wr = await call_tool_json(
+                        sess,
+                        "fs.write",
+                        {
+                            "node": "worker-mac",
+                            "path": str(target_file),
+                            "content": "updated-v2\n",
+                        },
+                    )
+                    assert w_wr["ok"] is True
+                    snap_id = str(w_wr["snapshot_id"])
+                    assert target_file.read_text(encoding="utf-8") == "updated-v2\n"
+
+                    # Hub-self locked blocks even device.info; 15m lease unlocks it
+                    assert (
+                        http.post(
+                            f"/{SECRET}/audit",
+                            data={
+                                "action": "set_node_mode",
+                                "view": "fleet",
+                                "node_name": "hub-mini",
+                                "hub_mode": "locked",
+                            },
+                            follow_redirects=False,
+                        ).status_code
+                        == 303
+                    )
+                    hub_locked = await call_tool_json(sess, "device.info", {"node": "hub-mini"})
+                    assert hub_locked["ok"] is False
+                    assert hub_locked["rule"] == "hub_node:locked"
+
+                    assert (
+                        http.post(
+                            f"/{SECRET}/audit",
+                            data={
+                                "action": "unlock_node_lease",
+                                "view": "fleet",
+                                "node_name": "hub-mini",
+                                "lease_mode": "normal",
+                                "ttl_seconds": "900",
+                            },
+                            follow_redirects=False,
+                        ).status_code
+                        == 303
+                    )
+                    hub_unlk = await call_tool_json(sess, "device.info", {"node": "hub-mini"})
+                    assert hub_unlk["ok"] is True
+
+                    # 4. Cross-node snapshot Diff & Undo from Hub console
+                    diff_r = http.get(
+                        f"/{SECRET}/audit/diff", params={"snapshot_id": snap_id}
+                    )
+                    assert diff_r.status_code == 200
+                    dj = diff_r.json()
+                    assert dj["ok"] is True
+                    assert dj["node"] == "worker-mac"
+                    assert "-original-v1" in dj["diff"]
+                    assert "+updated-v2" in dj["diff"]
+
+                    undo_r = http.post(
+                        f"/{SECRET}/audit",
+                        data={"action": "undo_snapshot", "snapshot_id": snap_id},
+                        follow_redirects=False,
+                    )
+                    assert undo_r.status_code == 303
+                    assert target_file.read_text(encoding="utf-8") == "original-v1\n"
+
+                    # 5. Remote worker background job appears in Hub console & can be cancelled
+                    job_res = await call_tool_json(
+                        sess,
+                        "job.start",
+                        {
+                            "node": "worker-mac",
+                            "agent": "shell",
+                            "prompt": "sleep 25",
+                            "cwd": str(worker_ws),
+                        },
+                    )
+                    assert job_res["ok"] is True
+                    jid = str(job_res["job_id"])
+
+                    deadline = time.time() + 6.0
+                    found_in_html = False
+                    while time.time() < deadline:
+                        j_html = http.get(f"/{SECRET}/audit?view=jobs").text
+                        if f"id='job-{jid}'" in j_html and "worker-mac" in j_html:
+                            found_in_html = True
+                            break
+                        time.sleep(0.2)
+                    assert found_in_html, "worker job did not appear in Hub console"
+
+                    cancel_r = http.post(
+                        f"/{SECRET}/audit",
+                        data={
+                            "action": "cancel_job",
+                            "view": "jobs",
+                            "node": "worker-mac",
+                            "job_id": jid,
+                        },
+                        follow_redirects=False,
+                    )
+                    assert cancel_r.status_code == 303
+
+                    st_deadline = time.time() + 6.0
+                    final_st = ""
+                    while time.time() < st_deadline:
+                        st_res = await call_tool_json(
+                            sess, "job.status", {"node": "worker-mac", "job_id": jid}
+                        )
+                        final_st = str(st_res.get("state") or "")
+                        if final_st == "cancelled":
+                            break
+                        time.sleep(0.15)
+                    assert final_st == "cancelled"

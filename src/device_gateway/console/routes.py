@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -62,38 +63,16 @@ def _epoch_local_day(ts: object) -> str:
 
 
 def _suggested_paths() -> list[str]:
-    home = Path.home()
-    seen: set[str] = set()
-    out: list[str] = []
-
-    def _add_portable(rel: str) -> None:
-        clean = rel.strip("/")
-        if not clean:
-            return
-        target = home / clean
-        if not target.is_dir():
-            return
-        real = Path(os.path.realpath(target))
-        zone, _ = fs_guard.classify_path(real)
-        if zone == fs_guard.Zone.SECRET:
-            return
-        portable = f"~/{clean}"
-        if portable in seen:
-            return
-        seen.add(portable)
-        out.append(portable)
-
-    for name in ("dev", "Desktop", "Downloads", "Documents", "srv", "Projects", "work"):
-        _add_portable(name)
-    dev_dir = home / "dev"
-    if dev_dir.is_dir():
-        with contextlib.suppress(OSError):
-            for child in sorted(dev_dir.iterdir()):
-                if child.is_dir() and not child.name.startswith("."):
-                    _add_portable(f"dev/{child.name}")
-                    if len(out) >= 30:
-                        break
-    return out
+    return [
+        "~/dev",
+        "~/srv",
+        "~/Desktop",
+        "~/Downloads",
+        "~/Documents",
+        "~/Pictures",
+        "~/.agents",
+        "/tmp",
+    ]
 
 
 def build_console_snapshot(
@@ -181,7 +160,22 @@ def build_console_snapshot(
         if isinstance(e.get("args"), dict)
     } - {""}
 
-    all_jobs_pool = db.recent_jobs(300)
+    hub_self_name = cfg.resolved_node_name()
+    fleet_snap = node_registry.fleet_snapshot() if node_registry is not None else []
+    has_fleet = bool(fleet_snap)
+
+    local_jobs_pool = [{**dict(j), "node": hub_self_name} for j in db.recent_jobs(300)]
+    remote_jobs_pool: list[dict[str, Any]] = []
+    for fn in fleet_snap:
+        fn_name = str(fn["name"])
+        for rj in fn.get("recent_jobs") or []:
+            if isinstance(rj, dict):
+                remote_jobs_pool.append({**dict(rj), "node": str(rj.get("node") or fn_name)})
+    all_jobs_pool = sorted(
+        [*local_jobs_pool, *remote_jobs_pool],
+        key=lambda item: float(item.get("created_at") or 0.0),
+        reverse=True,
+    )
     recent_jobs = [dict(j) for j in all_jobs_pool[:30]]
     job_by_id = {str(j["id"]): j for j in all_jobs_pool}
     keep_jobs: set[str] = set()
@@ -203,11 +197,33 @@ def build_console_snapshot(
                 cur = str(job_by_id[cur].get("parent_job_id") or "")
     day_jobs = [dict(j) for j in all_jobs_pool if str(j["id"]) in keep_jobs]
     for j in recent_jobs:
-        j["log_tail"] = "" if j.get("result") else _tail_text(str(j.get("log_path", "")))
+        if "log_tail" not in j:
+            j["log_tail"] = "" if j.get("result") else _tail_text(str(j.get("log_path", "")))
     for j in day_jobs:
-        j["log_tail"] = "" if j.get("result") else _tail_text(str(j.get("log_path", "")))
+        if "log_tail" not in j:
+            j["log_tail"] = "" if j.get("result") else _tail_text(str(j.get("log_path", "")))
 
-    all_wfs_pool = db.recent_workflow_runs(60)
+    local_wfs_pool = [{**dict(w), "node": hub_self_name} for w in db.recent_workflow_runs(60)]
+    for w in local_wfs_pool:
+        w["steps"] = db.get_workflow_steps(str(w["id"]))
+        with contextlib.suppress(ValueError):
+            w["events"] = json.loads(w.get("events_json") or "[]")
+        w.setdefault("events", [])
+    remote_wfs_pool: list[dict[str, Any]] = []
+    for fn in fleet_snap:
+        fn_name = str(fn["name"])
+        for rw in fn.get("recent_workflows") or []:
+            if isinstance(rw, dict):
+                w_copy = dict(rw)
+                w_copy["node"] = str(w_copy.get("node") or fn_name)
+                w_copy.setdefault("steps", [])
+                w_copy.setdefault("events", [])
+                remote_wfs_pool.append(w_copy)
+    all_wfs_pool = sorted(
+        [*local_wfs_pool, *remote_wfs_pool],
+        key=lambda item: float(item.get("created_at") or 0.0),
+        reverse=True,
+    )
     recent_wfs = [dict(w) for w in all_wfs_pool[:20]]
     day_workflows = [
         dict(w)
@@ -217,12 +233,6 @@ def build_console_snapshot(
         or _epoch_local_day(w.get("created_at")) == day
         or _epoch_local_day(w.get("finished_at")) == day
     ]
-    for w_list in (recent_wfs, day_workflows):
-        for w in w_list:
-            w["steps"] = db.get_workflow_steps(str(w["id"]))
-            with contextlib.suppress(ValueError):
-                w["events"] = json.loads(w.get("events_json") or "[]")
-            w.setdefault("events", [])
 
     avail_days = (
         sorted((p.stem for p in audit_dir.glob("*.jsonl") if p.is_file()), reverse=True)
@@ -253,11 +263,14 @@ def build_console_snapshot(
         "viewer_local": is_local,
     }
 
-    restored_snaps = [
+    restored_snaps_raw = [
         str(s["id"]) for s in db.recent_snapshots(300) if s.get("restored_at") is not None
     ]
-    hub_self_name = cfg.resolved_node_name()
-    fleet_snap = node_registry.fleet_snapshot() if node_registry is not None else []
+    for fn in fleet_snap:
+        for rsid in fn.get("restored_snapshots") or []:
+            if isinstance(rsid, str) and rsid:
+                restored_snaps_raw.append(rsid)
+    restored_snaps = list(dict.fromkeys(restored_snaps_raw))
     online_by_node: dict[str, bool] = {
         hub_self_name: True,
         **{str(n["name"]): bool(n.get("online")) for n in fleet_snap},
@@ -293,7 +306,7 @@ def build_console_snapshot(
         for r in raw_fleet_rules:
             scope_val = str(r.get("scope") or "*")
             raw_p = str(r["path"])
-            if scope_val in ("*", hub_self_name):
+            if scope_val == hub_self_name or (scope_val == "*" and not has_fleet):
                 rp = fs_guard.expand_portable_path_local(raw_p)
                 zone, _ = fs_guard.classify_path(rp)
                 exists_local = os.path.lexists(rp)
@@ -323,6 +336,17 @@ def build_console_snapshot(
                     "node_online": node_online,
                 }
             )
+    job_counts = dict(db.count_jobs_by_state())
+    for rj in remote_jobs_pool:
+        st = str(rj.get("state") or "")
+        if st:
+            job_counts[st] = job_counts.get(st, 0) + 1
+    wf_counts = dict(db.count_workflows_by_state())
+    for rw in remote_wfs_pool:
+        st = str(rw.get("state") or "")
+        if st:
+            wf_counts[st] = wf_counts.get(st, 0) + 1
+
     scoped_roots_by_node: dict[str, list[str]] = {}
     if cfg.roots:
         scoped_roots_by_node[hub_self_name] = list(cfg.roots)
@@ -333,6 +357,7 @@ def build_console_snapshot(
     return {
         "version": __version__,
         "safety_mode": db.get_safety_mode(),
+        "hub_self_policy": db.get_hub_self_policy(),
         "device": dev,
         "device_label": cfg.deviceName,
         "mounts": mount_statuses,
@@ -347,10 +372,10 @@ def build_console_snapshot(
         "jobs_max": cfg.jobs.maxConcurrent,
         "jobs": recent_jobs,
         "day_jobs": day_jobs,
-        "job_counts": db.count_jobs_by_state(),
+        "job_counts": job_counts,
         "workflows": recent_wfs,
         "day_workflows": day_workflows,
-        "workflow_counts": db.count_workflows_by_state(),
+        "workflow_counts": wf_counts,
         "audit_entries": audit_entries,
         "audit_total": audit_total,
         "restored_snapshots": restored_snaps,
@@ -408,6 +433,8 @@ def _compute_state_sig(
                 n["max_mode"],
                 n["node_safety_mode"],
                 n["tool_count"],
+                [(j["id"], j.get("state")) for j in (n.get("recent_jobs") or [])[:3]],
+                [(w["id"], w.get("state")) for w in (n.get("recent_workflows") or [])[:2]],
             )
             for n in node_registry.fleet_snapshot()
         ]
@@ -424,6 +451,7 @@ def _compute_state_sig(
     blob = json.dumps(
         {
             "mode": db.get_safety_mode(),
+            "hub_self": db.get_hub_self_policy()["effective_mode"],
             "mounts": mounts.statuses(),
             "jc": db.count_jobs_by_state(),
             "wc": db.count_workflows_by_state(),
@@ -496,17 +524,57 @@ async def handle_console_action(
             return f"{lbl} {res['workflow_id']} ({res['state']})", ""
         return "", str(res.get("error") or ("工作流启动失败" if zh else "workflow run failed"))
 
+    def _find_remote_task_node(kind: str, tid: str) -> str:
+        if node_registry is None or not tid:
+            return ""
+        field_name = "recent_jobs" if kind == "job" else "recent_workflows"
+        for fn in node_registry.fleet_snapshot():
+            if not fn.get("online"):
+                continue
+            for item in fn.get(field_name) or []:
+                if isinstance(item, dict) and str(item.get("id") or "") == tid:
+                    return str(fn["name"])
+        return ""
+
     if action == "resume_workflow":
         wf_id = str(get_f("workflow_id") or "")
-        res = await workflow_manager.run(resume_id=wf_id, wait_seconds=3.0)
+        target_node = str(get_f("node") or "").strip()
+        if (
+            target_node
+            and target_node != hub_self_name
+            and node_registry is not None
+        ):
+            res = await node_registry.control_remote_task(target_node, "resume_workflow", wf_id)
+        else:
+            res = await workflow_manager.run(resume_id=wf_id, wait_seconds=3.0)
+            if not res.get("ok") and node_registry is not None:
+                remote_node = _find_remote_task_node("workflow", wf_id)
+                if remote_node:
+                    res = await node_registry.control_remote_task(
+                        remote_node, "resume_workflow", wf_id
+                    )
         if res.get("ok"):
             lbl = "已从断点恢复工作流" if zh else "Resumed workflow"
-            return f"{lbl} {wf_id} ({res['state']})", ""
+            return f"{lbl} {wf_id} ({res.get('state', 'running')})", ""
         return "", str(res.get("error") or ("恢复工作流失败" if zh else "workflow resume failed"))
 
     if action == "cancel_workflow":
         wf_id = str(get_f("workflow_id") or "")
-        res = await workflow_manager.cancel(wf_id)
+        target_node = str(get_f("node") or "").strip()
+        if (
+            target_node
+            and target_node != hub_self_name
+            and node_registry is not None
+        ):
+            res = await node_registry.control_remote_task(target_node, "cancel_workflow", wf_id)
+        else:
+            res = await workflow_manager.cancel(wf_id)
+            if not res.get("ok") and node_registry is not None:
+                remote_node = _find_remote_task_node("workflow", wf_id)
+                if remote_node:
+                    res = await node_registry.control_remote_task(
+                        remote_node, "cancel_workflow", wf_id
+                    )
         if res.get("ok"):
             return f"{'已取消工作流' if zh else 'Cancelled workflow'} {wf_id}", ""
         return "", str(res.get("error") or ("取消工作流失败" if zh else "workflow cancel failed"))
@@ -541,10 +609,24 @@ async def handle_console_action(
 
     if action == "cancel_job":
         job_id = str(get_f("job_id") or "")
-        res = await anyio.to_thread.run_sync(job_manager.cancel, job_id)
+        target_node = str(get_f("node") or "").strip()
+        if (
+            target_node
+            and target_node != hub_self_name
+            and node_registry is not None
+        ):
+            res = await node_registry.control_remote_task(target_node, "cancel_job", job_id)
+        else:
+            res = await anyio.to_thread.run_sync(job_manager.cancel, job_id)
+            if not res.get("ok") and node_registry is not None:
+                remote_node = _find_remote_task_node("job", job_id)
+                if remote_node:
+                    res = await node_registry.control_remote_task(
+                        remote_node, "cancel_job", job_id
+                    )
         if res.get("ok"):
             lbl = "已取消作业" if zh else "Cancelled job"
-            return f"{lbl} {job_id} ({res['state']})", ""
+            return f"{lbl} {job_id} ({res.get('state', 'cancelled')})", ""
         return "", str(res.get("error") or ("取消作业失败" if zh else "job cancel failed"))
 
     if action == "undo_snapshot":
@@ -552,9 +634,18 @@ async def handle_console_action(
         if snapshots is None or not sid:
             return "", "缺少快照编号。" if zh else "Missing snapshot_id."
         res = await anyio.to_thread.run_sync(lambda: snapshots.restore(snapshot_id=sid))
+        if (
+            not res.get("ok")
+            and "not found" in str(res.get("error") or "").lower()
+            and node_registry is not None
+        ):
+            remote = await node_registry.restore_snapshot_across_fleet(sid)
+            if remote is not None:
+                res = remote
         if res.get("ok"):
+            node_sfx = f" [{res['node']}]" if res.get("node") else ""
             lbl = "已还原快照" if zh else "Restored snapshot"
-            return f"{lbl} {sid} -> {res.get('path')}", ""
+            return f"{lbl} {sid}{node_sfx} -> {res.get('path')}", ""
         return "", str(res.get("error") or ("还原失败" if zh else "snapshot restore failed"))
 
     if action == "upsert_path_rule":
@@ -695,7 +786,10 @@ async def handle_console_action(
         hub_mode = str(get_f("hub_mode") or "").strip().lower()
         if not node_name or hub_mode not in HUB_NODE_MODES:
             return "", "节点名或档位无效。" if zh else "Invalid node name or mode."
-        updated = await anyio.to_thread.run_sync(db.set_hub_node_mode, node_name, hub_mode)
+        if hub_self_name and node_name == hub_self_name:
+            updated = await anyio.to_thread.run_sync(db.set_hub_self_mode, hub_mode)
+        else:
+            updated = await anyio.to_thread.run_sync(db.set_hub_node_mode, node_name, hub_mode)
         if updated is None:
             return "", f"{'未知节点' if zh else 'Unknown node'}: {node_name}"
         if record_audit_fn is not None:
@@ -711,7 +805,7 @@ async def handle_console_action(
                     "duration_ms": 0.0,
                 },
             )
-        lbl = "已切换节点 Hub 档位" if zh else "Updated node Hub mode"
+        lbl = "已切换设备权限档位" if zh else "Updated device mode"
         return f"{lbl}: {node_name} -> {hub_mode}", ""
 
     if action == "unlock_node_lease":
@@ -723,9 +817,14 @@ async def handle_console_action(
             ttl = 900
         if not node_name or lease_mode not in HUB_LEASE_MODES:
             return "", "节点名或解锁档位无效。" if zh else "Invalid node name or lease mode."
-        updated = await anyio.to_thread.run_sync(
-            lambda: db.set_hub_node_lease(node_name, lease_mode=lease_mode, ttl_seconds=ttl)
-        )
+        if hub_self_name and node_name == hub_self_name:
+            updated = await anyio.to_thread.run_sync(
+                lambda: db.set_hub_self_lease(lease_mode=lease_mode, ttl_seconds=ttl)
+            )
+        else:
+            updated = await anyio.to_thread.run_sync(
+                lambda: db.set_hub_node_lease(node_name, lease_mode=lease_mode, ttl_seconds=ttl)
+            )
         if updated is None:
             return "", f"{'未知节点' if zh else 'Unknown node'}: {node_name}"
         if record_audit_fn is not None:
@@ -743,7 +842,7 @@ async def handle_console_action(
             )
         mins = max(1, round(ttl / 60))
         msg = (
-            f"已临时解锁节点 {node_name} ({lease_mode}，{mins} 分钟后自动恢复默认档位)"
+            f"已临时解锁设备 {node_name} ({lease_mode}，{mins} 分钟后自动恢复默认档位)"
             if zh
             else f"Temporarily unlocked {node_name} ({lease_mode} for {mins}m)"
         )
@@ -751,7 +850,10 @@ async def handle_console_action(
 
     if action == "clear_node_lease":
         node_name = str(get_f("node_name") or "").strip()
-        cleared = await anyio.to_thread.run_sync(db.clear_hub_node_lease, node_name)
+        if hub_self_name and node_name == hub_self_name:
+            cleared = await anyio.to_thread.run_sync(db.clear_hub_self_lease)
+        else:
+            cleared = await anyio.to_thread.run_sync(db.clear_hub_node_lease, node_name)
         if not cleared:
             return "", f"{'未知节点' if zh else 'Unknown node'}: {node_name}"
         if record_audit_fn is not None:
@@ -1108,15 +1210,118 @@ def register_console_routes(
             )
         )
         registered = await list_tools_fn()
-        snapshot["tools"] = [
+        hub_self_name = str(snapshot.get("hub_self_name") or cfg.resolved_node_name())
+        hub_tools = [
             {
                 "name": t.name,
                 "title": t.title or t.name,
                 "native": not mounts.owns_tool(t.name),
                 "read_only": bool(t.annotations and t.annotations.read_only_hint),
+                "nodes": [hub_self_name],
             }
             for t in registered
         ]
+        snapshot["hub_tools_count"] = len(hub_tools)
+        fleet_nodes = list(snapshot.get("fleet_nodes") or [])
+        if fleet_nodes:
+            base_native_tools = [
+                {
+                    "name": t["name"],
+                    "title": t["title"],
+                    "native": True,
+                    "read_only": t["read_only"],
+                }
+                for t in hub_tools
+                if t["native"]
+            ]
+            cap_profiles: list[dict[str, Any]] = [
+                {
+                    "name": hub_self_name,
+                    "role": "hub",
+                    "online": True,
+                    "tools": [
+                        {
+                            "name": t["name"],
+                            "title": t["title"],
+                            "native": t["native"],
+                            "read_only": t["read_only"],
+                            "nodes": [hub_self_name],
+                        }
+                        for t in hub_tools
+                    ],
+                    "mount_details": list(snapshot.get("mount_details") or []),
+                    "installed_adapters": [
+                        str(a["name"])
+                        for a in (snapshot.get("adapters") or [])
+                        if a.get("installed")
+                    ],
+                    "skills_count": len(snapshot.get("skills") or []),
+                    "profiles_count": len(snapshot.get("profiles") or []),
+                    "jobs_max": int(snapshot.get("jobs_max") or 2),
+                    "roots": list(cfg.roots),
+                }
+            ]
+            for fn in fleet_nodes:
+                fn_name = str(fn["name"])
+                fn_mounts = [
+                    dict(m) for m in (fn.get("mount_details") or []) if isinstance(m, dict)
+                ]
+                fn_mprefixes = tuple(
+                    f"{m['name']}."
+                    for m in fn_mounts
+                    if isinstance(m.get("name"), str) and m["name"]
+                )
+                raw_ts = fn.get("tools_summary") or []
+                if raw_ts:
+                    fn_tools = [
+                        {
+                            "name": str(item["name"]),
+                            "title": str(item.get("title") or item["name"]),
+                            "native": not str(item["name"]).startswith(fn_mprefixes),
+                            "read_only": bool(item.get("read_only")),
+                            "nodes": [fn_name],
+                        }
+                        for item in raw_ts
+                        if isinstance(item, dict) and item.get("name")
+                    ]
+                else:
+                    fn_tools = [{**bt, "nodes": [fn_name]} for bt in base_native_tools]
+                cap_profiles.append(
+                    {
+                        "name": fn_name,
+                        "role": "node",
+                        "online": bool(fn.get("online")),
+                        "tools": fn_tools,
+                        "mount_details": fn_mounts,
+                        "installed_adapters": list(fn.get("installed_adapters") or []),
+                        "skills_count": len(fn.get("skills") or []),
+                        "profiles_count": int(fn.get("profiles_count") or 0),
+                        "jobs_max": int(fn.get("jobs_max") or 2),
+                        "roots": list(fn.get("roots") or []),
+                    }
+                )
+            merged_tools: dict[str, dict[str, Any]] = {}
+            for prof in cap_profiles:
+                pname = str(prof["name"])
+                for t_item in prof["tools"]:
+                    tname = str(t_item["name"])
+                    if tname not in merged_tools:
+                        merged_tools[tname] = {
+                            "name": tname,
+                            "title": t_item["title"],
+                            "native": bool(t_item["native"]),
+                            "read_only": bool(t_item["read_only"]),
+                            "nodes": [pname],
+                        }
+                    else:
+                        if pname not in merged_tools[tname]["nodes"]:
+                            merged_tools[tname]["nodes"].append(pname)
+                        if not t_item["native"]:
+                            merged_tools[tname]["native"] = False
+            snapshot["capability_profiles"] = cap_profiles
+            snapshot["tools"] = list(merged_tools.values())
+        else:
+            snapshot["tools"] = hub_tools
         entries = snapshot["audit_entries"]
         latest_ts = str(entries[0].get("ts") or "") if entries else ""
         sig = await anyio.to_thread.run_sync(
@@ -1183,6 +1388,14 @@ def register_console_routes(
             return JSONResponse({"ok": False, "error": "unavailable"}, status_code=501)
         sid = str(request.query_params.get("snapshot_id") or "").strip()
         res = await anyio.to_thread.run_sync(lambda: snapshots.diff(snapshot_id=sid))
+        if (
+            not res.get("ok")
+            and "not found" in str(res.get("error") or "").lower()
+            and node_registry is not None
+        ):
+            remote = await node_registry.diff_snapshot_across_fleet(sid)
+            if remote is not None:
+                res = remote
         return JSONResponse(res, headers=no_index_hdrs)
 
     async def _serve_check_path_api(request: Request) -> Response:
@@ -1193,32 +1406,51 @@ def register_console_routes(
         raw = str(request.query_params.get("path") or "")
         target_node = str(request.query_params.get("node") or "").strip()
         hub_self_name = cfg.resolved_node_name()
-        if not target_node or target_node == hub_self_name:
-            res = await anyio.to_thread.run_sync(fs_guard.evaluate_path_access, cfg, raw)
-            if res.get("ok"):
-                res = {
-                    **res,
-                    "node": hub_self_name,
-                    "online": True,
-                    "offline_estimate": False,
-                }
-            return JSONResponse(res, headers=no_index_hdrs)
 
-        if node_registry is not None and node_registry.is_online(target_node):
-            live_res = await node_registry.check_remote_path(target_node, raw)
-            if live_res is not None:
-                return JSONResponse(live_res, headers=no_index_hdrs)
+        async def _eval_single(node_name: str) -> tuple[dict[str, Any], int]:
+            if not node_name or node_name == hub_self_name:
+                res = await anyio.to_thread.run_sync(fs_guard.evaluate_path_access, cfg, raw)
+                if res.get("ok"):
+                    res = {
+                        **res,
+                        "node": hub_self_name,
+                        "online": True,
+                        "offline_estimate": False,
+                    }
+                return res, 200
+            if node_registry is not None and node_registry.is_online(node_name):
+                live_res = await node_registry.check_remote_path(node_name, raw)
+                if live_res is not None:
+                    return live_res, 200
+            exists = await anyio.to_thread.run_sync(db.get_hub_node, node_name)
+            if exists is None:
+                return {"ok": False, "error": f"unknown node: {node_name}"}, 404
+            specs = await anyio.to_thread.run_sync(
+                db.effective_fleet_rules_for_node, node_name
+            )
+            est = fs_guard.evaluate_offline_node_path(raw, specs, node_name=node_name)
+            return est, 200
 
-        exists = await anyio.to_thread.run_sync(db.get_hub_node, target_node)
-        if exists is None:
+        if target_node == "*":
+            fleet_names = (
+                [str(n["name"]) for n in node_registry.fleet_snapshot()]
+                if node_registry is not None
+                else []
+            )
+            all_targets = [hub_self_name, *fleet_names]
+            pairs = await asyncio.gather(*(_eval_single(nm) for nm in all_targets))
+            results = [item for item, _ in pairs]
+            if not raw.strip():
+                first_err = next((r for r in results if not r.get("ok")), None)
+                if first_err is not None:
+                    return JSONResponse(first_err, headers=no_index_hdrs)
             return JSONResponse(
-                {"ok": False, "error": f"unknown node: {target_node}"},
-                status_code=404,
+                {"ok": True, "multi": True, "path": raw, "results": results},
                 headers=no_index_hdrs,
             )
-        specs = await anyio.to_thread.run_sync(db.effective_fleet_rules_for_node, target_node)
-        est = fs_guard.evaluate_offline_node_path(raw, specs, node_name=target_node)
-        return JSONResponse(est, headers=no_index_hdrs)
+
+        res, status = await _eval_single(target_node)
+        return JSONResponse(res, status_code=status, headers=no_index_hdrs)
 
     async def _serve_self_service_api(request: Request) -> Response:
         if not _plane_allowed(request):

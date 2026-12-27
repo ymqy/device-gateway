@@ -425,6 +425,10 @@ def _render_workflows_section(workflows: list[dict[str, Any]], day: str, lang: s
         fail_cls = " fail-card" if w["state"] in ("failed", "cancelled") else ""
         state_cls = f" state-{_esc(str(w['state']))}"
 
+        wf_node = str(w.get("node") or "").strip()
+        wf_node_input = (
+            f"<input type='hidden' name='node' value='{_esc(wf_node)}'>" if wf_node else ""
+        )
         ctrl = ""
         if w["state"] == "running":
             ctrl = (
@@ -432,6 +436,7 @@ def _render_workflows_section(workflows: list[dict[str, Any]], day: str, lang: s
                 f"data-confirm='{_esc(t(lang, 'confirm_cancel_wf'))}'>"
                 "<input type='hidden' name='action' value='cancel_workflow'>"
                 "<input type='hidden' name='view' value='jobs'>"
+                f"{wf_node_input}"
                 f"<input type='hidden' name='workflow_id' value='{_esc(w['id'])}'>"
                 f"<button type='submit' class='btn btn-danger btn-sm'>{_esc(t(lang, 'cancel'))}"
                 "</button></form>"
@@ -441,6 +446,7 @@ def _render_workflows_section(workflows: list[dict[str, Any]], day: str, lang: s
                 "<form method='post' action='' class='inline-form'>"
                 "<input type='hidden' name='action' value='resume_workflow'>"
                 "<input type='hidden' name='view' value='jobs'>"
+                f"{wf_node_input}"
                 f"<input type='hidden' name='workflow_id' value='{_esc(w['id'])}'>"
                 f"<button type='submit' class='btn btn-primary btn-sm'>"
                 f"{_esc(t(lang, 'resume_wf'))}</button></form>"
@@ -491,11 +497,13 @@ def _render_workflows_section(workflows: list[dict[str, Any]], day: str, lang: s
             else ""
         )
         wf_dur = _fmt_elapsed(w.get("created_at"), w.get("finished_at"), str(w["state"]), lang)
+        wf_node_pill = _pill(wf_node, "acc") if wf_node else ""
         cards.append(
             f"<div class='wf-card{state_cls}{fail_cls}' id='wf-{_esc(w['id'])}'>"
             "<div class='panel-head' style='margin-bottom:6px'><div>"
             f"<code>{_esc(w['id'])}</code> "
             f"{'<strong>' + _esc(w['name']) + '</strong> ' if w.get('name') else ''}"
+            f"{wf_node_pill} "
             f"{_state_pill(str(w['state']), lang)} {_pill(str(w['mode']), 'info')} "
             f"{step_pill} {hit_pill}"
             "</div><div class='actions'>"
@@ -573,6 +581,10 @@ def _render_jobs_section(
         if j.get("effort"):
             lineage.append(_pill(f"effort:{j['effort']}", "pill-muted"))
 
+        j_node = str(j.get("node") or "").strip()
+        j_node_input = (
+            f"<input type='hidden' name='node' value='{_esc(j_node)}'>" if j_node else ""
+        )
         btns: list[str] = []
         if j["state"] in ("running", "queued"):
             btns.append(
@@ -580,6 +592,7 @@ def _render_jobs_section(
                 f"data-confirm='{_esc(t(lang, 'confirm_cancel_job'))}'>"
                 "<input type='hidden' name='action' value='cancel_job'>"
                 "<input type='hidden' name='view' value='jobs'>"
+                f"{j_node_input}"
                 f"<input type='hidden' name='job_id' value='{_esc(j['id'])}'>"
                 f"<button type='submit' class='btn btn-danger btn-sm'>{_esc(t(lang, 'cancel'))}"
                 "</button></form>"
@@ -606,10 +619,12 @@ def _render_jobs_section(
             if j.get("exit_code") is not None
             else ""
         )
+        j_node_pill = _pill(j_node, "acc") if j_node else ""
         cards.append(
             f"<div class='job-card{state_cls}{fail_cls}' id='job-{_esc(j['id'])}'>"
             "<div class='panel-head' style='margin-bottom:4px'><div>"
             f"<code>{_esc(j['id'])}</code> · <strong>{_esc(j['agent'])}</strong> "
+            f"{j_node_pill} "
             f"{_state_pill(str(j['state']), lang)} {err_kind} "
             f"{_pill(str(j.get('mode') or 'workspace_write'), 'info')} {exit_pill}"
             "</div><div class='actions'>"
@@ -1155,23 +1170,74 @@ def _render_protocol_layer(snapshot: dict[str, Any], lang: str) -> str:
         if zh
         else f"{access_n} access · {refresh_n} refresh tokens"
     )
-    roots_title = (
-        ", ".join(roots) if roots else ("默认四区安全基线" if zh else "Default 4-Zone Baseline")
-    )
-    roots_pill = (
-        _pill(f"{len(roots)} {'个文件根目录' if zh else 'FS roots'}", "ok")
-        if roots
-        else _pill("四区安全基线" if zh else "4-Zone Baseline", "ok")
-    )
+    fleet_nodes = list(snapshot.get("fleet_nodes") or [])
+    has_fleet = bool(fleet_nodes)
+    hub_self = str(snapshot.get("hub_self_name") or snapshot["device"].get("deviceName") or "hub")
+    scoped_roots = snapshot.get("scoped_roots_by_node") or {}
+    if has_fleet:
+        device_total = 1 + len(fleet_nodes)
+        online_total = 1 + sum(1 for n in fleet_nodes if n.get("online"))
+        head_meta = (
+            f"{online_total}/{device_total} {'台设备在线' if zh else 'devices online'}"
+        )
+        card1_label = "统一入口与多机网格" if zh else "Unified Ingress & Fleet Mesh"
+        card1_val = f"{_pill(transport, 'info')}{_pill('Reverse WS Mesh', 'acc')}"
+        node_ep = (
+            f"{public_url}/<pathSecret>/nodes/<device>/mcp"
+            if public_url
+            else "/<pathSecret>/nodes/<device>/mcp"
+        )
+        card1_endpoints = (
+            f"<div class='sm'><code>{_esc(public_url + mcp_path if public_url else mcp_path)}"
+            "</code></div>"
+            f"<div class='xs muted' style='margin-top:2px'><code>{_esc(node_ep)}</code></div>"
+        )
+        host_meta = (
+            f"已纳管 {device_total} 台设备（{online_total} 在线）· 中枢宿主 {hub_self}"
+            if zh
+            else f"{device_total} devices ({online_total} online) · Hub on {hub_self}"
+        )
+        if scoped_roots:
+            roots_title = " · ".join(f"{k}: {', '.join(v)}" for k, v in scoped_roots.items())
+            roots_pill = _pill(
+                "存在单机根目录限制" if zh else "Local roots active",
+                "warn",
+            )
+        else:
+            roots_title = (
+                "全舰队默认四区安全基线" if zh else "Fleet Default 4-Zone Baseline"
+            )
+            roots_pill = _pill(
+                "全舰队四区安全基线" if zh else "Fleet 4-Zone Baseline",
+                "ok",
+            )
+        extra_guard = _pill("三层权限隔离" if zh else "3-Layer Ceiling", "info")
+    else:
+        dev = snapshot["device"]
+        os_info, disk = dev["os"], dev["disk"]
+        free_gb = round(disk["freeBytes"] / (1024**3), 1)
+        head_meta = local_listen or "localhost"
+        card1_label = "入口协议与宿主机" if zh else "Ingress & Host"
+        card1_val = _pill(transport, "info")
+        card1_endpoints = (
+            f"<div class='sm'><code>{_esc(public_url + mcp_path if public_url else mcp_path)}"
+            "</code></div>"
+        )
+        host_meta = (
+            f"{_human_os_label(os_info)} · "
+            f"{t(lang, 'uptime')} {_fmt_uptime(int(dev['uptimeSeconds']), lang)} · "
+            f"{t(lang, 'disk')} {disk['usedPercent']}% ({free_gb} GB {t(lang, 'free')})"
+        )
+        roots_title = (
+            ", ".join(roots) if roots else ("默认四区安全基线" if zh else "Default 4-Zone Baseline")
+        )
+        roots_pill = (
+            _pill(f"{len(roots)} {'个文件根目录' if zh else 'FS roots'}", "ok")
+            if roots
+            else _pill("四区安全基线" if zh else "4-Zone Baseline", "ok")
+        )
+        extra_guard = ""
 
-    dev = snapshot["device"]
-    os_info, disk = dev["os"], dev["disk"]
-    free_gb = round(disk["freeBytes"] / (1024**3), 1)
-    host_meta = (
-        f"{_human_os_label(os_info)} · "
-        f"{t(lang, 'uptime')} {_fmt_uptime(int(dev['uptimeSeconds']), lang)} · "
-        f"{t(lang, 'disk')} {disk['usedPercent']}% ({free_gb} GB {t(lang, 'free')})"
-    )
     client_sum = (
         f"{len(clients)} {'客户端' if zh else 'clients'}"
         if clients
@@ -1183,14 +1249,13 @@ def _render_protocol_layer(snapshot: dict[str, Any], lang: str) -> str:
         "<div class='layer-title'>"
         "<span class='layer-caret'>▸</span>"
         f"<span>{_esc(t(lang, 'l01_title'))}</span>"
-        f"<span class='muted xs'>· {_esc(client_sum)} · {_esc(local_listen or 'localhost')}</span>"
+        f"<span class='muted xs'>· {_esc(client_sum)} · {_esc(head_meta)}</span>"
         "</div></summary>"
         "<div class='layer-fold-body'><div class='proto-grid'>"
         "<div class='proto-card'>"
-        f"<div class='proto-label'>{'入口协议与宿主机' if zh else 'Ingress & Host'}</div>"
-        f"<div class='proto-val'>{_pill(transport, 'info')}</div>"
-        f"<div class='sm'><code>{_esc(public_url + mcp_path if public_url else mcp_path)}</code>"
-        "</div>"
+        f"<div class='proto-label'>{_esc(card1_label)}</div>"
+        f"<div class='proto-val'>{card1_val}</div>"
+        f"{card1_endpoints}"
         f"<div class='muted xs'>{_esc(host_meta)}</div>"
         "</div>"
         "<div class='proto-card'>"
@@ -1202,7 +1267,7 @@ def _render_protocol_layer(snapshot: dict[str, Any], lang: str) -> str:
         "<div class='proto-card'>"
         f"<div class='proto-label'>{'安全边界与策略护栏' if zh else 'Guardrails & Policy'}</div>"
         f"<div class='meta-pills' style='margin-top:2px' title='{_esc(roots_title)}'>"
-        f"{roots_pill}"
+        f"{roots_pill}{extra_guard}"
         + (_pill("rm → ~/.Trash", "ok") if rm_trash else "")
         + _pill(f"{deny_n} {'条拒绝规则' if zh else 'deny rules'}", "info" if deny_n else "")
         + shell_pill
@@ -1213,86 +1278,163 @@ def _render_protocol_layer(snapshot: dict[str, Any], lang: str) -> str:
 
 def _render_capabilities_layer(snapshot: dict[str, Any], lang: str) -> str:
     zh = lang != "en"
-    tools = snapshot["tools"]
-    domains = build_capability_domains(snapshot, lang)
-    native_n = sum(1 for item in tools if item["native"])
-    mount_n = len(tools) - native_n
+    cap_profiles = [
+        p for p in (snapshot.get("capability_profiles") or []) if isinstance(p, dict)
+    ]
+    all_node_names = [str(p["name"]) for p in cap_profiles]
 
-    cards: list[str] = []
-    for dom in domains:
-        dom_tools = dom["tools"]
-        st = str(dom["status"])
-        if st in ("ready", "connected"):
-            st_pill = _state_pill("READY" if st == "ready" else "connected", lang)
-        elif st in ("limited", "restarting"):
-            st_pill = _pill(
-                ("受限/未配置" if zh else "Limited")
-                if st == "limited"
-                else _STATE_ZH.get(st, st) if zh else st,
-                "warn",
+    def _render_pane_parts(
+        pane_tools: list[dict[str, Any]],
+        pane_domains: list[dict[str, Any]],
+        *,
+        show_node_badges: bool,
+        prefix_lbl: str = "",
+    ) -> tuple[str, str]:
+        native_n = sum(1 for item in pane_tools if item.get("native", True))
+        mount_n = len(pane_tools) - native_n
+        cards: list[str] = []
+        for dom in pane_domains:
+            dom_tools = dom["tools"]
+            st = str(dom["status"])
+            if st in ("ready", "connected"):
+                st_pill = _state_pill("READY" if st == "ready" else "connected", lang)
+            elif st in ("limited", "restarting"):
+                st_pill = _pill(
+                    ("受限/未配置" if zh else "Limited")
+                    if st == "limited"
+                    else (_STATE_ZH.get(st, st) if zh else st),
+                    "warn",
+                )
+            else:
+                st_pill = _state_pill(st, lang)
+
+            tool_tags = "".join(
+                f"<span class='cap-tool-tag'>{_esc(item['name'])}</span>"
+                for item in dom_tools[:6]
             )
-        else:
-            st_pill = _state_pill(st, lang)
+            if len(dom_tools) > 6:
+                tool_tags += f"<span class='cap-tool-tag muted'>+{len(dom_tools) - 6}</span>"
 
-        tool_tags = "".join(
-            f"<span class='cap-tool-tag'>{_esc(item['name'])}</span>"
-            for item in dom_tools[:6]
-        )
-        if len(dom_tools) > 6:
-            tool_tags += f"<span class='cap-tool-tag muted'>+{len(dom_tools) - 6}</span>"
+            hl_pills = "".join(_pill(h, "") for h in dom["highlights"])
+            ro_rw = (
+                f"{len(dom_tools)} {'个工具' if zh else 'tools'} · "
+                f"{dom['read_only_count']} {'只读' if zh else 'RO'} / "
+                f"{dom['write_count']} {'可写' if zh else 'RW'}"
+            )
+            cards.append(
+                "<div class='cap-card'>"
+                "<div class='cap-head'>"
+                f"<div><strong>{_esc(dom['title'])}</strong>"
+                f"<div class='cap-proto'>{_pill(dom['protocol'], 'acc')}"
+                f"<code>{_esc(dom['backend'])}</code></div></div>"
+                f"{st_pill}</div>"
+                f"<div class='muted xs'>{_esc(ro_rw)}</div>"
+                + (
+                    f"<div class='meta-pills' style='margin-top:0'>{hl_pills}</div>"
+                    if hl_pills
+                    else ""
+                )
+                + (f"<div class='cap-tools'>{tool_tags}</div>" if tool_tags else "")
+                + "</div>"
+            )
 
-        hl_pills = "".join(_pill(h, "") for h in dom["highlights"])
-        ro_rw = (
-            f"{len(dom_tools)} {'个工具' if zh else 'tools'} · "
-            f"{dom['read_only_count']} {'只读' if zh else 'RO'} / "
-            f"{dom['write_count']} {'可写' if zh else 'RW'}"
+        tool_chips: list[str] = []
+        for t_item in pane_tools:
+            node_badge = ""
+            if show_node_badges and len(all_node_names) >= 2:
+                tnodes = [str(n) for n in (t_item.get("nodes") or [])]
+                if tnodes and len(tnodes) < len(all_node_names):
+                    node_badge = _pill(", ".join(tnodes), "acc")
+                elif tnodes:
+                    node_badge = _pill("全部设备" if zh else "All", "pill-muted")
+            ro_pill = (
+                _pill(t(lang, "ro"), "ok")
+                if t_item.get("read_only")
+                else _pill(t(lang, "rw"), "warn")
+            )
+            tool_chips.append(
+                "<div class='tool-chip'>"
+                "<div style='display:flex;justify-content:space-between;"
+                "align-items:center;gap:6px'>"
+                f"<code>{_esc(t_item['name'])}</code>"
+                f"<div class='actions' style='gap:4px'>{node_badge}{ro_pill}</div>"
+                f"</div><div class='muted sm' style='margin-top:4px'>"
+                f"{_esc(t_item['title'])}</div></div>"
+            )
+        tools_drawer = (
+            "<details class='stack-drawer'>"
+            f"<summary>{_esc(t(lang, 'tools_drawer_prefix'))} {len(pane_tools)} "
+            f"{_esc(t(lang, 'tools_drawer_suffix'))}</summary>"
+            f"<div class='tool-grid'>{''.join(tool_chips)}</div></details>"
+            if tool_chips
+            else ""
         )
-        cards.append(
-            "<div class='cap-card'>"
-            "<div class='cap-head'>"
-            f"<div><strong>{_esc(dom['title'])}</strong>"
-            f"<div class='cap-proto'>{_pill(dom['protocol'], 'acc')}"
-            f"<code>{_esc(dom['backend'])}</code></div></div>"
-            f"{st_pill}</div>"
-            f"<div class='muted xs'>{_esc(ro_rw)}</div>"
-            + (f"<div class='meta-pills' style='margin-top:0'>{hl_pills}</div>" if hl_pills else "")
-            + (f"<div class='cap-tools'>{tool_tags}</div>" if tool_tags else "")
-            + "</div>"
+        cap_sum = (
+            f"共 {len(pane_tools)} 个工具 · {native_n} 原生 + {mount_n} 挂载"
+            if zh
+            else f"{len(pane_tools)} tools · {native_n} native + {mount_n} mounted"
         )
+        ready_n = sum(1 for d in pane_domains if str(d["status"]) in ("ready", "connected"))
+        dom_sum = (
+            f" · {ready_n}/{len(pane_domains)} {'就绪' if zh else 'ready'}"
+            if pane_domains
+            else ""
+        )
+        full_sum = f"{prefix_lbl}{cap_sum}{dom_sum}"
+        body = f"<div class='cap-grid'>{''.join(cards)}</div>{tools_drawer}"
+        return body, full_sum
 
-    tool_cards = "".join(
-        "<div class='tool-chip'>"
-        "<div style='display:flex;justify-content:space-between;align-items:center;gap:6px'>"
-        f"<code>{_esc(t_item['name'])}</code>"
-        f"{_pill(t(lang, 'ro'), 'ok') if t_item['read_only'] else _pill(t(lang, 'rw'), 'warn')}"
-        f"</div><div class='muted sm' style='margin-top:4px'>{_esc(t_item['title'])}</div></div>"
-        for t_item in tools
+    all_tools = list(snapshot.get("tools") or [])
+    all_domains = build_capability_domains(snapshot, lang)
+    all_body, all_sum = _render_pane_parts(
+        all_tools, all_domains, show_node_badges=len(cap_profiles) >= 2
     )
-    tools_drawer = (
-        "<details class='stack-drawer'>"
-        f"<summary>{_esc(t(lang, 'tools_drawer_prefix'))} {len(tools)} "
-        f"{_esc(t(lang, 'tools_drawer_suffix'))}</summary>"
-        f"<div class='tool-grid'>{tool_cards}</div></details>"
-        if tool_cards
-        else ""
-    )
-    cap_summary = (
-        f"共 {len(tools)} 个工具 · {native_n} 原生 + {mount_n} 挂载"
-        if zh
-        else f"{len(tools)} tools · {native_n} native + {mount_n} mounted"
-    )
-    ready_n = sum(1 for d in domains if str(d["status"]) in ("ready", "connected"))
-    dom_sum = f" · {ready_n}/{len(domains)} {'就绪' if zh else 'ready'}" if domains else ""
+
+    if len(cap_profiles) >= 2:
+        filter_btns = [
+            "<button type='button' class='pill-btn active' data-cap-filter='all'>"
+            f"{'全部设备汇总' if zh else 'All Devices'}</button>"
+        ]
+        panes = [
+            f"<div data-cap-pane='all' data-cap-sum='{_esc(all_sum)}'>{all_body}</div>"
+        ]
+        for prof in cap_profiles:
+            pname = str(prof["name"])
+            p_online = bool(prof.get("online"))
+            off_sfx = "" if p_online else (" · 离线" if zh else " (offline)")
+            filter_btns.append(
+                f"<button type='button' class='pill-btn' data-cap-filter='{_esc(pname)}'>"
+                f"{_esc(pname)}{_esc(off_sfx)}</button>"
+            )
+            p_domains = build_capability_domains(snapshot, lang, node_filter=pname)
+            p_body, p_sum = _render_pane_parts(
+                list(prof.get("tools") or []),
+                p_domains,
+                show_node_badges=False,
+                prefix_lbl=f"{pname} · ",
+            )
+            panes.append(
+                f"<div class='hide' data-cap-pane='{_esc(pname)}' "
+                f"data-cap-sum='{_esc(p_sum)}'>{p_body}</div>"
+            )
+        filter_bar = (
+            "<div class='cap-filter-bar'>"
+            f"<span class='filter-lbl'>{'设备视角' if zh else 'Scope'}</span>"
+            f"{''.join(filter_btns)}</div>"
+        )
+        inner_html = f"{filter_bar}{''.join(panes)}"
+    else:
+        inner_html = all_body
+
     return (
         "<details id='layer-capabilities' class='layer-sec layer-fold'>"
         "<summary class='layer-head'>"
         "<div class='layer-title'>"
         "<span class='layer-caret'>▸</span>"
         f"<span>{_esc(t(lang, 'l02_title'))}</span>"
-        f"<span class='muted xs'>· {_esc(cap_summary)}{_esc(dom_sum)}</span>"
+        f"<span id='cap-summary-text' class='muted xs'>· {_esc(all_sum)}</span>"
         "</div></summary>"
-        f"<div class='layer-fold-body'><div class='cap-grid'>{''.join(cards)}</div>"
-        f"{tools_drawer}</div></details>"
+        f"<div class='layer-fold-body'>{inner_html}</div></details>"
     )
 
 
@@ -1428,6 +1570,10 @@ def _render_session_detail(
     ctrl_btns: list[str] = []
     if s["kind"] == "job":
         latest_j = s["job_turns"][-1]
+        lj_node = str(latest_j.get("node") or "").strip()
+        lj_node_in = (
+            f"<input type='hidden' name='node' value='{_esc(lj_node)}'>" if lj_node else ""
+        )
         if latest_j["state"] in ("running", "queued"):
             ctrl_btns.append(
                 "<form method='post' action='' class='inline-form' "
@@ -1435,12 +1581,17 @@ def _render_session_detail(
                 "<input type='hidden' name='action' value='cancel_job'>"
                 "<input type='hidden' name='view' value='sessions'>"
                 f"<input type='hidden' name='day' value='{_esc(day)}'>"
+                f"{lj_node_in}"
                 f"<input type='hidden' name='job_id' value='{_esc(latest_j['id'])}'>"
                 f"<button type='submit' class='btn btn-danger btn-sm'>{_esc(t(lang, 'cancel'))}"
                 "</button></form>"
             )
     elif s["kind"] == "workflow" and s.get("workflow_data"):
         wf = s["workflow_data"]
+        wf_node = str(wf.get("node") or "").strip()
+        wf_node_in = (
+            f"<input type='hidden' name='node' value='{_esc(wf_node)}'>" if wf_node else ""
+        )
         if wf["state"] == "running":
             ctrl_btns.append(
                 "<form method='post' action='' class='inline-form' "
@@ -1448,6 +1599,7 @@ def _render_session_detail(
                 "<input type='hidden' name='action' value='cancel_workflow'>"
                 "<input type='hidden' name='view' value='sessions'>"
                 f"<input type='hidden' name='day' value='{_esc(day)}'>"
+                f"{wf_node_in}"
                 f"<input type='hidden' name='workflow_id' value='{_esc(wf['id'])}'>"
                 f"<button type='submit' class='btn btn-danger btn-sm'>{_esc(t(lang, 'cancel'))}"
                 "</button></form>"
@@ -1458,6 +1610,7 @@ def _render_session_detail(
                 "<input type='hidden' name='action' value='resume_workflow'>"
                 "<input type='hidden' name='view' value='sessions'>"
                 f"<input type='hidden' name='day' value='{_esc(day)}'>"
+                f"{wf_node_in}"
                 f"<input type='hidden' name='workflow_id' value='{_esc(wf['id'])}'>"
                 f"<button type='submit' class='btn btn-primary btn-sm'>"
                 f"{_esc(t(lang, 'resume_wf'))}</button></form>"
@@ -2183,8 +2336,10 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
     sim_node_select = ""
     if has_fleet and not is_worker:
         sim_opts = [
+            "<option value='*' selected>"
+            f"{'全部设备（对比试测）' if zh else 'All Devices (Compare)'}</option>",
             f"<option value='{_esc(hub_self)}'>"
-            f"{_esc(hub_self)}（{'中枢 · 在线' if zh else 'Hub · Online'}）</option>"
+            f"{_esc(hub_self)}（{'中枢 · 在线' if zh else 'Hub · Online'}）</option>",
         ]
         for n in fleet_nodes:
             nm = str(n["name"])
@@ -2195,7 +2350,7 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
             )
             sim_opts.append(f"<option value='{_esc(nm)}'>{_esc(nm)}（{st}）</option>")
         sim_node_select = (
-            f"<select id='perm-check-node' style='min-width:170px'>{''.join(sim_opts)}</select>"
+            f"<select id='perm-check-node' style='min-width:185px'>{''.join(sim_opts)}</select>"
         )
 
     sim_html = (
@@ -2225,6 +2380,8 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
 def _render_security_section(snapshot: dict[str, Any], day: str, lang: str) -> str:
     zh = lang != "en"
     grants = snapshot.get("oauth_grants") or []
+    has_fleet = bool(snapshot.get("fleet_nodes"))
+    hub_self = str(snapshot.get("hub_self_name") or "hub")
     revoke_all_btn = ""
     if grants:
         conf_all = (
@@ -2262,7 +2419,12 @@ def _render_security_section(snapshot: dict[str, Any], day: str, lang: str) -> s
                 pills_list.append(_pill(f"{ng['node']} · {mode_lbl}", tone))
             scope_pills = "".join(pills_list) or _pill("无授权设备" if zh else "none", "bad")
         else:
-            scope_pills = _pill("本机读写" if zh else "Local RW", "info")
+            unscoped_lbl = (
+                f"{hub_self} · {'读写' if zh else 'RW'}"
+                if has_fleet
+                else ("本机读写" if zh else "Local RW")
+            )
+            scope_pills = _pill(unscoped_lbl, "info")
         tok_meta = (
             f"{int(g.get('access_count') or 0)} access · {int(g.get('refresh_count') or 0)} refresh"
         )
@@ -2612,9 +2774,17 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         f"{_render_safety_segmented(safety_mode, day, lang)}"
         "<div class='stat-foot'><span class='muted xs'>"
         + (
-            "一键切换所有入口的全局读写或紧急熔断"
-            if zh
-            else "Applies immediately across all incoming MCP calls"
+            (
+                "全舰队总阀门 · 同时约束所有接入设备的读写上限"
+                if zh
+                else "Fleet-wide master ceiling across all connected machines"
+            )
+            if fleet_nodes
+            else (
+                "一键切换所有入口的全局读写或紧急熔断"
+                if zh
+                else "Applies immediately across all incoming MCP calls"
+            )
         )
         + "</span></div></div></div>"
     )
@@ -2669,20 +2839,111 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         else ("Hub Host" if (fleet_nodes or has_ss) else "Local Host")
     )
     hub_mcp_url = str((ss or {}).get("hub_self_mcp_url") or "")
-    hub_mode_lbl = t(
-        lang,
-        "mode_normal"
-        if safety_mode == "normal"
-        else ("mode_ro" if safety_mode == "read_only" else "mode_paused"),
+    hub_tool_cnt = int(snapshot.get("hub_tools_count") or len(tools))
+    hub_policy = (
+        snapshot.get("hub_self_policy")
+        if isinstance(snapshot.get("hub_self_policy"), dict)
+        else {}
     )
-    if hub_mcp_url:
+    hub_base_m = str(hub_policy.get("hub_mode") or "normal")
+    hub_eff_m = str(hub_policy.get("effective_mode") or hub_base_m)
+    hub_lease_active = bool(hub_policy.get("lease_active"))
+
+    if fleet_nodes or has_ss:
+        hub_lease_banner = ""
+        if hub_lease_active:
+            rem_m = max(1, round(int(hub_policy.get("lease_remaining_seconds") or 0) / 60))
+            lease_txt = (
+                f"临时读写解锁中 · 剩余 {rem_m} 分钟"
+                if zh
+                else f"Temporary unlock active · {rem_m}m left"
+            )
+            hub_lease_banner = (
+                "<div class='lease-banner'>"
+                f"<span>{_esc(lease_txt)}</span>"
+                "<form method='post' action='' class='inline-form'>"
+                "<input type='hidden' name='action' value='clear_node_lease'>"
+                "<input type='hidden' name='view' value='fleet'>"
+                f"<input type='hidden' name='node_name' value='{_esc(hub_name)}'>"
+                "<button type='submit' class='btn btn-sm'>"
+                f"{'收回' if zh else 'Revoke'}</button></form></div>"
+            )
+        hub_segs: list[str] = []
+        for m_val, m_lbl, m_tone in (
+            ("locked", "锁定" if zh else "Locked", "tone-bad"),
+            ("read_only", "仅只读" if zh else "Read-Only", "tone-warn"),
+            ("normal", "正常读写" if zh else "Read & Write", "tone-ok"),
+        ):
+            if hub_base_m == m_val and not hub_lease_active:
+                hub_segs.append(f"<span class='seg-item active {m_tone}'>{_esc(m_lbl)}</span>")
+            else:
+                hub_segs.append(
+                    "<form method='post' action='' class='inline-form'>"
+                    "<input type='hidden' name='action' value='set_node_mode'>"
+                    "<input type='hidden' name='view' value='fleet'>"
+                    f"<input type='hidden' name='node_name' value='{_esc(hub_name)}'>"
+                    f"<input type='hidden' name='hub_mode' value='{m_val}'>"
+                    f"<button type='submit' class='seg-item'>{_esc(m_lbl)}</button>"
+                    "</form>"
+                )
+        hub_body_html = (
+            f"{hub_lease_banner}"
+            "<div class='dev-section-lbl'>"
+            f"<span>{'节点访问权限' if zh else 'Access Permission'}</span>"
+            f"<span>{t(lang, 'uptime')} {_esc(uptime_s)} · "
+            f"{free_gb} GB {t(lang, 'free')}</span></div>"
+            f"<div class='seg-track'>{''.join(hub_segs)}</div>"
+        )
+        hub_menu: list[str] = []
+        if not hub_lease_active and hub_eff_m in ("locked", "read_only"):
+            hub_menu.append(
+                "<form method='post' action='' class='inline-form'>"
+                "<input type='hidden' name='action' value='unlock_node_lease'>"
+                "<input type='hidden' name='view' value='fleet'>"
+                f"<input type='hidden' name='node_name' value='{_esc(hub_name)}'>"
+                "<input type='hidden' name='lease_mode' value='normal'>"
+                "<input type='hidden' name='ttl_seconds' value='900'>"
+                "<button type='submit' class='menu-item'>"
+                f"{'临时解锁读写 15 分钟' if zh else 'Unlock RW for 15m'}</button></form>"
+            )
+        hub_menu.append(
+            "<button type='button' class='menu-item' data-goto-view='permissions'>"
+            f"{'目录读写规则' if zh else 'Directory Rules'}</button>"
+        )
+        if hub_mcp_url:
+            hub_primary_foot = (
+                f"<button type='button' class='btn dev-copy-btn' "
+                f"data-copy='{_esc(hub_mcp_url)}'>"
+                f"{'复制专属 MCP 地址' if zh else 'Copy Isolated MCP URL'}</button>"
+            )
+        else:
+            hub_primary_foot = (
+                "<button type='button' class='btn dev-copy-btn' data-goto-view='permissions'>"
+                f"{'管理目录读写规则' if zh else 'Manage Directory Rules'}</button>"
+            )
         hub_foot = (
-            f"<button type='button' class='btn dev-copy-btn' data-copy='{_esc(hub_mcp_url)}'>"
-            f"{'复制专属 MCP 地址' if zh else 'Copy Isolated MCP URL'}</button>"
-            "<button type='button' class='btn' data-goto-view='permissions'>"
-            f"{'目录规则' if zh else 'Rules'}</button>"
+            f"{hub_primary_foot}"
+            "<details class='more-menu'>"
+            f"<summary aria-label='{'更多操作' if zh else 'More actions'}'>⋯</summary>"
+            f"<div class='more-popover'>{''.join(hub_menu)}</div>"
+            "</details>"
         )
     else:
+        hub_mode_lbl = t(
+            lang,
+            "mode_normal"
+            if safety_mode == "normal"
+            else ("mode_ro" if safety_mode == "read_only" else "mode_paused"),
+        )
+        hub_body_html = (
+            "<div class='dev-section-lbl'>"
+            f"<span>{'本机访问状态' if zh else 'Host Access'}</span>"
+            f"<span>{t(lang, 'uptime')} {_esc(uptime_s)} · "
+            f"{free_gb} GB {t(lang, 'free')}</span></div>"
+            "<div class='hub-follow-bar'>"
+            f"<span>{'跟随网关全局阀门' if zh else 'Follows Global Safety Mode'}</span>"
+            f"{_pill(hub_mode_lbl, valve_tone)}</div>"
+        )
         hub_foot = (
             "<button type='button' class='btn dev-copy-btn' data-goto-view='permissions'>"
             f"{'管理目录读写规则' if zh else 'Manage Directory Rules'}</button>"
@@ -2700,21 +2961,13 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         f"{_pill(hub_role, 'acc')}</div>"
         "<div class='dev-meta'>"
         f"<span style='white-space:nowrap'>{_esc(_human_os_label(dev_os))}</span> · "
-        f"<span style='white-space:nowrap'>{len(tools)} {t(lang, 'kpi_tools_unit')}</span>"
+        f"<span style='white-space:nowrap'>{hub_tool_cnt} {t(lang, 'kpi_tools_unit')}</span>"
         "</div>"
         "</div></div>"
         "<span class='status-badge online'><span class='dot pulse'></span>"
         f"{'在线' if zh else 'Online'}</span>"
         "</div>"
-        "<div class='dev-body' style='margin-top:18px'>"
-        "<div class='dev-section-lbl'>"
-        f"<span>{'本机访问状态' if zh else 'Host Access'}</span>"
-        f"<span>{t(lang, 'uptime')} {_esc(uptime_s)} · "
-        f"{free_gb} GB {t(lang, 'free')}</span></div>"
-        "<div class='hub-follow-bar'>"
-        f"<span>{'跟随网关全局阀门' if zh else 'Follows Global Safety Mode'}</span>"
-        f"{_pill(hub_mode_lbl, valve_tone)}</div>"
-        "</div></div>"
+        f"<div class='dev-body' style='margin-top:18px'>{hub_body_html}</div></div>"
         f"<div class='dev-foot'>{hub_foot}</div>"
         "</article>"
     )
@@ -2781,15 +3034,25 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
                     "</form>"
                 )
 
-        if zh:
+        n_disk = n.get("disk") if isinstance(n.get("disk"), dict) else {}
+        n_up = n.get("uptime_seconds")
+        n_telem_parts: list[str] = []
+        if isinstance(n_up, (int, float)) and n_up >= 0:
+            n_telem_parts.append(f"{t(lang, 'uptime')} {_fmt_uptime(int(n_up), lang)}")
+        if isinstance(n_disk.get("freeBytes"), (int, float)) and n_disk["freeBytes"] > 0:
+            n_free_gb = round(int(n_disk["freeBytes"]) / (1024**3), 1)
+            n_telem_parts.append(f"{n_free_gb} GB {t(lang, 'free')}")
+        if n_telem_parts:
+            right_lbl = " · ".join(n_telem_parts)
+        elif zh:
             if eff_m == "locked":
-                eff_lbl = "当前阻断调用"
+                right_lbl = "当前阻断调用"
             elif eff_m == "read_only":
-                eff_lbl = "当前仅允许只读"
+                right_lbl = "当前仅允许只读"
             else:
-                eff_lbl = "当前允许读写"
+                right_lbl = "当前允许读写"
         else:
-            eff_lbl = f"Effective: {eff_m}"
+            right_lbl = f"Effective: {eff_m}"
 
         iso_path = (
             f"{pub}/<pathSecret>/nodes/{nname}/mcp"
@@ -2861,7 +3124,7 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
             f"{lease_banner}"
             "<div class='dev-section-lbl'>"
             f"<span>{'节点访问权限' if zh else 'Access Permission'}</span>"
-            f"<span>{_esc(eff_lbl)}</span></div>"
+            f"<span>{_esc(right_lbl)}</span></div>"
             f"<div class='seg-track'>{''.join(mode_segs)}</div>"
             "</div></div>"
             "<div class='dev-foot'>"
@@ -3129,20 +3392,17 @@ def render_audit_dashboard(
         if raw_label is not None
         else ("" if dev["deviceName"] == "device-gateway" else str(dev["deviceName"]))
     )
-    page_title = (
-        f"{_esc(t(lang, 'console_title'))} ({_esc(dev_label)})"
-        if dev_label
-        else _esc(t(lang, "console_title"))
-    )
     fleet_nodes = snapshot.get("fleet_nodes") or []
     if fleet_nodes:
+        page_title = "DeviceGateway 总控台" if zh else "DeviceGateway Console"
         brand_h1 = "DeviceGateway"
-        hub_badge = (
-            f"<span class='brand-ver'>{'中枢' if zh else 'Hub'}: {_esc(dev_label)}</span>"
-            if dev_label
-            else ""
-        )
+        hub_badge = ""
     else:
+        page_title = (
+            f"{_esc(t(lang, 'console_title'))} ({_esc(dev_label)})"
+            if dev_label
+            else _esc(t(lang, "console_title"))
+        )
         brand_h1 = f"DeviceGateway — {_esc(dev_label)}" if dev_label else "DeviceGateway"
         hub_badge = ""
 

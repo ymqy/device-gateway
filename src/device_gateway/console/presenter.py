@@ -630,16 +630,35 @@ def _domain_counts(dom_tools: list[dict[str, Any]]) -> tuple[int, int]:
     return ro, len(dom_tools) - ro
 
 
-def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list[dict[str, Any]]:
-    zh = lang != "en"
-    tools = list(snapshot.get("tools") or [])
-    proto = snapshot.get("protocol") if isinstance(snapshot.get("protocol"), dict) else {}
-    mount_list = list(snapshot.get("mount_details") or snapshot.get("mounts") or [])
-    adapters = list(snapshot.get("adapters") or [])
-    profiles = list(snapshot.get("profiles") or [])
-    skills = list(snapshot.get("skills") or [])
-    jobs_max = int(snapshot.get("jobs_max") or 2)
+def _shell_highlight(proto: dict[str, Any], snapshot: dict[str, Any], zh: bool) -> str:
+    shell_logged = proto.get(
+        "shell_commands_logged", snapshot.get("shell_commands_logged", False)
+    )
+    viewer_local = bool(proto.get("viewer_local", snapshot.get("viewer_local", True)))
+    if shell_logged:
+        return "命令明文记录" if zh else "cmds logged"
+    if viewer_local:
+        return "本地仅密钥脱敏" if zh else "local: secrets redacted"
+    return "远端隐藏命令" if zh else "remote: cmds hidden"
 
+
+def _build_single_profile_domains(
+    *,
+    tools: list[dict[str, Any]],
+    mount_list: list[dict[str, Any]],
+    installed_adapters: list[str],
+    profiles_count: int,
+    skills_count: int,
+    jobs_max: int,
+    roots: list[str],
+    path_rules: list[dict[str, Any]],
+    proto: dict[str, Any],
+    snapshot: dict[str, Any],
+    lang: str,
+    host_backend: str,
+    fs_title: str | None = None,
+) -> list[dict[str, Any]]:
+    zh = lang != "en"
     mount_names = [str(m.get("name") or "") for m in mount_list if m.get("name")]
     mount_prefixes = tuple(f"{n}." for n in mount_names)
 
@@ -659,24 +678,14 @@ def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list
     deny_n = int(proto.get("deny_rules_count") or 0)
     if deny_n:
         sys_highlights.append(f"{deny_n} 条拒绝规则" if zh else f"{deny_n} deny rules")
-    shell_logged = proto.get(
-        "shell_commands_logged", snapshot.get("shell_commands_logged", False)
-    )
-    viewer_local = bool(proto.get("viewer_local", snapshot.get("viewer_local", True)))
-    if shell_logged:
-        shell_hl = "命令明文记录" if zh else "cmds logged"
-    elif viewer_local:
-        shell_hl = "本地仅密钥脱敏" if zh else "local: secrets redacted"
-    else:
-        shell_hl = "远端隐藏命令" if zh else "remote: cmds hidden"
-    sys_highlights.append(shell_hl)
+    sys_highlights.append(_shell_highlight(proto, snapshot, zh))
     ro, rw = _domain_counts(sys_tools)
     domains.append(
         {
             "id": "sys",
             "title": "系统与终端" if zh else "System & Shell",
             "protocol": "Native MCP",
-            "backend": "本机 Host" if zh else "Local Host",
+            "backend": host_backend,
             "status": "ready",
             "tools": sys_tools,
             "read_only_count": ro,
@@ -685,8 +694,6 @@ def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list
         }
     )
 
-    roots = [str(r) for r in (proto.get("roots") or [])]
-    path_rules = list(snapshot.get("path_rules") or [])
     fs_highlights: list[str] = []
     if path_rules:
         rw_n = sum(1 for r in path_rules if r.get("access") == "read_write")
@@ -712,7 +719,7 @@ def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list
     domains.append(
         {
             "id": "fs",
-            "title": "本地文件系统" if zh else "Local Filesystem",
+            "title": fs_title or ("本地文件系统" if zh else "Local Filesystem"),
             "protocol": "Native MCP",
             "backend": (
                 ("ACL + Roots Guard" if path_rules else "Roots Guard")
@@ -766,10 +773,9 @@ def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list
             }
         )
 
-    installed = [str(a["name"]) for a in adapters if a.get("installed")]
     orch_highlights = [
-        f"{len(profiles)} Profile",
-        f"{len(skills)} Skill",
+        f"{profiles_count} Profile",
+        f"{skills_count} Skill",
         f"maxConcurrent={jobs_max}",
     ]
     ro, rw = _domain_counts(orch_tools)
@@ -778,8 +784,12 @@ def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list
             "id": "orch",
             "title": "异步 Agent 与编排" if zh else "Agents & Workflows",
             "protocol": "Native MCP → CLI / SQLite",
-            "backend": " · ".join(installed) if installed else ("无可用 CLI" if zh else "no CLI"),
-            "status": "ready" if installed else "limited",
+            "backend": (
+                " · ".join(installed_adapters)
+                if installed_adapters
+                else ("无可用 CLI" if zh else "no CLI")
+            ),
+            "status": "ready" if installed_adapters else "limited",
             "tools": orch_tools,
             "read_only_count": ro,
             "write_count": rw,
@@ -811,6 +821,285 @@ def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list
         )
 
     return domains
+
+
+def build_capability_domains(
+    snapshot: dict[str, Any], lang: str = "zh", *, node_filter: str | None = None
+) -> list[dict[str, Any]]:
+    zh = lang != "en"
+    proto = snapshot.get("protocol") if isinstance(snapshot.get("protocol"), dict) else {}
+    path_rules = list(snapshot.get("path_rules") or [])
+    cap_profiles = [
+        p for p in (snapshot.get("capability_profiles") or []) if isinstance(p, dict)
+    ]
+    fleet_nodes = list(snapshot.get("fleet_nodes") or [])
+
+    if cap_profiles and node_filter:
+        target_p = next((p for p in cap_profiles if p.get("name") == node_filter), None)
+        if target_p is not None:
+            node_rules = [
+                r for r in path_rules if str(r.get("scope") or "*") in ("*", node_filter)
+            ]
+            return _build_single_profile_domains(
+                tools=list(target_p.get("tools") or []),
+                mount_list=list(target_p.get("mount_details") or []),
+                installed_adapters=list(target_p.get("installed_adapters") or []),
+                profiles_count=int(target_p.get("profiles_count") or 0),
+                skills_count=int(target_p.get("skills_count") or 0),
+                jobs_max=int(target_p.get("jobs_max") or 2),
+                roots=[str(r) for r in (target_p.get("roots") or [])],
+                path_rules=node_rules,
+                proto=proto,
+                snapshot=snapshot,
+                lang=lang,
+                host_backend=str(target_p.get("name") or node_filter),
+                fs_title="文件系统" if zh else "Filesystem",
+            )
+
+    if cap_profiles and len(cap_profiles) >= 2 and not node_filter:
+        tools = list(snapshot.get("tools") or [])
+        all_names = [str(p["name"]) for p in cap_profiles]
+        online_n = sum(1 for p in cap_profiles if p.get("online"))
+        host_backend = (
+            " · ".join(all_names)
+            if len(all_names) <= 3
+            else (
+                f"{len(all_names)} 台接入设备" if zh else f"{len(all_names)} devices"
+            )
+        )
+        mount_names: list[str] = []
+        for p in cap_profiles:
+            for m in p.get("mount_details") or []:
+                mname = str(m.get("name") or "")
+                if mname and mname not in mount_names:
+                    mount_names.append(mname)
+        mount_prefixes = tuple(f"{n}." for n in mount_names)
+
+        sys_tools = [t for t in tools if str(t.get("name", "")).startswith(("device.", "shell."))]
+        fs_tools = [t for t in tools if str(t.get("name", "")).startswith("fs.")]
+        orch_tools = [
+            t
+            for t in tools
+            if str(t.get("name", "")).startswith(("job.", "workflow.", "skill.", "skills."))
+        ]
+
+        domains: list[dict[str, Any]] = []
+
+        sys_hl = [
+            f"{online_n}/{len(all_names)} {'台设备在线' if zh else 'online'}",
+        ]
+        if proto.get("rm_to_trash", True):
+            sys_hl.append("rm → ~/.Trash")
+        sys_hl.append(_shell_highlight(proto, snapshot, zh))
+        ro, rw = _domain_counts(sys_tools)
+        domains.append(
+            {
+                "id": "sys",
+                "title": "系统与终端" if zh else "System & Shell",
+                "protocol": "Native MCP",
+                "backend": host_backend,
+                "status": "ready",
+                "tools": sys_tools,
+                "read_only_count": ro,
+                "write_count": rw,
+                "highlights": sys_hl,
+            }
+        )
+
+        scoped_roots = snapshot.get("scoped_roots_by_node") or {}
+        fs_hl: list[str] = []
+        if path_rules:
+            rw_n = sum(1 for r in path_rules if r.get("access") == "read_write")
+            ro_n = sum(1 for r in path_rules if r.get("access") == "read")
+            no_n = sum(1 for r in path_rules if r.get("access") == "none")
+            fs_hl.append(
+                f"{len(path_rules)} 条目录规则 ({rw_n} 读写 · {ro_n} 只读 · {no_n} 禁止)"
+                if zh
+                else f"{len(path_rules)} rules ({rw_n} rw · {ro_n} ro · {no_n} none)"
+            )
+        if scoped_roots:
+            restricted_nodes = ", ".join(str(k) for k in scoped_roots)
+            fs_hl.append(
+                f"单机 roots 限制: {restricted_nodes}"
+                if zh
+                else f"Local roots on: {restricted_nodes}"
+            )
+        else:
+            fs_hl.append(
+                "全舰队四区安全基线 · 密钥目录锁定"
+                if zh
+                else "Fleet 4-Zone Baseline · secrets locked"
+            )
+        ro, rw = _domain_counts(fs_tools)
+        domains.append(
+            {
+                "id": "fs",
+                "title": "多机文件系统" if zh else "Fleet Filesystem",
+                "protocol": "Native MCP",
+                "backend": (
+                    "Fleet ACL + 4-Zone Guard" if path_rules else "4-Zone Fleet Guard"
+                ),
+                "status": "ready",
+                "tools": fs_tools,
+                "read_only_count": ro,
+                "write_count": rw,
+                "highlights": fs_hl,
+            }
+        )
+
+        for mname in mount_names:
+            dom_tools = [t for t in tools if str(t.get("name", "")).startswith(f"{mname}.")]
+            ro, rw = _domain_counts(dom_tools)
+            title = (
+                ("GUI 桌面操控 (gui)" if zh else "GUI Desktop Control (gui)")
+                if mname == "gui"
+                else (f"挂载能力 ({mname})" if zh else f"Mounted ({mname})")
+            )
+            connected_nodes: list[str] = []
+            restarting_nodes: list[str] = []
+            disabled_nodes: list[str] = []
+            best_cmd = ""
+            best_transport = "MCP stdio"
+            for p in cap_profiles:
+                pname = str(p["name"])
+                m_entry = next(
+                    (x for x in (p.get("mount_details") or []) if x.get("name") == mname),
+                    None,
+                )
+                if m_entry is None:
+                    disabled_nodes.append(pname)
+                    continue
+                st = str(m_entry.get("status") or "disabled")
+                if not best_cmd and m_entry.get("command"):
+                    best_cmd = str(m_entry["command"])
+                if m_entry.get("transport"):
+                    best_transport = str(m_entry["transport"])
+                if st == "connected":
+                    connected_nodes.append(pname)
+                    if m_entry.get("command"):
+                        best_cmd = str(m_entry["command"])
+                elif st == "restarting" or (m_entry.get("enabled") is True and not p.get("online")):
+                    restarting_nodes.append(pname)
+                else:
+                    disabled_nodes.append(pname)
+            if connected_nodes:
+                agg_status = "connected"
+            elif restarting_nodes:
+                agg_status = "restarting"
+            else:
+                agg_status = "disabled"
+            m_hl: list[str] = []
+            if connected_nodes:
+                m_hl.append(
+                    f"{'已连接' if zh else 'Connected'}: {', '.join(connected_nodes)}"
+                )
+            if restarting_nodes:
+                m_hl.append(
+                    f"{'重连/离线' if zh else 'Pending'}: {', '.join(restarting_nodes)}"
+                )
+            if disabled_nodes:
+                m_hl.append(
+                    f"{'未启用' if zh else 'Disabled'}: {', '.join(disabled_nodes)}"
+                )
+            m_hl.append(
+                f"{len(dom_tools)} {'个挂载工具' if zh else 'mounted tools'}"
+            )
+            domains.append(
+                {
+                    "id": f"mount:{mname}",
+                    "title": title,
+                    "protocol": best_transport,
+                    "backend": best_cmd or mname,
+                    "status": agg_status,
+                    "tools": dom_tools,
+                    "read_only_count": ro,
+                    "write_count": rw,
+                    "highlights": m_hl,
+                }
+            )
+
+        all_adapters = list(
+            dict.fromkeys(
+                a
+                for p in cap_profiles
+                for a in (p.get("installed_adapters") or [])
+                if isinstance(a, str) and a
+            )
+        )
+        total_profiles = sum(int(p.get("profiles_count") or 0) for p in cap_profiles)
+        max_skills = max((int(p.get("skills_count") or 0) for p in cap_profiles), default=0)
+        orch_hl = [
+            f"{total_profiles} Profile",
+            f"{max_skills} Skill",
+            f"{len(all_names)} {'台设备可调度' if zh else 'devices'}",
+        ]
+        ro, rw = _domain_counts(orch_tools)
+        domains.append(
+            {
+                "id": "orch",
+                "title": "异步 Agent 与编排" if zh else "Agents & Workflows",
+                "protocol": "Native MCP → CLI / SQLite",
+                "backend": (
+                    " · ".join(all_adapters)
+                    if all_adapters
+                    else ("无可用 CLI" if zh else "no CLI")
+                ),
+                "status": "ready" if all_adapters else "limited",
+                "tools": orch_tools,
+                "read_only_count": ro,
+                "write_count": rw,
+                "highlights": orch_hl,
+            }
+        )
+
+        known_prefixes = ("device.", "shell.", "fs.", "job.", "workflow.", "skill.", "skills.")
+        extra_tools = [
+            t
+            for t in tools
+            if not str(t.get("name", "")).startswith(known_prefixes)
+            and not str(t.get("name", "")).startswith(mount_prefixes)
+        ]
+        if extra_tools:
+            ro, rw = _domain_counts(extra_tools)
+            domains.append(
+                {
+                    "id": "extra",
+                    "title": "其他工具" if zh else "Other Tools",
+                    "protocol": "Native MCP",
+                    "backend": "Fleet Gateway",
+                    "status": "ready",
+                    "tools": extra_tools,
+                    "read_only_count": ro,
+                    "write_count": rw,
+                    "highlights": [],
+                }
+            )
+        return domains
+
+    # Standalone single-node fallback (or synthetic fleet unit test without capability_profiles)
+    hub_self = str(snapshot.get("hub_self_name") or "").strip()
+    if fleet_nodes and hub_self:
+        names = [hub_self, *[str(n.get("name") or "") for n in fleet_nodes if n.get("name")]]
+        backend_lbl = " · ".join(names[:3])
+    else:
+        backend_lbl = "本机 Host" if zh else "Local Host"
+    installed = [
+        str(a["name"]) for a in (snapshot.get("adapters") or []) if a.get("installed")
+    ]
+    return _build_single_profile_domains(
+        tools=list(snapshot.get("tools") or []),
+        mount_list=list(snapshot.get("mount_details") or snapshot.get("mounts") or []),
+        installed_adapters=installed,
+        profiles_count=len(snapshot.get("profiles") or []),
+        skills_count=len(snapshot.get("skills") or []),
+        jobs_max=int(snapshot.get("jobs_max") or 2),
+        roots=[str(r) for r in (proto.get("roots") or [])],
+        path_rules=path_rules,
+        proto=proto,
+        snapshot=snapshot,
+        lang=lang,
+        host_backend=backend_lbl,
+    )
 
 
 def _format_time_range(

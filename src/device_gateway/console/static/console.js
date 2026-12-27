@@ -1243,6 +1243,72 @@
       span.textContent = label;
       parent.appendChild(span);
     };
+    const renderOnePathResult = (parent, item) => {
+      if (!item || !item.ok) {
+        const errDiv = document.createElement('div');
+        errDiv.className = 'err-inline';
+        errDiv.textContent = (item && item.error) || 'Error';
+        parent.appendChild(errDiv);
+        return;
+      }
+      const top = document.createElement('div');
+      top.className = 'act-head';
+      top.style.gap = '8px';
+      if (item.node) {
+        const nPill = document.createElement('span');
+        nPill.className = 'pill acc';
+        nPill.textContent = item.node;
+        top.appendChild(nPill);
+        if (item.offline_estimate) {
+          const offPill = document.createElement('span');
+          offPill.className = 'pill warn';
+          offPill.textContent = isZh ? '离线 · 静态估算' : 'Offline · Static Estimate';
+          top.appendChild(offPill);
+        } else if (permNode) {
+          const livePill = document.createElement('span');
+          livePill.className = 'pill ok';
+          livePill.textContent = isZh ? '实时检测' : 'Live';
+          top.appendChild(livePill);
+        }
+      }
+      const codeEl = document.createElement('code');
+      codeEl.textContent = item.resolved;
+      top.appendChild(codeEl);
+      const zonePill = document.createElement('span');
+      zonePill.className = 'pill info';
+      zonePill.textContent = `${isZh ? '基准区' : 'Zone'}: ${item.zone} (${item.zone_detail})`;
+      top.appendChild(zonePill);
+      if (item.matched_rule) {
+        const rPill = document.createElement('span');
+        rPill.className = 'pill acc';
+        const mLbl = isZh ? '命中规则' : 'Matched';
+        const sc = item.matched_rule.scope ? ` [${item.matched_rule.scope}]` : '';
+        rPill.textContent = `${mLbl}${sc}: ${item.matched_rule.path} = ${item.matched_rule.access}`;
+        top.appendChild(rPill);
+      }
+      parent.appendChild(top);
+
+      const row = document.createElement('div');
+      row.className = 'meta-pills';
+      row.style.marginTop = '8px';
+      const allowTxt = isZh ? '允许' : 'Allow';
+      const denyTxt = isZh ? '拒绝' : 'Deny';
+      addBadge(row, `${isZh ? '读' : 'Read'}: ${item.read ? allowTxt : denyTxt}`, item.read);
+      addBadge(row, `${isZh ? '写' : 'Write'}: ${item.write ? allowTxt : denyTxt}`, item.write);
+      const delLbl = isZh ? '删(rm)' : 'Delete';
+      addBadge(row, `${delLbl}: ${item.delete ? allowTxt : denyTxt}`, item.delete);
+      parent.appendChild(row);
+
+      const reasons = [item.read_reason, item.write_reason, item.delete_reason].filter(Boolean);
+      if (reasons.length) {
+        const detail = document.createElement('div');
+        detail.className = 'muted xs';
+        detail.style.marginTop = '6px';
+        detail.textContent = reasons.join(' · ');
+        parent.appendChild(detail);
+      }
+    };
+
     permForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       const raw = (permInput.value || '').trim();
@@ -1264,67 +1330,40 @@
           permOut.appendChild(errDiv);
           return;
         }
-        const top = document.createElement('div');
-        top.className = 'act-head';
-        top.style.gap = '8px';
-        if (data.node) {
-          const nPill = document.createElement('span');
-          nPill.className = 'pill acc';
-          nPill.textContent = data.node;
-          top.appendChild(nPill);
-          if (data.offline_estimate) {
-            const offPill = document.createElement('span');
-            offPill.className = 'pill warn';
-            offPill.textContent = isZh ? '离线 · 静态估算' : 'Offline · Static Estimate';
-            top.appendChild(offPill);
-          } else if (permNode) {
-            const livePill = document.createElement('span');
-            livePill.className = 'pill ok';
-            livePill.textContent = isZh ? '实时检测' : 'Live';
-            top.appendChild(livePill);
-          }
-        }
-        const codeEl = document.createElement('code');
-        codeEl.textContent = data.resolved;
-        top.appendChild(codeEl);
-        const zonePill = document.createElement('span');
-        zonePill.className = 'pill info';
-        zonePill.textContent = `${isZh ? '基准区' : 'Zone'}: ${data.zone} (${data.zone_detail})`;
-        top.appendChild(zonePill);
-        if (data.matched_rule) {
-          const rPill = document.createElement('span');
-          rPill.className = 'pill acc';
-          const mLbl = isZh ? '命中规则' : 'Matched';
-          const sc = data.matched_rule.scope ? ` [${data.matched_rule.scope}]` : '';
-          rPill.textContent = `${mLbl}${sc}: ${data.matched_rule.path} = ${data.matched_rule.access}`;
-          top.appendChild(rPill);
-        }
-        permOut.appendChild(top);
-
-        const row = document.createElement('div');
-        row.className = 'meta-pills';
-        row.style.marginTop = '8px';
-        const allowTxt = isZh ? '允许' : 'Allow';
-        const denyTxt = isZh ? '拒绝' : 'Deny';
-        addBadge(row, `${isZh ? '读' : 'Read'}: ${data.read ? allowTxt : denyTxt}`, data.read);
-        addBadge(row, `${isZh ? '写' : 'Write'}: ${data.write ? allowTxt : denyTxt}`, data.write);
-        const delLbl = isZh ? '删(rm)' : 'Delete';
-        addBadge(row, `${delLbl}: ${data.delete ? allowTxt : denyTxt}`, data.delete);
-        permOut.appendChild(row);
-
-        const reasons = [data.read_reason, data.write_reason, data.delete_reason].filter(Boolean);
-        if (reasons.length) {
-          const detail = document.createElement('div');
-          detail.className = 'muted xs';
-          detail.style.marginTop = '6px';
-          detail.textContent = reasons.join(' · ');
-          permOut.appendChild(detail);
+        if (data.multi && Array.isArray(data.results)) {
+          data.results.forEach((item) => {
+            const box = document.createElement('div');
+            box.className = 'perm-multi-row';
+            renderOnePathResult(box, item);
+            permOut.appendChild(box);
+          });
+        } else {
+          renderOnePathResult(permOut, data);
         }
       } catch (err) {
         permOut.textContent = String(err);
       }
     });
   }
+
+  // Unified vs per-device capability scope switcher inside #layer-capabilities
+  const capSummaryEl = document.getElementById('cap-summary-text');
+  document.querySelectorAll('[data-cap-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.getAttribute('data-cap-filter') || 'all';
+      document.querySelectorAll('[data-cap-filter]').forEach((b) => {
+        b.classList.toggle('active', b.getAttribute('data-cap-filter') === target);
+      });
+      document.querySelectorAll('[data-cap-pane]').forEach((pane) => {
+        const match = pane.getAttribute('data-cap-pane') === target;
+        pane.classList.toggle('hide', !match);
+        if (match && capSummaryEl) {
+          const sum = pane.getAttribute('data-cap-sum') || '';
+          if (sum) capSummaryEl.textContent = `· ${sum}`;
+        }
+      });
+    });
+  });
 
   document.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-prefill-rule]');
