@@ -181,39 +181,48 @@ def build_console_snapshot(
         if isinstance(e.get("args"), dict)
     } - {""}
 
-    recent_jobs = db.recent_jobs(30 if day == today_str else 300)
-    if day != today_str:
-        job_by_id = {str(j["id"]): j for j in recent_jobs}
-        keep_jobs: set[str] = set()
-        for j in recent_jobs:
-            jid = str(j["id"])
-            if (
-                jid in ref_job_ids
-                or _epoch_local_day(j.get("created_at")) == day
-                or _epoch_local_day(j.get("finished_at")) == day
-            ):
-                cur = jid
-                while cur and cur in job_by_id and cur not in keep_jobs:
-                    keep_jobs.add(cur)
-                    cur = str(job_by_id[cur].get("parent_job_id") or "")
-        recent_jobs = [j for j in recent_jobs if str(j["id"]) in keep_jobs]
+    all_jobs_pool = db.recent_jobs(300)
+    recent_jobs = [dict(j) for j in all_jobs_pool[:30]]
+    job_by_id = {str(j["id"]): j for j in all_jobs_pool}
+    keep_jobs: set[str] = set()
+    for j in all_jobs_pool:
+        jid = str(j["id"])
+        is_active_today = day == today_str and str(j.get("state") or "") in (
+            "running",
+            "queued",
+        )
+        if (
+            jid in ref_job_ids
+            or is_active_today
+            or _epoch_local_day(j.get("created_at")) == day
+            or _epoch_local_day(j.get("finished_at")) == day
+        ):
+            cur = jid
+            while cur and cur in job_by_id and cur not in keep_jobs:
+                keep_jobs.add(cur)
+                cur = str(job_by_id[cur].get("parent_job_id") or "")
+    day_jobs = [dict(j) for j in all_jobs_pool if str(j["id"]) in keep_jobs]
     for j in recent_jobs:
         j["log_tail"] = "" if j.get("result") else _tail_text(str(j.get("log_path", "")))
+    for j in day_jobs:
+        j["log_tail"] = "" if j.get("result") else _tail_text(str(j.get("log_path", "")))
 
-    recent_wfs = db.recent_workflow_runs(20)
-    if day != today_str:
-        recent_wfs = [
-            w
-            for w in recent_wfs
-            if str(w["id"]) in ref_wf_ids
-            or _epoch_local_day(w.get("created_at")) == day
-            or _epoch_local_day(w.get("finished_at")) == day
-        ]
-    for w in recent_wfs:
-        w["steps"] = db.get_workflow_steps(str(w["id"]))
-        with contextlib.suppress(ValueError):
-            w["events"] = json.loads(w.get("events_json") or "[]")
-        w.setdefault("events", [])
+    all_wfs_pool = db.recent_workflow_runs(60)
+    recent_wfs = [dict(w) for w in all_wfs_pool[:20]]
+    day_workflows = [
+        dict(w)
+        for w in all_wfs_pool
+        if str(w["id"]) in ref_wf_ids
+        or (day == today_str and str(w.get("state") or "") == "running")
+        or _epoch_local_day(w.get("created_at")) == day
+        or _epoch_local_day(w.get("finished_at")) == day
+    ]
+    for w_list in (recent_wfs, day_workflows):
+        for w in w_list:
+            w["steps"] = db.get_workflow_steps(str(w["id"]))
+            with contextlib.suppress(ValueError):
+                w["events"] = json.loads(w.get("events_json") or "[]")
+            w.setdefault("events", [])
 
     avail_days = (
         sorted((p.stem for p in audit_dir.glob("*.jsonl") if p.is_file()), reverse=True)
@@ -337,8 +346,10 @@ def build_console_snapshot(
         "saved_workflows": saved_wfs,
         "jobs_max": cfg.jobs.maxConcurrent,
         "jobs": recent_jobs,
+        "day_jobs": day_jobs,
         "job_counts": db.count_jobs_by_state(),
         "workflows": recent_wfs,
+        "day_workflows": day_workflows,
         "workflow_counts": db.count_workflows_by_state(),
         "audit_entries": audit_entries,
         "audit_total": audit_total,

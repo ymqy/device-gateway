@@ -787,3 +787,22 @@ def test_agent_device_attribution_console_split_and_soft_hints(tmp_path):
     assert "本地 roots 白名单限制生效中" in html_roots
     assert "macmini: ~/dev, ~/srv" in html_roots
 
+    # 5. Empty roots reports healthy 4-zone baseline (never stale `limited`),
+    # progress-bar blocks are collapsed, and `day_jobs` isolates daily sessions from old jobs
+    snap_4z = _sample_snapshot([], audit_total=0)
+    snap_4z["protocol"] = {"roots": []}
+    snap_4z["tools"] = [{"name": "fs.read", "title": "Read", "native": True, "read_only": True}]
+    doms_4z = {d["id"]: d for d in build_capability_domains(snap_4z, lang="zh")}
+    assert doms_4z["fs"]["status"] == "ready"
+    assert "四区安全基线" in doms_4z["fs"]["highlights"][0]
+    assert clean_prompt_preview("mise ████████████████░░ 15/18") == "mise … 15/18"
+
+    snap_4z["day_jobs"] = []
+    snap_4z["day_workflows"] = []
+    html_4z = render_audit_dashboard(snap_4z, day="2026-12-27", show_logout=True, lang="zh")
+    assert "会话工作台 (0)" in html_4z
+    assert "近期作业 (1)" in html_4z
+    assert "四区安全基线" in html_4z
+    assert "0 个文件根目录" not in html_4z
+    assert "<div class='act-sum'>-</div>" not in html_4z
+

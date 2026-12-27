@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 _REDACTED_CMD_RE = re.compile(r"^<\d+\s+words>$")
+_PROGRESS_BAR_RE = re.compile(r"[█░▒▓]{4,}")
 _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.DOTALL)
 _FM_NAME_RE = re.compile(r"^name:\s*['\"]?([^\n'\"]+)['\"]?\s*$", re.MULTILINE)
 
@@ -620,6 +621,7 @@ def clean_prompt_preview(prompt: str, max_chars: int = 160) -> str:
             prefix = f"[skill:{name_m.group(1).strip()}] "
         rest = text[match.end() :].strip()
         text = rest or fm_body
+    text = _PROGRESS_BAR_RE.sub("…", text)
     return _clip(f"{prefix}{text}", max_chars)
 
 
@@ -702,16 +704,22 @@ def build_capability_domains(snapshot: dict[str, Any], lang: str = "zh") -> list
             if zh
             else f"{len(roots)} roots: {preview}"
         )
-    elif not path_rules:
-        fs_highlights.append("未配置 roots (仅限拒绝)" if zh else "No roots configured")
+    else:
+        fs_highlights.append(
+            "四区安全基线 · 密钥目录锁定" if zh else "4-Zone Baseline · secrets locked"
+        )
     ro, rw = _domain_counts(fs_tools)
     domains.append(
         {
             "id": "fs",
             "title": "本地文件系统" if zh else "Local Filesystem",
             "protocol": "Native MCP",
-            "backend": "ACL + Roots Guard" if path_rules else "Roots Guard",
-            "status": "ready" if (roots or path_rules) else "limited",
+            "backend": (
+                ("ACL + Roots Guard" if path_rules else "Roots Guard")
+                if roots
+                else ("ACL + 4-Zone Guard" if path_rules else "4-Zone Guard")
+            ),
+            "status": "ready",
             "tools": fs_tools,
             "read_only_count": ro,
             "write_count": rw,
