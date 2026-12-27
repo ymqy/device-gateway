@@ -518,9 +518,15 @@ def test_render_audit_dashboard_three_layers_sessions_and_xss():
     snap["jobs"][0]["prompt"] = f"hello {xss}"
     html = render_audit_dashboard(snap, day="2026-12-02", show_logout=False, lang="zh")
 
-    # Strict top-down 3-layer order: Protocol (01) -> Capabilities (02) -> Sessions (03)
-    assert html.index("id='layer-protocol'") < html.index("id='layer-capabilities'")
-    assert html.index("id='layer-capabilities'") < html.index("id='layer-sessions'")
+    # Clean 3-tab layout: Fleet (with Capabilities) -> Activity (with Sessions) -> Access (Protocol)
+    assert html.index("data-page-panel='fleet'") < html.index("data-page-panel='activity'")
+    assert html.index("data-page-panel='activity'") < html.index("data-page-panel='access'")
+    assert "id='layer-capabilities'" in html
+    assert "id='layer-sessions'" in html
+    assert "id='layer-protocol'" in html
+    assert "data-nav-page='dispatch'" not in html
+    assert "任务派发" not in html
+    assert "L1–L4" not in html
 
     # Protocol & Capabilities details rendered cleanly without leaking secrets
     assert "MCP Streamable HTTP" in html
@@ -801,7 +807,7 @@ def test_agent_device_attribution_console_split_and_soft_hints(tmp_path):
     snap_4z["day_workflows"] = []
     html_4z = render_audit_dashboard(snap_4z, day="2026-12-27", show_logout=True, lang="zh")
     assert "会话工作台 (0)" in html_4z
-    assert "近期作业 (1)" in html_4z
+    assert "后台作业 (1)" in html_4z
     assert "四区安全基线" in html_4z
     assert "0 个文件根目录" not in html_4z
     assert "<div class='act-sum'>-</div>" not in html_4z

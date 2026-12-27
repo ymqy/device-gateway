@@ -193,23 +193,21 @@
     setInterval(tickLive, 1000);
   }
 
-  // 2-Level Workspace Navigation: Top Primary Pages (fleet | activity | access | dispatch)
+  // 2-Level Workspace Navigation: Top Primary Pages (fleet | activity | access)
   // + Sub-tabs inside each secondary page
   const viewToPage = {
     fleet: 'fleet',
     sessions: 'activity',
     audit: 'activity',
+    jobs: 'activity',
+    workflows: 'activity',
     security: 'access',
     permissions: 'access',
-    launcher_view: 'dispatch',
-    jobs: 'dispatch',
-    workflows: 'dispatch',
   };
   const pageDefaultView = () => ({
     fleet: null,
     activity: 'sessions',
     access: document.querySelector('[data-view="security"]') ? 'security' : 'permissions',
-    dispatch: 'launcher_view',
   });
   const lastSubViewByPage = {};
   let activePage = 'fleet';
@@ -252,9 +250,10 @@
       setPage('fleet');
       return;
     }
-    const parent = viewToPage[view];
+    const norm = view === 'workflows' ? 'jobs' : view;
+    const parent = viewToPage[norm];
     if (parent) {
-      setPage(parent, view);
+      setPage(parent, norm);
     }
   };
 
@@ -660,10 +659,6 @@
   const autoBtn = document.getElementById('auto-btn');
   const isUserEditing = () => {
     if (document.querySelector('.modal-backdrop:not(.hide)')) return true;
-    if (activePage === 'dispatch' && activeView === 'launcher_view') {
-      const tag = (document.activeElement?.tagName || '').toUpperCase();
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
-    }
     const tag = (document.activeElement?.tagName || '').toUpperCase();
     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
   };
@@ -968,27 +963,6 @@
         visible[nxtIdx].scrollIntoView({ block: 'nearest' });
       }
     }
-  });
-
-  document.querySelectorAll('[data-preset]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      setView('launcher_view');
-      const box = document.getElementById('wf-script');
-      const mode = document.getElementById('wf-mode');
-      if (box) box.value = btn.getAttribute('data-preset') || '';
-      if (mode && btn.getAttribute('data-pmode')) mode.value = btn.getAttribute('data-pmode');
-    });
-  });
-
-  document.querySelectorAll('[data-resume-job]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      setView('launcher_view');
-      const inp = document.getElementById('job-resume-input');
-      if (inp) {
-        inp.value = btn.getAttribute('data-resume-job') || '';
-        inp.focus();
-      }
-    });
   });
 
   const apiBase = () => location.pathname.replace(/\/+$/, '');

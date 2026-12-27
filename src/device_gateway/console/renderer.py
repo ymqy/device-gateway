@@ -77,71 +77,22 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "nav_fleet": ("设备节点", "Devices"),
     "nav_activity": ("活动审计", "Activity"),
     "nav_access": ("授权与密码", "Access"),
-    "nav_dispatch": ("任务派发", "Tasks"),
     "lock_btn": ("退出", "Sign out"),
     "kpi_tools_unit": ("个工具", "tools"),
     "mode_normal": ("正常读写", "Normal"),
     "mode_ro": ("全局只读", "Read-Only"),
     "mode_paused": ("紧急暂停", "Paused"),
-    "launcher_wf": ("执行 L4 沙箱工作流", "Run L4 Sandboxed Workflow"),
-    "preset_schema": ("预设: Agent + JSON", "Preset: Agent + JSON"),
-    "preset_par": ("预设: 并行 Shell", "Preset: Parallel Shell"),
-    "preset_code": ("预设: 批量目录检索", "Preset: Batch FS Read"),
-    "wf_ph": (
-        "编写支持 agent / parallel / pipeline / phase / shell / fs_* / mount_call 的异步脚本...",
-        "Python async body using agent, parallel, pipeline, phase, shell, fs_*, mount_call...",
-    ),
-    "cwd_ph": ("可选工作目录 cwd（如 ~/dev）", "Optional cwd (e.g. ~/dev)"),
-    "wait_s": ("等待(秒)", "wait(s)"),
-    "run_wf": ("运行工作流", "Run Workflow"),
-    "launcher_job": ("发起异步 Agent 作业", "Start Async Agent Job"),
-    "def_mode": ("默认权限模式", "default mode"),
-    "effort_ph": ("可选 effort", "Optional effort"),
-    "opt_model": (
-        "可选模型（如 gpt-6-luna 或 provider/model）",
-        "Optional model (e.g. gpt-6-luna or provider/model)",
-    ),
-    "builtin_shell": ("策略门控", "policy-gated"),
-    "wt_label": ("worktree 隔离分支", "worktree"),
-    "res_id_ph": ("可选 resume_job_id（续聊）", "Optional resume_job_id"),
-    "opt_cwd": ("可选工作目录 cwd", "Optional cwd"),
-    "prompt_ph": ("输入交给 codex / opencode / claude 或 Profile 的任务提示词...", "Prompt..."),
-    "start_job": ("派发作业", "Dispatch Job"),
-    "job_hint": (
-        "后台独立进程 + SQLite 状态机持久化",
-        "Detached process + SQLite state machine",
-    ),
-    "stack_h": ("L1–L4 编排栈与能力总览", "L1–L4 Orchestration Stack & Capability Surface"),
-    "l1_tag": ("L1 · 结构化 CLI 适配层", "L1 · Structured CLI Adapters"),
-    "l2_tag": ("L2 · Profile 与 Skill 发现", "L2 · Profiles & Skills"),
-    "l3_tag": ("L3 · 会话谱系与 Worktree 隔离", "L3 · Sessions & Worktrees"),
-    "l4_tag": ("L4 · AST 沙箱与 Code Mode 编排引擎", "L4 · AST & Code Mode Engine"),
-    "no_prof": ("DG_HOME/agents/*.md 暂无 Profile", "No profiles in DG_HOME/agents/*.md"),
-    "skills_sum": ("个已安装 SKILL.md 技能", "installed SKILL.md skills"),
-    "no_wt": ("DG_HOME/worktrees/ 暂无活跃工作树", "No active worktrees in DG_HOME/worktrees/"),
-    "no_saved_wf": (
-        "暂无预置 .py（可直接通过 workflow.run 传入脚本执行）",
-        "Ad-hoc inline scripts via workflow.run (no saved .py files)",
-    ),
-    "prims": ("原语", "Primitives"),
-    "tools_drawer_prefix": ("查看全部", "Inspect full"),
-    "tools_drawer_suffix": ("个 MCP 工具签名与只读/破坏性标注", "-tool MCP surface"),
+    "tools_drawer_prefix": ("查看全部", "Inspect all"),
+    "tools_drawer_suffix": ("个 MCP 工具签名与只读/可写标注", "MCP tools"),
     "wf_h": ("近期工作流", "Recent Workflows"),
-    "empty_wf_t": ("暂无工作流运行记录", "No workflows recorded yet"),
-    "empty_wf_d": (
-        "可在「新建任务」页一键运行预设脚本，或通过 AI 客户端调用 workflow.run。",
-        "Use New Task presets or call workflow.run from an AI client.",
-    ),
-    "empty_wf_btn": ("前往新建工作流", "Create Workflow"),
-    "jobs_h": ("近期作业", "Recent Jobs"),
-    "no_jobs": ("暂无作业记录。", "No jobs recorded yet."),
+    "jobs_h": ("后台异步作业与工作流", "Background Jobs & Workflows"),
+    "no_jobs": ("当前暂无后台异步作业记录。", "No background tasks recorded yet."),
     "cancel": ("取消", "Cancel"),
     "resume_wf": ("从断点续跑", "Resume Checkpoint"),
     "step_payload": ("步骤输出 / 详情", "step payload"),
     "res_err": ("终态结果 / 错误", "Result / Error"),
     "events": ("执行事件流", "Events"),
     "wf_script": ("工作流脚本源码", "Workflow Script"),
-    "resume_job": ("基于此会话续聊", "Resume Session"),
     "prompt_out": ("提示词与输出日志", "Prompt & Output"),
     "audit_h": ("审计时间线", "Audit Timeline"),
     "prev": ("上一天", "Prev"),
@@ -191,9 +142,7 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "l02_title": ("对外能力与工具清单", "Provided Capabilities"),
     "view_sessions": ("会话工作台", "Sessions"),
     "view_audit": ("审计时间线", "Audit Timeline"),
-    "view_launcher": ("新建任务", "New Task"),
-    "view_jobs": ("近期作业", "Recent Jobs"),
-    "view_workflows": ("近期工作流", "Recent Workflows"),
+    "view_jobs": ("后台作业", "Background Tasks"),
     "view_permissions": ("目录读写规则", "Directory Rules"),
     "view_security": ("已授权客户端与密码", "Clients & Password"),
     "perm_title": (
@@ -228,8 +177,6 @@ _STRINGS: dict[str, tuple[str, str]] = {
         "Test any path, e.g. ~/Documents/notes.md",
     ),
     "perm_sim_btn": ("检测权限", "Check"),
-    "stack_drawer_p": ("展开 L1–L4 编排栈与全部", "Inspect L1–L4 Stack & All"),
-    "stack_drawer_s": ("个工具详情", "Tools"),
     "sess_search_ph": (
         "检索会话名、应用、提示词或工具...",
         "Filter sessions, apps, prompts, tools...",
@@ -452,213 +399,6 @@ def _render_snapshot_actions(
     return out
 
 
-def _render_launcher(snapshot: dict[str, Any], day: str, lang: str) -> str:
-    adapters = snapshot["adapters"]
-    profiles = snapshot["profiles"]
-    installed = [a["name"] for a in adapters if a["installed"]]
-    default_target = (
-        installed[0] if installed else (adapters[0]["name"] if adapters else "opencode")
-    )
-
-    preset_schema = (
-        "async def inspect():\n"
-        "    return await agent(\n"
-        '        \'Return ONLY valid JSON: {"ok": true, "layer": "L4"}\',\n'
-        f'        target="{default_target}",\n'
-        '        mode="read_only",\n'
-        '        schema={"type": "object", "properties": {"ok": {"type": "boolean"}}, '
-        '"required": ["ok"]},\n'
-        "    )\n\n"
-        'res = await phase("inspect", inspect)\n'
-        'log("schema validated", res)\n'
-        "return res"
-    )
-    preset_parallel = (
-        'items = ["alpha", "beta"]\n'
-        "out = await phase(\n"
-        '    "fan_out",\n'
-        '    lambda: parallel(items, lambda x: shell(f"echo step-{x}"), concurrency=2),\n'
-        ")\n"
-        'log("parallel complete", len(out))\n'
-        "return out"
-    )
-    preset_code = (
-        'listing = await fs_list("~", depth=1, limit=20)\n'
-        'dirs = [e["name"] for e in listing.get("entries", []) if e.get("type") == "dir"]\n'
-        'log("top dirs", len(dirs))\n'
-        'return {"dirs": dirs[:10]}'
-    )
-
-    target_opts = "".join(
-        f"<option value='{_esc(a['name'])}'>{_esc(a['name'])}</option>" for a in adapters
-    )
-    prof_opts = "".join(
-        f"<option value='{_esc(p['name'])}'>profile:{_esc(p['name'])} "
-        f"({_esc(p['agent'])})</option>"
-        for p in profiles
-    )
-    effort_opts = "".join(
-        f"<option value='{_esc(e)}'>" for e in snapshot.get("efforts") or []
-    )
-    effort_input = (
-        "<input type='text' name='effort' list='effort-list' "
-        f"placeholder='{_esc(t(lang, 'effort_ph'))}' style='width:145px'>"
-        f"<datalist id='effort-list'>{effort_opts}</datalist>"
-    )
-
-    wf_hint = (
-        "L4 AST 沙箱隔离执行 · 自动记录步骤断点"
-        if lang != "en"
-        else "L4 AST sandbox with step checkpoints"
-    )
-    return (
-        "<div id='launcher' class='split-2'>"
-        "<div class='surface-card launcher-card'>"
-        "<div class='panel-head' style='margin-bottom:10px'>"
-        f"<h2>{_esc(t(lang, 'launcher_wf'))}</h2></div>"
-        "<div class='actions'>"
-        f"<button type='button' class='btn btn-sm' data-pmode='read_only' "
-        f"data-preset='{_esc(preset_schema)}'>{_esc(t(lang, 'preset_schema'))}</button>"
-        f"<button type='button' class='btn btn-sm' data-pmode='workspace_write' "
-        f"data-preset='{_esc(preset_parallel)}'>{_esc(t(lang, 'preset_par'))}</button>"
-        f"<button type='button' class='btn btn-sm' data-pmode='read_only' "
-        f"data-preset='{_esc(preset_code)}'>{_esc(t(lang, 'preset_code'))}</button>"
-        "</div><form method='post' action='' class='launcher-form'>"
-        "<input type='hidden' name='action' value='run_workflow'>"
-        "<input type='hidden' name='view' value='workflows'>"
-        "<div class='launcher-grow'>"
-        f"<textarea id='wf-script' name='script' placeholder='{_esc(t(lang, 'wf_ph'))}'>"
-        f"{_esc(preset_schema)}</textarea></div>"
-        "<div class='form-row'>"
-        "<select id='wf-mode' name='mode'><option value='read_only'>read_only</option>"
-        "<option value='workspace_write'>workspace_write</option></select>"
-        f"<input type='text' name='cwd' placeholder='{_esc(t(lang, 'cwd_ph'))}' style='flex:1'>"
-        "<input type='number' name='wait_seconds' value='2' min='0' max='20' style='width:72px'>"
-        f"<span class='muted sm'>{_esc(t(lang, 'wait_s'))}</span>"
-        "</div><div class='launcher-foot'>"
-        f"<span class='muted xs'>{_esc(wf_hint)}</span>"
-        f"<button type='submit' class='btn btn-primary'>{_esc(t(lang, 'run_wf'))}</button>"
-        "</div></form></div>"
-        "<div class='surface-card launcher-card'>"
-        "<div class='panel-head' style='margin-bottom:10px'>"
-        f"<h2>{_esc(t(lang, 'launcher_job'))}</h2></div>"
-        "<form method='post' action='' class='launcher-form'>"
-        "<input type='hidden' name='action' value='start_job'>"
-        "<input type='hidden' name='view' value='jobs'>"
-        "<div class='form-row' style='margin-top:0'>"
-        f"<select name='agent'>{target_opts}{prof_opts}</select>"
-        f"<select name='mode'><option value=''>{_esc(t(lang, 'def_mode'))}</option>"
-        "<option value='read_only'>read_only</option>"
-        "<option value='workspace_write'>workspace_write</option></select>"
-        + effort_input
-        + "<label class='sm' style='display:flex;align-items:center;gap:5px'>"
-        f"<input type='checkbox' name='worktree' value='1'> {_esc(t(lang, 'wt_label'))}"
-        "</label></div><div class='form-row'>"
-        f"<input type='text' name='model' placeholder='{_esc(t(lang, 'opt_model'))}' "
-        "style='flex:1'>"
-        "</div><div class='form-row'>"
-        "<input id='job-resume-input' type='text' name='resume_job_id' "
-        f"placeholder='{_esc(t(lang, 'res_id_ph'))}' style='flex:1'>"
-        f"<input type='text' name='cwd' placeholder='{_esc(t(lang, 'opt_cwd'))}' style='flex:1'>"
-        "</div><div class='launcher-grow'><textarea name='prompt' style='min-height:110px' "
-        f"placeholder='{_esc(t(lang, 'prompt_ph'))}'></textarea></div>"
-        "<div class='launcher-foot'>"
-        f"<span class='muted xs'>{_esc(t(lang, 'job_hint'))}</span>"
-        f"<button type='submit' class='btn btn-primary'>{_esc(t(lang, 'start_job'))}</button>"
-        "</div></form></div></div>"
-    )
-
-
-def _adapter_kind_pill(a: dict[str, Any], lang: str) -> str:
-    if a.get("native"):
-        return _pill(t(lang, "native_json"), "info")
-    if a.get("builtin"):
-        return _pill(t(lang, "builtin_shell"), "ok")
-    return _pill(t(lang, "tmpl"), "")
-
-
-def _render_stack_section(snapshot: dict[str, Any], lang: str) -> str:
-    adapters_html = "".join(
-        "<div class='item-row'><div>"
-        f"<code>{_esc(a['name'])}</code> {_adapter_kind_pill(a, lang)}"
-        f"<div class='muted sm'>bin: <code>{_esc(a['binary'])}</code>"
-        f"{' · session_id · schema' if a['native'] else ''}</div></div>"
-        f"{_state_pill('READY' if a['installed'] else 'MISSING', lang)}</div>"
-        for a in snapshot["adapters"]
-    )
-
-    profiles = snapshot["profiles"]
-    skills = snapshot["skills"]
-    prof_html = "".join(
-        "<div class='item-row'><div>"
-        f"<code>{_esc(p['name'])}</code> -> <code>{_esc(p['agent'])}</code> "
-        f"<div class='muted sm'>{_esc(p['description'] or p['source'])}</div></div>"
-        f"{_pill(p['mode'] or 'default', 'acc')}"
-        f"{_pill('model:' + p['model'], 'info') if p.get('model') else ''}"
-        f"{_pill('effort:' + p['effort'], 'info') if p.get('effort') else ''}"
-        f"{_pill('args:' + ' '.join(p['args']), '') if p.get('args') else ''}</div>"
-        for p in profiles
-    ) or f"<div class='muted sm'>{_esc(t(lang, 'no_prof'))}</div>"
-
-    skill_chips = "".join(
-        f"<div class='tool-chip'><code>{_esc(s['name'])}</code>"
-        f"<div class='muted sm'>{_esc(s['description'][:95])}</div></div>"
-        for s in skills
-    )
-
-    wt_list = snapshot["worktrees"]
-    wt_html = "".join(
-        f"<div class='item-row'><code>{_esc(w['name'])}</code>"
-        f"{_pill(w['branch'], 'info')}</div>"
-        for w in wt_list
-    ) or f"<div class='muted sm'>{_esc(t(lang, 'no_wt'))}</div>"
-
-    saved_wfs = snapshot["saved_workflows"]
-    wf_files_html = "".join(
-        f"<div class='item-row'><code>{_esc(name)}</code>{_pill('workflow .py', 'acc')}</div>"
-        for name in saved_wfs
-    ) or f"<div class='muted sm'>{_esc(t(lang, 'no_saved_wf'))}</div>"
-
-    tools = snapshot["tools"]
-    tool_cards = "".join(
-        "<div class='tool-chip'>"
-        "<div style='display:flex;justify-content:space-between;gap:6px'>"
-        f"<code>{_esc(t_item['name'])}</code>"
-        f"{_pill(t(lang, 'ro'), 'ok') if t_item['read_only'] else _pill(t(lang, 'rw'), 'warn')}"
-        f"</div><div class='muted sm' style='margin-top:4px'>{_esc(t_item['title'])}</div></div>"
-        for t_item in tools
-    )
-
-    drawer_sum = f"{t(lang, 'tools_drawer_prefix')} {len(tools)} {t(lang, 'tools_drawer_suffix')}"
-    return (
-        "<div class='panel' data-sec='stack'>"
-        f"<div class='panel-head'><h2>{_esc(t(lang, 'stack_h'))}</h2>"
-        f"<span class='muted sm'>{len(tools)} MCP {t(lang, 'kpi_tools_unit')} · maxConcurrent="
-        f"{int(snapshot['jobs_max'])}</span></div>"
-        "<div class='stack-grid'>"
-        f"<div class='layer-card'><div class='layer-tag'>{_esc(t(lang, 'l1_tag'))}</div>"
-        f"<div class='item-list'>{adapters_html}</div></div>"
-        f"<div class='layer-card'><div class='layer-tag'>{_esc(t(lang, 'l2_tag'))}</div>"
-        f"<div class='item-list'>{prof_html}</div>"
-        f"<details style='margin-top:8px'><summary>{len(skills)} {_esc(t(lang, 'skills_sum'))}"
-        f"</summary><div class='tool-grid'>{skill_chips}</div></details></div>"
-        f"<div class='layer-card'><div class='layer-tag'>{_esc(t(lang, 'l3_tag'))}</div>"
-        "<div class='meta-pills'>"
-        f"{_pill('resume_job_id', 'acc')}{_pill('request_id dedup', 'info')}"
-        f"{_pill('job.wait <=45s', 'ok')}{_pill('output_schema', 'warn')}</div>"
-        f"<div class='item-list'>{wt_html}</div></div>"
-        f"<div class='layer-card'><div class='layer-tag'>{_esc(t(lang, 'l4_tag'))}</div>"
-        "<div class='meta-pills'>"
-        f"{_pill('AST (<=64)', 'acc')}{_pill('Code Mode fs_*', 'ok')}"
-        f"{_pill('SQLite resume_id', 'info')}</div>"
-        f"<div class='muted sm' style='margin-top:6px'>{_esc(t(lang, 'prims'))}: "
-        "<code>agent · parallel · pipeline · phase · shell · fs_* · mount_call</code></div>"
-        f"<div class='item-list'>{wf_files_html}</div></div></div>"
-        f"<details style='margin-top:12px'><summary>{_esc(drawer_sum)}</summary>"
-        f"<div class='tool-grid'>{tool_cards}</div></details></div>"
-    )
-
-
 def _gap_label(gap_sec: float, lang: str) -> str:
     mins = int(gap_sec // 60)
     hrs, rem_m = divmod(mins, 60)
@@ -691,7 +431,7 @@ def _render_workflows_section(workflows: list[dict[str, Any]], day: str, lang: s
                 "<form method='post' action='' class='inline-form' "
                 f"data-confirm='{_esc(t(lang, 'confirm_cancel_wf'))}'>"
                 "<input type='hidden' name='action' value='cancel_workflow'>"
-                "<input type='hidden' name='view' value='workflows'>"
+                "<input type='hidden' name='view' value='jobs'>"
                 f"<input type='hidden' name='workflow_id' value='{_esc(w['id'])}'>"
                 f"<button type='submit' class='btn btn-danger btn-sm'>{_esc(t(lang, 'cancel'))}"
                 "</button></form>"
@@ -700,7 +440,7 @@ def _render_workflows_section(workflows: list[dict[str, Any]], day: str, lang: s
             ctrl = (
                 "<form method='post' action='' class='inline-form'>"
                 "<input type='hidden' name='action' value='resume_workflow'>"
-                "<input type='hidden' name='view' value='workflows'>"
+                "<input type='hidden' name='view' value='jobs'>"
                 f"<input type='hidden' name='workflow_id' value='{_esc(w['id'])}'>"
                 f"<button type='submit' class='btn btn-primary btn-sm'>"
                 f"{_esc(t(lang, 'resume_wf'))}</button></form>"
@@ -782,21 +522,7 @@ def _render_workflows_section(workflows: list[dict[str, Any]], day: str, lang: s
             + "</div>"
         )
 
-    body = "".join(cards) or (
-        "<div class='layer-card' style='margin-top:8px'>"
-        "<div style='display:flex;justify-content:space-between;align-items:center;"
-        "gap:12px;flex-wrap:wrap'>"
-        f"<div><strong>{_esc(t(lang, 'empty_wf_t'))}</strong>"
-        f"<div class='muted sm'>{_esc(t(lang, 'empty_wf_d'))}</div></div>"
-        "<button type='button' class='btn btn-primary' data-goto-view='launcher_view'>"
-        f"{_esc(t(lang, 'empty_wf_btn'))}</button></div></div>"
-    )
-    wf_cnt_lbl = f"{len(workflows)} 条记录" if lang != "en" else f"{len(workflows)} records"
-    return (
-        "<div class='panel' data-sec='workflows'>"
-        f"<div class='panel-head'><h2>{_esc(t(lang, 'wf_h'))}</h2>"
-        f"{_pill(wf_cnt_lbl, '')}</div>{body}</div>"
-    )
+    return "".join(cards)
 
 
 def _err_line(j: dict[str, Any]) -> str:
@@ -809,9 +535,17 @@ def _err_line(j: dict[str, Any]) -> str:
     return f"<div class='err-box'>{inner}</div>"
 
 
-def _render_jobs_section(jobs: list[dict[str, Any]], day: str, lang: str) -> str:
+def _render_jobs_section(
+    jobs: list[dict[str, Any]],
+    day: str,
+    lang: str,
+    *,
+    workflows: list[dict[str, Any]] | None = None,
+) -> str:
     cards: list[str] = []
     zh = lang != "en"
+    wf_list = list(workflows or [])
+    wf_html = _render_workflows_section(wf_list, day, lang) if wf_list else ""
     for j in jobs:
         fail_cls = " fail-card" if j["state"] in ("failed", "cancelled") else ""
         state_cls = f" state-{_esc(str(j['state']))}"
@@ -849,11 +583,6 @@ def _render_jobs_section(jobs: list[dict[str, Any]], day: str, lang: str) -> str
                 f"<input type='hidden' name='job_id' value='{_esc(j['id'])}'>"
                 f"<button type='submit' class='btn btn-danger btn-sm'>{_esc(t(lang, 'cancel'))}"
                 "</button></form>"
-            )
-        if j.get("session_id"):
-            btns.append(
-                f"<button type='button' class='btn btn-sm' data-resume-job='{_esc(j['id'])}'>"
-                f"{_esc(t(lang, 'resume_job'))}</button>"
             )
 
         out_preview = str(j.get("result") or j.get("log_tail") or "")
@@ -909,10 +638,14 @@ def _render_jobs_section(jobs: list[dict[str, Any]], day: str, lang: str) -> str
             )
             + "</details></div>"
         )
-    body = "".join(cards) or f"<div class='muted sm'>{_esc(t(lang, 'no_jobs'))}</div>"
-    job_cnt_lbl = f"{len(jobs)} 条记录" if zh else f"{len(jobs)} records"
+    total_n = len(jobs) + len(wf_list)
+    body = f"{wf_html}{''.join(cards)}" or (
+        f"<div class='muted sm' style='padding:24px 0;text-align:center'>"
+        f"{_esc(t(lang, 'no_jobs'))}</div>"
+    )
+    job_cnt_lbl = f"{total_n} 条记录" if zh else f"{total_n} records"
     return (
-        "<div class='panel' data-sec='jobs'>"
+        "<div class='panel hide' data-sec='jobs' data-view-panel='jobs'>"
         f"<div class='panel-head'><h2>{_esc(t(lang, 'jobs_h'))}</h2>"
         f"{_pill(job_cnt_lbl, '')}</div>{body}</div>"
     )
@@ -1527,12 +1260,21 @@ def _render_capabilities_layer(snapshot: dict[str, Any], lang: str) -> str:
             + "</div>"
         )
 
-    stack_drawer = (
+    tool_cards = "".join(
+        "<div class='tool-chip'>"
+        "<div style='display:flex;justify-content:space-between;align-items:center;gap:6px'>"
+        f"<code>{_esc(t_item['name'])}</code>"
+        f"{_pill(t(lang, 'ro'), 'ok') if t_item['read_only'] else _pill(t(lang, 'rw'), 'warn')}"
+        f"</div><div class='muted sm' style='margin-top:4px'>{_esc(t_item['title'])}</div></div>"
+        for t_item in tools
+    )
+    tools_drawer = (
         "<details class='stack-drawer'>"
-        f"<summary>{_esc(t(lang, 'stack_drawer_p'))} {len(tools)} "
-        f"{_esc(t(lang, 'stack_drawer_s'))}</summary>"
-        f"{_render_stack_section(snapshot, lang)}"
-        "</details>"
+        f"<summary>{_esc(t(lang, 'tools_drawer_prefix'))} {len(tools)} "
+        f"{_esc(t(lang, 'tools_drawer_suffix'))}</summary>"
+        f"<div class='tool-grid'>{tool_cards}</div></details>"
+        if tool_cards
+        else ""
     )
     cap_summary = (
         f"共 {len(tools)} 个工具 · {native_n} 原生 + {mount_n} 挂载"
@@ -1550,7 +1292,7 @@ def _render_capabilities_layer(snapshot: dict[str, Any], lang: str) -> str:
         f"<span class='muted xs'>· {_esc(cap_summary)}{_esc(dom_sum)}</span>"
         "</div></summary>"
         f"<div class='layer-fold-body'><div class='cap-grid'>{''.join(cards)}</div>"
-        f"{stack_drawer}</div></details>"
+        f"{tools_drawer}</div></details>"
     )
 
 
@@ -1696,12 +1438,6 @@ def _render_session_detail(
                 f"<input type='hidden' name='job_id' value='{_esc(latest_j['id'])}'>"
                 f"<button type='submit' class='btn btn-danger btn-sm'>{_esc(t(lang, 'cancel'))}"
                 "</button></form>"
-            )
-        if latest_j.get("session_id"):
-            ctrl_btns.append(
-                f"<button type='button' class='btn btn-sm' "
-                f"data-resume-job='{_esc(latest_j['id'])}'>"
-                f"{_esc(t(lang, 'resume_job'))}</button>"
             )
     elif s["kind"] == "workflow" and s.get("workflow_data"):
         wf = s["workflow_data"]
@@ -2808,8 +2544,8 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
     else:
         header_actions = (
             "<div class='actions'>"
-            "<button type='button' class='btn btn-primary' data-goto-page='dispatch'>"
-            f"{'+ 新建任务' if zh else '+ New Task'}</button>"
+            "<button type='button' class='btn' data-goto-view='permissions'>"
+            f"{'目录读写规则' if zh else 'Directory Rules'}</button>"
             "</div>"
         )
 
@@ -3151,6 +2887,7 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         f"{header_actions}</div>"
         f"{stats_html}{uplink_html}"
         f"<div class='device-grid'>{''.join(cards)}</div>"
+        f"{_render_capabilities_layer(snapshot, lang)}"
         "</section>"
     )
 
@@ -3220,45 +2957,6 @@ def _render_access_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
     )
 
 
-def _render_dispatch_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
-    zh = lang != "en"
-    jobs = snapshot["jobs"]
-    workflows = snapshot["workflows"]
-    title = "任务与编排" if zh else "Task Dispatch & Orchestration"
-    sub = (
-        "手动发起异步 Agent 作业或 L4 沙箱工作流，查看步骤进度与输出日志"
-        if zh
-        else "Dispatch async Agent jobs or L4 workflows and inspect execution logs"
-    )
-    tabs = (
-        "<div class='view-tabs' role='tablist'>"
-        "<button type='button' role='tab' aria-selected='true' class='tab active' "
-        "data-view='launcher_view'>"
-        f"{_esc(t(lang, 'view_launcher'))}</button>"
-        "<button type='button' role='tab' aria-selected='false' class='tab' data-view='jobs'>"
-        f"{_esc(t(lang, 'view_jobs'))} ({len(jobs)})</button>"
-        "<button type='button' role='tab' aria-selected='false' class='tab' "
-        "data-view='workflows'>"
-        f"{_esc(t(lang, 'view_workflows'))} ({len(workflows)})</button>"
-        "</div>"
-    )
-    return (
-        "<section class='page-panel hide' data-page-panel='dispatch'>"
-        "<div class='page-header'>"
-        f"<div><h2 class='page-title'>{_esc(title)}</h2>"
-        f"<p class='page-sub'>{_esc(sub)}</p></div></div>"
-        f"<div class='sub-bar'>{tabs}</div>"
-        "<div data-view-panel='launcher_view' style='margin-bottom:18px'>"
-        f"{_render_launcher(snapshot, day, lang)}</div>"
-        "<div class='surface-card hide' data-view-panel='jobs'>"
-        f"{_render_jobs_section(jobs, day, lang)}</div>"
-        "<div class='surface-card hide' data-view-panel='workflows'>"
-        f"{_render_workflows_section(workflows, day, lang)}</div>"
-        f"{_render_capabilities_layer(snapshot, lang)}"
-        "</section>"
-    )
-
-
 def _render_activity_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
     zh = lang != "en"
     entries = snapshot["audit_entries"]
@@ -3266,6 +2964,9 @@ def _render_activity_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
     workflows = (
         snapshot["day_workflows"] if "day_workflows" in snapshot else snapshot["workflows"]
     )
+    all_jobs = snapshot["jobs"]
+    all_workflows = snapshot["workflows"]
+    bg_total = len(all_jobs) + len(all_workflows)
     audit_total = snapshot.get("audit_total")
     display_total = audit_total if isinstance(audit_total, int) else len(entries)
     shell_logged = bool(
@@ -3333,6 +3034,12 @@ def _render_activity_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         known_clients=known_clients,
     )
 
+    jobs_html = _render_jobs_section(all_jobs, day, lang, workflows=all_workflows)
+    jobs_tab_lbl = (
+        f"{_esc(t(lang, 'view_jobs'))} ({bg_total})"
+        if bg_total > 0
+        else _esc(t(lang, "view_jobs"))
+    )
     tabs = (
         "<div class='view-tabs' role='tablist'>"
         "<button type='button' role='tab' aria-selected='true' class='tab active' "
@@ -3340,13 +3047,15 @@ def _render_activity_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         f"{_esc(t(lang, 'view_sessions'))} ({len(sessions)})</button>"
         "<button type='button' role='tab' aria-selected='false' class='tab' data-view='audit'>"
         f"{_esc(t(lang, 'view_audit'))} ({display_total})</button>"
+        "<button type='button' role='tab' aria-selected='false' class='tab' data-view='jobs'>"
+        f"{jobs_tab_lbl}</button>"
         "</div>"
     )
     title = "活动与审计" if zh else "Activity & Audit"
     sub = (
-        "按会话上下文或完整时间线回溯每一次工具调用、耗时分布与文件快照还原"
+        "按会话上下文、完整时间线或后台异步作业回溯每一次调用与文件快照还原"
         if zh
-        else "Trace every MCP call, latency distribution, and file snapshot by session or timeline"
+        else "Trace every MCP call, background job, and file snapshot by session or timeline"
     )
     return (
         "<section class='page-panel hide' data-page-panel='activity'>"
@@ -3358,7 +3067,7 @@ def _render_activity_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         f"<span class='muted xs'>{_esc(tz_lbl)}</span>"
         f"{_render_date_nav(day, snapshot['available_days'], lang)}</div></div>"
         f"<div class='sub-bar'>{tabs}</div>"
-        f"<div class='surface-card'>{explorer_html}{audit_html}</div>"
+        f"<div class='surface-card'>{explorer_html}{audit_html}{jobs_html}</div>"
         "</section></section>"
     )
 
@@ -3453,17 +3162,10 @@ def render_audit_dashboard(
     display_total = audit_total if isinstance(audit_total, int) else len(entries)
     has_ss = isinstance(snapshot.get("self_service"), dict)
     grants = snapshot.get("oauth_grants") or []
-    running_tasks = sum(
-        1 for j in (snapshot.get("jobs") or []) if j.get("state") in ("running", "queued")
-    ) + sum(
-        1 for w in (snapshot.get("workflows") or []) if w.get("state") == "running"
-    )
-
     act_badge = f"<span class='nav-count'>{display_total}</span>" if display_total > 0 else ""
     acc_badge = (
         f"<span class='nav-count'>{len(grants)}</span>" if (has_ss and len(grants) > 0) else ""
     )
-    task_badge = f"<span class='nav-count'>{running_tasks}</span>" if running_tasks > 0 else ""
 
     primary_nav = (
         "<nav class='primary-nav' aria-label='Workspace'>"
@@ -3473,8 +3175,6 @@ def render_audit_dashboard(
         f"{_esc(t(lang, 'nav_activity'))}{act_badge}</button>"
         "<button type='button' id='open-security-view' class='nav-tab' data-nav-page='access'>"
         f"{_esc(t(lang, 'nav_access'))}{acc_badge}</button>"
-        "<button type='button' id='open-launcher' class='nav-tab' data-nav-page='dispatch'>"
-        f"{_esc(t(lang, 'nav_dispatch'))}{task_badge}</button>"
         "</nav>"
     )
 
@@ -3502,9 +3202,8 @@ def render_audit_dashboard(
         "<main class='wrap'>"
         f"{flash_html}"
         f"{_render_fleet_page(snapshot, day, lang)}"
-        f"{_render_access_page(snapshot, day, lang)}"
-        f"{_render_dispatch_page(snapshot, day, lang)}"
         f"{_render_activity_page(snapshot, day, lang)}"
+        f"{_render_access_page(snapshot, day, lang)}"
         f"{_render_self_service_modals(snapshot, lang)}"
         f"</main>{script_tag}</body></html>"
     )

@@ -151,13 +151,14 @@ def test_approve_security_guards_and_audit_web_ui(dg_home):
         assert page.status_code == 200 and f"DeviceGateway — {DEVICE}" in page.text
         assert "lang='zh-CN'" in page.text
         for section in (
-            "L1–L4 编排栈",
-            "近期工作流",
-            "近期作业",
+            "对外能力与工具清单",
+            "后台作业",
             "审计时间线",
             "device.info",
         ):
             assert section in page.text
+        assert "任务派发" not in page.text
+        assert "L1–L4" not in page.text
 
         # Authenticated Owner action: dispatch L4 workflow and inspect rendered step DAG
         wf_post = c2.post(
@@ -178,15 +179,14 @@ def test_approve_security_guards_and_audit_web_ui(dg_home):
         page_en = c2.get(f"/{SECRET}/audit?lang=en")
         for en_sec in (
             "lang='en'",
-            "L1–L4 Orchestration Stack",
-            "Recent Workflows",
-            "Recent Jobs",
+            "Provided Capabilities",
+            "Background Tasks",
             "Audit Timeline",
             "completed",
         ):
             assert en_sec in page_en.text
-        assert "L1–L4 Orchestration Stack" in c2.get(f"/{SECRET}/audit").text
-        assert "L1–L4 编排栈" in c2.get(f"/{SECRET}/audit?lang=zh").text
+        assert "Provided Capabilities" in c2.get(f"/{SECRET}/audit").text
+        assert "对外能力与工具清单" in c2.get(f"/{SECRET}/audit?lang=zh").text
 
         assert (
             c2.post(

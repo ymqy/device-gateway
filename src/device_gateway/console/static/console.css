@@ -460,26 +460,7 @@ input:focus,select:focus,textarea:focus{
 .layer-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
 .layer-title{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 
-/* Orchestration, Jobs, Workflows, & Tables */
-.stack-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px}
-.layer-card{
-  background:var(--surface2);border:1px solid var(--border);border-radius:11px;padding:14px 16px;
-}
-.layer-tag{font-size:11px;font-weight:650;text-transform:uppercase;color:var(--accent)}
-.item-list{display:flex;flex-direction:column;gap:6px;margin-top:8px}
-.item-row{
-  display:flex;justify-content:space-between;align-items:flex-start;gap:8px;
-  padding:8px 10px;border-radius:8px;background:var(--surface);border:1px solid var(--border);
-}
-.split-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:18px;align-items:stretch}
-.launcher-card{display:flex;flex-direction:column;margin-bottom:0}
-.launcher-form{display:flex;flex-direction:column;flex:1}
-.launcher-grow{flex:1;display:flex;flex-direction:column;margin-top:10px}
-.launcher-grow textarea{flex:1;min-height:132px}
-.launcher-foot{
-  margin-top:auto;padding-top:14px;border-top:1px solid var(--border);
-  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
-}
+/* Jobs, Workflows, & Tables */
 .form-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}
 
 .wf-card,.job-card{
