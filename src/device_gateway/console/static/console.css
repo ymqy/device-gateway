@@ -1249,6 +1249,11 @@ textarea::placeholder {
   font-size: var(--text-sm);
 }
 
+.cap-tool-row > .mono-tag,
+.cap-tool-row > .badge {
+  justify-self: start;
+}
+
 .cap-tool-row:last-child {
   border-bottom: 0;
 }
@@ -1968,7 +1973,8 @@ tr.gap-row td {
 
 .path-tester-bar select {
   height: var(--h-lg);
-  width: 150px;
+  width: auto;
+  min-width: 192px;
   flex-shrink: 0;
 }
 
@@ -2391,6 +2397,10 @@ select {
   white-space: nowrap;
 }
 
+.col-right .actions {
+  justify-content: flex-end;
+}
+
 .empty-cell {
   text-align: center;
   padding: 28px 12px !important;
@@ -2665,10 +2675,25 @@ select {
   color: var(--text-tertiary);
 }
 
+.rename-inline {
+  margin-top: 4px;
+}
+
 .rename-inline > summary {
   list-style: none;
   display: inline-flex;
   cursor: pointer;
+}
+
+.rename-inline > summary.btn-ghost {
+  padding: 0;
+  height: auto;
+  color: var(--text-tertiary);
+}
+
+.rename-inline > summary.btn-ghost:hover {
+  background: transparent;
+  color: var(--text-primary);
 }
 
 .rename-inline > summary::-webkit-details-marker {
