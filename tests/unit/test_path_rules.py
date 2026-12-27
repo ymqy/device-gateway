@@ -351,3 +351,98 @@ async def test_online_permissions_console_e2e(dg_home: Path, tmp_path: Path, mon
         audit_tools = [e["tool"] for e in read_audit_lines(dg_home / "audit")]
         assert "console.path_rule_set" in audit_tools
         assert "console.path_rule_delete" in audit_tools
+
+
+def test_fleet_path_rules_precedence_portable_and_sovereignty(
+    dg_home: Path, tmp_path: Path, monkeypatch
+):
+    hub_home = _setup_home(tmp_path / "hub", monkeypatch)
+    worker_home = tmp_path / "worker" / "home"
+    for sub in ("Documents/notes", "dev/proj/sub", ".ssh"):
+        (worker_home / sub).mkdir(parents=True, exist_ok=True)
+
+    # Global `*` auto-converts local home path into portable `~/...`
+    spec_global, err = fs_guard.validate_fleet_path_rule(
+        "*", str(hub_home / "Documents" / "notes"), "read_write", "shared docs", hub_self_name="hub"
+    )
+    assert err is None and spec_global is not None
+    assert spec_global["scope"] == "*"
+    assert spec_global["path"] == "~/Documents/notes"
+
+    # Rejects secret dirs across scopes and OS user prefixes
+    for bad_scope, bad_path in (
+        ("*", "~/.ssh"),
+        ("macbook", "/Users/other/.ssh"),
+        ("linux-vps", "/home/ubuntu/.aws/credentials"),
+        ("linux-vps", "/root/.gnupg"),
+        ("*", str(dg_home)),
+        ("*", "/"),
+    ):
+        r, e = fs_guard.validate_fleet_path_rule(
+            bad_scope, bad_path, "read_write", hub_self_name="hub"
+        )
+        assert r is None and e is not None, (bad_scope, bad_path)
+
+    db = GatewayDB(paths.gateway_db())
+    try:
+        # Seed migration preserves pre-existing local rules under hub scope
+        db.upsert_path_rule(str(Path(os.path.realpath(hub_home / "dev"))), "read")
+        seeded = db.seed_fleet_rules_from_local_if_empty("hub")
+        assert seeded == 1
+        assert db.seed_fleet_rules_from_local_if_empty("hub") == 0
+
+        # Add fleet rules: global `~/Documents/notes = read_write`, worker override `= read`,
+        # deeper global `~/Documents/notes/private = none`
+        db.upsert_fleet_path_rule("*", "~/Documents/notes", "read_write", "global rw")
+        db.upsert_fleet_path_rule("macbook", "~/Documents/notes", "read", "macbook ro")
+        db.upsert_fleet_path_rule("*", "~/Documents/notes/private", "none", "no private")
+
+        # Compile onto Hub (`hub`): sees `*` rule (`read_write`)
+        fs_guard.sync_hub_local_path_rules(db, "hub")
+        hub_rules = fs_guard.load_path_rules(db)
+        hub_docs = Path(os.path.realpath(hub_home / "Documents" / "notes"))
+        hub_match = fs_guard.match_path_rule(hub_docs / "a.txt", hub_rules)
+        assert hub_match is not None and hub_match.access == fs_guard.AccessLevel.READ_WRITE
+
+        # Compile onto Worker (`macbook` with different HOME):
+        # node-specific `read` overrides `*` `read_write` at equal depth;
+        # deeper `*` `none` still wins over shallower `macbook` `read`!
+        worker_specs = db.effective_fleet_rules_for_node("macbook")
+        # Also inject a hostile secret rule to verify Layer 2 sovereignty drops it locally
+        worker_specs.append({"scope": "*", "path": "~/.ssh", "access": "read_write", "note": "bad"})
+        compiled = fs_guard.compile_specs_to_local_rows(worker_specs, home=worker_home)
+        w_rules = [
+            fs_guard.PathRule(path=r["path"], access=fs_guard.AccessLevel(r["access"]))
+            for r in compiled
+        ]
+        w_docs = Path(os.path.realpath(worker_home / "Documents" / "notes"))
+        w_ssh = Path(os.path.realpath(worker_home / ".ssh"))
+        assert fs_guard.match_path_rule(w_ssh / "id_ed25519", w_rules) is None
+        m_docs = fs_guard.match_path_rule(w_docs / "a.txt", w_rules)
+        assert m_docs is not None and m_docs.access == fs_guard.AccessLevel.READ
+        m_priv = fs_guard.match_path_rule(w_docs / "private" / "x.txt", w_rules)
+        assert m_priv is not None and m_priv.access == fs_guard.AccessLevel.NONE
+
+        # Offline static simulator matches same precedence and flags offline_estimate
+        off_docs = fs_guard.evaluate_offline_node_path(
+            "~/Documents/notes/a.txt",
+            db.effective_fleet_rules_for_node("macbook"),
+            node_name="macbook",
+        )
+        assert off_docs["ok"] and not off_docs["online"] and off_docs["offline_estimate"]
+        assert off_docs["read"] is True and off_docs["write"] is False
+        assert off_docs["matched_rule"]["scope"] == "macbook"
+
+        off_priv = fs_guard.evaluate_offline_node_path(
+            "~/Documents/notes/private/x.txt",
+            db.effective_fleet_rules_for_node("macbook"),
+            node_name="macbook",
+        )
+        assert off_priv["ok"] and off_priv["read"] is False and off_priv["write"] is False
+
+        off_ssh = fs_guard.evaluate_offline_node_path(
+            "~/.ssh/config", db.effective_fleet_rules_for_node("macbook"), node_name="macbook"
+        )
+        assert off_ssh["ok"] and off_ssh["zone"] == "secret" and off_ssh["read"] is False
+    finally:
+        db.close()

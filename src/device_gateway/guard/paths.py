@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import os
+import posixpath
+import re
 import sqlite3
 import threading
-from collections.abc import Sequence
+import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..core import config as paths
@@ -296,6 +299,384 @@ def validate_path_rule(
         return None, "cannot grant read_write on '/' directly"
     clean_note = str(note or "").strip()[:200]
     return PathRule(path=str(resolved), access=level, note=clean_note), None
+
+
+_HOME_USER_PREFIX_RE = re.compile(r"^/(?:private/)?(?:Users|home)/[^/]+(?:/(.*))?$")
+_ROOT_HOME_PREFIX_RE = re.compile(r"^/root(?:/(.*))?$")
+_VIRTUAL_HOME = "/__dg_home__"
+
+
+def _normalize_portable_tilde(raw: str) -> tuple[str | None, str | None]:
+    """Normalize `~` / `~/...` into a clean portable path without escaping home."""
+    s = raw.strip()
+    if s in ("~", "~/"):
+        return "~", None
+    if not s.startswith("~/"):
+        return None, "expected ~/ prefix"
+    rel = posixpath.normpath(s[2:])
+    if rel in ("", "."):
+        return "~", None
+    if rel == ".." or rel.startswith("../"):
+        return None, "portable '~/' path must not escape home directory"
+    return f"~/{rel}", None
+
+
+def _extract_portable_home_rel(portable_path: str) -> str | None:
+    if portable_path == "~":
+        return ""
+    if portable_path.startswith("~/"):
+        return portable_path[2:]
+    if m := _HOME_USER_PREFIX_RE.match(portable_path):
+        return m.group(1) or ""
+    if m := _ROOT_HOME_PREFIX_RE.match(portable_path):
+        return m.group(1) or ""
+    return None
+
+
+def _is_portable_protected_path(portable_path: str) -> str | None:
+    """Reject credential/gateway secret directories across macOS/Linux user homes."""
+    rel = _extract_portable_home_rel(portable_path)
+    if rel is not None and rel != "":
+        rel_p = PurePosixPath(rel)
+        for prot_sub, reason in _HOME_PROTECTED:
+            prot_p = PurePosixPath(prot_sub)
+            if rel_p == prot_p or rel_p.is_relative_to(prot_p):
+                return reason
+    if portable_path.startswith("/"):
+        dg_real = Path(os.path.realpath(paths.dg_home()))
+        dg_raw = paths.dg_home()
+        cand = Path(os.path.realpath(portable_path))
+        shots = Path(os.path.realpath(paths.shots_dir()))
+        wt = Path(os.path.realpath(paths.worktrees_dir()))
+        if (
+            not cand.is_relative_to(shots)
+            and not cand.is_relative_to(wt)
+            and (cand.is_relative_to(dg_real) or Path(portable_path).is_relative_to(dg_raw))
+        ):
+            return "gateway state directory"
+    return None
+
+
+def _to_portable_home_path(resolved: Path) -> str | None:
+    """If `resolved` sits inside local `Path.home()`, return portable `~` or `~/...`."""
+    home_raw = Path.home()
+    home_real = Path(os.path.realpath(home_raw))
+    for base in (home_real, home_raw):
+        if resolved == base:
+            return "~"
+        if resolved.is_relative_to(base):
+            rel = resolved.relative_to(base).as_posix()
+            return f"~/{rel}" if rel and rel != "." else "~"
+    return None
+
+
+def validate_fleet_path_rule(
+    scope: str,
+    raw_path: str,
+    access: str,
+    note: str = "",
+    *,
+    hub_self_name: str = "",
+) -> tuple[dict[str, str] | None, str | None]:
+    """Validate & normalize a Hub-authoritative fleet path rule (`*` or single device)."""
+    try:
+        clean_scope = GatewayDB._validate_rule_scope(scope)
+    except ValueError as exc:
+        return None, str(exc)
+
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None, "path must not be empty"
+    try:
+        level = AccessLevel(str(access).strip())
+    except ValueError:
+        return None, f"invalid access level: {access!r} (expected none, read, or read_write)"
+
+    raw = raw_path.strip()
+    is_global = clean_scope == "*"
+    is_hub_local = bool(hub_self_name) and clean_scope == hub_self_name
+
+    if raw == "~" or raw.startswith("~/"):
+        stored, norm_err = _normalize_portable_tilde(raw)
+        if stored is None:
+            return None, norm_err or "invalid '~/' path"
+    elif raw.startswith("/"):
+        if is_global:
+            resolved_local = resolve_target_path(raw, base=Path.home(), follow_leaf=True)
+            portable = _to_portable_home_path(resolved_local)
+            stored = portable if portable is not None else posixpath.normpath(raw)
+        elif is_hub_local:
+            stored = str(resolve_target_path(raw, base=Path.home(), follow_leaf=True))
+        else:
+            stored = posixpath.normpath(raw)
+    else:
+        if is_hub_local:
+            stored = str(resolve_target_path(raw, base=Path.home(), follow_leaf=True))
+        else:
+            stored, norm_err = _normalize_portable_tilde(f"~/{raw}")
+            if stored is None:
+                return None, norm_err or "invalid relative path"
+
+    if stored == "/" and level == AccessLevel.READ_WRITE:
+        return None, "cannot grant read_write on '/' directly"
+
+    if reason := _is_portable_protected_path(stored):
+        return None, f"cannot configure rule inside protected path ({reason})"
+
+    if is_global or is_hub_local:
+        local_resolved = resolve_target_path(stored, base=Path.home(), follow_leaf=True)
+        zone, detail = classify_path(local_resolved)
+        if zone == Zone.SECRET:
+            return None, f"cannot configure rule inside protected path ({detail})"
+        if local_resolved == Path("/") and level == AccessLevel.READ_WRITE:
+            return None, "cannot grant read_write on '/' directly"
+
+    clean_note = str(note or "").strip()[:200]
+    return {
+        "scope": clean_scope,
+        "path": stored,
+        "access": level.value,
+        "note": clean_note,
+    }, None
+
+
+def expand_portable_path_local(portable_path: str, *, home: Path | None = None) -> Path:
+    """Expand a portable (`~/...`) or absolute rule path onto the current machine."""
+    raw = str(portable_path or "").strip()
+    base_home = Path(os.path.realpath(home)) if home is not None else Path.home()
+    if raw == "~":
+        return Path(os.path.realpath(base_home))
+    if raw.startswith("~/"):
+        return Path(os.path.realpath(base_home / raw[2:]))
+    return resolve_target_path(raw, base=base_home, follow_leaf=True)
+
+
+def compile_specs_to_local_rows(
+    specs: Sequence[Mapping[str, Any]], *, home: Path | None = None
+) -> list[dict[str, Any]]:
+    """Compile Hub rule specs (`*` + node-specific) into local resolved `path_rules` rows.
+
+    Precedence at equal resolved path: node-specific scope overrides `*`.
+    Layer 2 Sovereignty: any rule resolving into local `Zone.SECRET` or `/` `read_write` is dropped.
+    """
+    ordered = sorted(
+        specs,
+        key=lambda s: (
+            0 if str(s.get("scope") or "*").strip() == "*" else 1,
+            str(s.get("path") or ""),
+        ),
+    )
+    by_path: dict[str, dict[str, Any]] = {}
+    now = time.time()
+    for spec in ordered:
+        raw = str(spec.get("path") or "").strip()
+        if not raw:
+            continue
+        try:
+            level = AccessLevel(str(spec.get("access") or "").strip())
+        except ValueError:
+            continue
+        if _is_portable_protected_path(raw):
+            continue
+        resolved = expand_portable_path_local(raw, home=home)
+        zone, _ = classify_path(resolved)
+        if zone == Zone.SECRET:
+            continue
+        if resolved == Path("/") and level == AccessLevel.READ_WRITE:
+            continue
+        key = str(resolved)
+        by_path[key] = {
+            "path": key,
+            "access": level.value,
+            "note": str(spec.get("note") or "").strip()[:200],
+            "updated_at": float(spec.get("updated_at") or now),
+        }
+    return [by_path[k] for k in sorted(by_path)]
+
+
+def apply_synced_path_rules(
+    db: GatewayDB, specs: Sequence[Mapping[str, Any]], *, home: Path | None = None
+) -> int:
+    """Compile synced Hub rules onto this node and atomically replace local `path_rules`."""
+    rows = compile_specs_to_local_rows(specs, home=home)
+    db.replace_local_path_rules(rows)
+    return len(rows)
+
+
+def sync_hub_local_path_rules(db: GatewayDB, hub_self_name: str) -> int:
+    """Compile Hub's own effective fleet rules (`*` + `hub_self_name`) into local `path_rules`."""
+    specs = db.effective_fleet_rules_for_node(hub_self_name)
+    return apply_synced_path_rules(db, specs)
+
+
+def _portable_compare_path(portable_path: str) -> PurePosixPath:
+    if portable_path == "~":
+        return PurePosixPath(_VIRTUAL_HOME)
+    if portable_path.startswith("~/"):
+        return PurePosixPath(f"{_VIRTUAL_HOME}/{portable_path[2:]}")
+    return PurePosixPath(posixpath.normpath(portable_path))
+
+
+def _classify_portable_path(portable_path: str) -> tuple[Zone, str]:
+    if reason := _is_portable_protected_path(portable_path):
+        return Zone.SECRET, reason
+    rel = _extract_portable_home_rel(portable_path)
+    if rel is not None:
+        if rel:
+            rel_p = PurePosixPath(rel)
+            for sub in _HOME_RED_SUBS:
+                sub_p = PurePosixPath(sub)
+                if rel_p == sub_p or rel_p.is_relative_to(sub_p):
+                    return Zone.RED, f"~/{sub}"
+            if any(part in CACHE_DIR_NAMES for part in rel_p.parts):
+                return Zone.GREEN, "cache/build directory"
+        return Zone.YELLOW, "home workspace"
+    p = PurePosixPath(posixpath.normpath(portable_path))
+    for gp in _GREEN_TEMP_RAW:
+        gpp = PurePosixPath(gp)
+        if p == gpp or p.is_relative_to(gpp):
+            return Zone.GREEN, "system temp"
+    for sp in _SYSTEM_RED_RAW:
+        spp = PurePosixPath(sp)
+        if p == spp or p.is_relative_to(spp):
+            return Zone.RED, sp
+    if p == PurePosixPath("/"):
+        return Zone.RED, "/"
+    return Zone.RED, "outside home/temp"
+
+
+def evaluate_offline_node_path(
+    raw_path: str,
+    specs: Sequence[Mapping[str, Any]],
+    *,
+    node_name: str,
+) -> dict[str, Any]:
+    """Static portable access estimate for an offline Worker node."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return {"ok": False, "error": "path must not be empty"}
+    raw = raw_path.strip()
+    if raw == "~" or raw.startswith("~/"):
+        norm, err = _normalize_portable_tilde(raw)
+        if norm is None:
+            return {"ok": False, "error": err or "invalid path"}
+    elif raw.startswith("/"):
+        norm = posixpath.normpath(raw)
+    else:
+        norm, err = _normalize_portable_tilde(f"~/{raw}")
+        if norm is None:
+            return {"ok": False, "error": err or "invalid path"}
+
+    zone, detail = _classify_portable_path(norm)
+    target_cmp = _portable_compare_path(norm)
+
+    best_spec: Mapping[str, Any] | None = None
+    best_key: tuple[int, int] = (-1, -1)
+    compiled_specs: list[tuple[PurePosixPath, AccessLevel, Mapping[str, Any]]] = []
+    for spec in specs:
+        sp = str(spec.get("path") or "").strip()
+        if not sp:
+            continue
+        try:
+            lvl = AccessLevel(str(spec.get("access") or "").strip())
+        except ValueError:
+            continue
+        if _is_portable_protected_path(sp):
+            continue
+        if sp == "/" and lvl == AccessLevel.READ_WRITE:
+            continue
+        cmp_p = _portable_compare_path(sp)
+        compiled_specs.append((cmp_p, lvl, spec))
+        if target_cmp == cmp_p or target_cmp.is_relative_to(cmp_p):
+            is_specific = 0 if str(spec.get("scope") or "*").strip() == "*" else 1
+            cand_key = (len(cmp_p.parts), is_specific)
+            if cand_key > best_key:
+                best_key = cand_key
+                best_spec = spec
+
+    read_err = ""
+    write_err = ""
+    del_err = ""
+    matched_dict: dict[str, Any] | None = None
+
+    if zone == Zone.SECRET:
+        msg = f"path access to protected path denied ({detail})"
+        read_err = msg
+        write_err = msg
+        del_err = f"protected path: {raw} points inside a protected dir ({detail})"
+    else:
+        if best_spec is not None:
+            m_acc = AccessLevel(str(best_spec["access"]))
+            m_path = str(best_spec["path"])
+            matched_dict = {
+                "path": m_path,
+                "access": m_acc.value,
+                "note": str(best_spec.get("note") or ""),
+                "scope": str(best_spec.get("scope") or "*"),
+            }
+            if m_acc == AccessLevel.NONE:
+                read_err = f"path access denied by directory rule ({m_path} = none)"
+                write_err = read_err
+                del_err = f"directory rule: {raw} is denied by directory rule ({m_path} = none)"
+            elif m_acc == AccessLevel.READ:
+                write_err = f"path write denied by directory rule ({m_path} = read)"
+                del_err = f"directory rule: {raw} is read-only by directory rule ({m_path} = read)"
+            elif zone != Zone.GREEN and ".git" in target_cmp.parts:
+                write_err = "path write inside .git directory denied"
+        else:
+            if zone != Zone.GREEN and ".git" in target_cmp.parts:
+                write_err = "path write inside .git directory denied"
+            elif zone == Zone.RED:
+                write_err = (
+                    "path write outside home/temp denied"
+                    if detail == "outside home/temp"
+                    else f"path write in red zone denied ({detail})"
+                )
+
+        if not del_err:
+            for cmp_p, lvl, spec in compiled_specs:
+                if (
+                    lvl in (AccessLevel.NONE, AccessLevel.READ)
+                    and cmp_p != target_cmp
+                    and cmp_p.is_relative_to(target_cmp)
+                ):
+                    del_err = (
+                        f"directory rule: refusing to delete {raw}: "
+                        f"contains protected child rule {spec['path']} ({lvl.value})"
+                    )
+                    break
+        if not del_err:
+            if zone == Zone.RED and (
+                matched_dict is None or matched_dict["access"] != AccessLevel.READ_WRITE.value
+            ):
+                del_err = f"rm red zone: {raw} is inside protected red zone ({detail})"
+            elif zone != Zone.GREEN:
+                anchors = {
+                    PurePosixPath(_VIRTUAL_HOME),
+                    *(PurePosixPath(f"{_VIRTUAL_HOME}/{sub}") for sub in _YELLOW_ANCHOR_SUBS),
+                }
+                if target_cmp in anchors:
+                    del_err = f"workspace anchor: refusing to delete workspace root anchor {raw}"
+                elif ".git" in target_cmp.parts:
+                    del_err = f"git repository protection: refusing to delete .git path {raw}"
+
+    return {
+        "ok": True,
+        "node": node_name,
+        "online": False,
+        "offline_estimate": True,
+        "raw": raw,
+        "resolved": norm,
+        "exists": False,
+        "is_dir": False,
+        "zone": zone.value,
+        "zone_detail": detail,
+        "matched_rule": matched_dict,
+        "read": not read_err,
+        "write": not write_err,
+        "delete": not del_err,
+        "read_reason": read_err,
+        "write_reason": write_err,
+        "delete_reason": del_err,
+    }
 
 
 def _check_access(

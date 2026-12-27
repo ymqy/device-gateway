@@ -12,7 +12,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -133,6 +133,14 @@ CREATE TABLE IF NOT EXISTS path_rules (
   access TEXT NOT NULL,
   note TEXT NOT NULL DEFAULT '',
   updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fleet_path_rules (
+  scope TEXT NOT NULL DEFAULT '*',
+  path TEXT NOT NULL,
+  access TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (scope, path)
 );
 CREATE TABLE IF NOT EXISTS gateway_meta (
   key TEXT PRIMARY KEY,
@@ -952,6 +960,126 @@ class GatewayDB:
             _notify_rule_change()
             return True
         return False
+
+    def replace_local_path_rules(self, rows: Sequence[Mapping[str, Any]]) -> None:
+        """Atomically replace local effective `path_rules` (e.g. compiled from Hub sync)."""
+        now = time.time()
+        with self._tx() as conn:
+            conn.execute("DELETE FROM path_rules")
+            for row in rows:
+                p = str(row.get("path") or "").strip()
+                acc = str(row.get("access") or "").strip()
+                if not p or not acc:
+                    continue
+                note = str(row.get("note") or "")
+                ts = float(row.get("updated_at") or now)
+                conn.execute(
+                    "INSERT INTO path_rules (path, access, note, updated_at)"
+                    " VALUES (?, ?, ?, ?)"
+                    " ON CONFLICT(path) DO UPDATE SET"
+                    "   access = excluded.access,"
+                    "   note = excluded.note,"
+                    "   updated_at = excluded.updated_at",
+                    (p, acc, note, ts),
+                )
+            self._rules_cache = None
+        _notify_rule_change()
+
+    # --- Hub-Authoritative Fleet Directory Rules ----------------------------------
+
+    @classmethod
+    def _validate_rule_scope(cls, scope: str) -> str:
+        clean = scope.strip()
+        if clean == "*":
+            return "*"
+        return cls._validate_node_name(clean)
+
+    def list_fleet_path_rules(self, *, scope: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("GatewayDB is closed")
+            if scope is not None:
+                clean = self._validate_rule_scope(scope)
+                rows = self._conn.execute(
+                    "SELECT scope, path, access, note, updated_at FROM fleet_path_rules"
+                    " WHERE scope = ? ORDER BY path ASC",
+                    (clean,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT scope, path, access, note, updated_at FROM fleet_path_rules"
+                    " ORDER BY CASE WHEN scope = '*' THEN 0 ELSE 1 END, scope ASC, path ASC"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_fleet_path_rule(
+        self, scope: str, path: str, access: str, note: str = ""
+    ) -> dict[str, Any]:
+        clean_scope = self._validate_rule_scope(scope)
+        now = time.time()
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO fleet_path_rules (scope, path, access, note, updated_at)"
+                " VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT(scope, path) DO UPDATE SET"
+                "   access = excluded.access,"
+                "   note = excluded.note,"
+                "   updated_at = excluded.updated_at",
+                (clean_scope, path, access, note, now),
+            )
+        return {
+            "scope": clean_scope,
+            "path": path,
+            "access": access,
+            "note": note,
+            "updated_at": now,
+        }
+
+    def delete_fleet_path_rule(self, path: str, *, scope: str | None = None) -> int:
+        with self._tx() as conn:
+            if scope is not None and scope.strip():
+                clean_scope = self._validate_rule_scope(scope)
+                cur = conn.execute(
+                    "DELETE FROM fleet_path_rules WHERE scope = ? AND path = ?",
+                    (clean_scope, path),
+                )
+            else:
+                cur = conn.execute("DELETE FROM fleet_path_rules WHERE path = ?", (path,))
+        return int(cur.rowcount or 0)
+
+    def effective_fleet_rules_for_node(self, node_name: str) -> list[dict[str, Any]]:
+        """Return ordered Hub rules (`*` first, then `node_name`) applicable to `node_name`."""
+        clean_node = self._validate_node_name(node_name)
+        with self._lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("GatewayDB is closed")
+            rows = self._conn.execute(
+                "SELECT scope, path, access, note, updated_at FROM fleet_path_rules"
+                " WHERE scope = '*' OR scope = ?"
+                " ORDER BY CASE WHEN scope = '*' THEN 0 ELSE 1 END, path ASC",
+                (clean_node,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def seed_fleet_rules_from_local_if_empty(self, hub_self_name: str) -> int:
+        """One-time migration: copy existing local `path_rules` into Hub `fleet_path_rules`."""
+        clean_hub = self._validate_node_name(hub_self_name)
+        with self._tx() as conn:
+            cnt = int(conn.execute("SELECT COUNT(*) FROM fleet_path_rules").fetchone()[0])
+            if cnt > 0:
+                return 0
+            local_rows = conn.execute(
+                "SELECT path, access, note, updated_at FROM path_rules ORDER BY path ASC"
+            ).fetchall()
+            if not local_rows:
+                return 0
+            for r in local_rows:
+                conn.execute(
+                    "INSERT OR IGNORE INTO fleet_path_rules"
+                    " (scope, path, access, note, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (clean_hub, r["path"], r["access"], r["note"], r["updated_at"]),
+                )
+            return len(local_rows)
 
     # --- Fleet Hub Nodes & Time-Bounded Leases --------------------------------------
 
