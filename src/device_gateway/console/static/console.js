@@ -1260,6 +1260,7 @@
 
   const permForm = document.getElementById('perm-check-form');
   const permInput = document.getElementById('perm-check-input');
+  const permNode = document.getElementById('perm-check-node');
   const permOut = document.getElementById('perm-check-out');
   if (permForm && permInput && permOut) {
     const addBadge = (parent, label, ok) => {
@@ -1276,7 +1277,9 @@
       permOut.textContent = isZh ? '正在检测...' : 'Checking...';
       try {
         const basePath = location.pathname.replace(/\/+$/, '');
-        const url = `${basePath}/check-path?path=${encodeURIComponent(raw)}`;
+        const qs = new URLSearchParams({ path: raw });
+        if (permNode && permNode.value) qs.set('node', permNode.value);
+        const url = `${basePath}/check-path?${qs.toString()}`;
         const resp = await fetch(url, { credentials: 'same-origin' });
         const data = await resp.json();
         permOut.textContent = '';
@@ -1290,6 +1293,23 @@
         const top = document.createElement('div');
         top.className = 'act-head';
         top.style.gap = '8px';
+        if (data.node) {
+          const nPill = document.createElement('span');
+          nPill.className = 'pill acc';
+          nPill.textContent = data.node;
+          top.appendChild(nPill);
+          if (data.offline_estimate) {
+            const offPill = document.createElement('span');
+            offPill.className = 'pill warn';
+            offPill.textContent = isZh ? '离线 · 静态估算' : 'Offline · Static Estimate';
+            top.appendChild(offPill);
+          } else if (permNode) {
+            const livePill = document.createElement('span');
+            livePill.className = 'pill ok';
+            livePill.textContent = isZh ? '实时检测' : 'Live';
+            top.appendChild(livePill);
+          }
+        }
         const codeEl = document.createElement('code');
         codeEl.textContent = data.resolved;
         top.appendChild(codeEl);
@@ -1301,7 +1321,8 @@
           const rPill = document.createElement('span');
           rPill.className = 'pill acc';
           const mLbl = isZh ? '命中规则' : 'Matched';
-          rPill.textContent = `${mLbl}: ${data.matched_rule.path} = ${data.matched_rule.access}`;
+          const sc = data.matched_rule.scope ? ` [${data.matched_rule.scope}]` : '';
+          rPill.textContent = `${mLbl}${sc}: ${data.matched_rule.path} = ${data.matched_rule.access}`;
           top.appendChild(rPill);
         }
         permOut.appendChild(top);

@@ -843,3 +843,155 @@ async def test_tailnet_console_self_service_and_dual_plane_e2e(tmp_path: Path) -
             )
             assert logout.status_code == 303
             assert tailnet_plane.get("/api/state").status_code == 401
+
+
+async def test_fleet_path_rules_live_sync_and_remote_check_path_e2e(tmp_path: Path) -> None:
+    hub_home = tmp_path / "hub_rules_home"
+    worker_home = tmp_path / "worker_rules_home"
+    worker_ws = tmp_path / "worker_ws"
+    blocked_dir = worker_ws / "blocked"
+    blocked_dir.mkdir(parents=True)
+    secret_file = blocked_dir / "secret.txt"
+    secret_file.write_text("top-secret-local\n", encoding="utf-8")
+    blocked_real = str(Path(os.path.realpath(blocked_dir)))
+    secret_real = str(Path(os.path.realpath(secret_file)))
+
+    with running_gateway(hub_home, config_extra={"deviceName": "hub-mini"}) as hub:
+        tok_out = _invoke_with_home(
+            hub_home, ["node", "token", "--name", "worker-sync", "--mode", "normal"]
+        )
+        assert tok_out.exit_code == 0, tok_out.output
+        code = re.search(r"enrollment code:\s+([A-Z0-9-]+)", tok_out.output).group(1)
+
+        join_res = _invoke_with_home(
+            worker_home,
+            [
+                "join",
+                f"{hub.base}/{SECRET}",
+                "--name",
+                "worker-sync",
+                "--token",
+                code,
+                "--max-mode",
+                "normal",
+            ],
+        )
+        assert join_res.exit_code == 0, join_res.output
+        worker_cfg = json.loads((worker_home / "config.jsonc").read_text(encoding="utf-8"))
+
+        with httpx.Client(base_url=hub.base, timeout=15.0) as http:
+            login = http.post(
+                f"/{SECRET}/audit",
+                data={"password": PASSWORD},
+                follow_redirects=False,
+            )
+            assert login.status_code == 303
+
+            # 1. Create a per-node rule while worker-sync is OFFLINE
+            r_add = http.post(
+                f"/{SECRET}/audit",
+                data={
+                    "action": "upsert_path_rule",
+                    "view": "permissions",
+                    "scope": "worker-sync",
+                    "path": blocked_real,
+                    "access": "none",
+                    "note": "block while offline",
+                },
+                follow_redirects=False,
+            )
+            assert r_add.status_code == 303
+
+            # Offline static estimate reflects the queued Hub rule
+            off_sim = http.get(
+                f"/{SECRET}/audit/check-path",
+                params={"path": secret_real, "node": "worker-sync"},
+            )
+            assert off_sim.status_code == 200
+            off_j = off_sim.json()
+            assert off_j["ok"] is True
+            assert off_j["node"] == "worker-sync"
+            assert off_j["online"] is False
+            assert off_j["offline_estimate"] is True
+            assert off_j["read"] is False and off_j["write"] is False
+            assert off_j["matched_rule"]["scope"] == "worker-sync"
+
+            # 2. Boot worker-sync -> Hub automatically syncs rules on `hello` handshake
+            worker_extra = {
+                "deviceName": "worker-sync",
+                "roots": [str(worker_ws)],
+                "hub": worker_cfg["hub"],
+                "mounts": {},
+            }
+            with running_gateway(worker_home, config_extra=worker_extra):
+                _wait_nodes_online(hub, {"worker-sync"})
+
+                # Console HTML renders centralized scope selector & per-node simulator
+                html = http.get(f"/{SECRET}/audit?view=permissions").text
+                assert "name='scope'" in html
+                assert "id='perm-check-node'" in html
+                assert "worker-sync" in html
+
+                # Live remote check-path RPC evaluates directly on online worker-sync
+                live_blocked = http.get(
+                    f"/{SECRET}/audit/check-path",
+                    params={"path": secret_real, "node": "worker-sync"},
+                )
+                assert live_blocked.status_code == 200
+                lb_j = live_blocked.json()
+                assert lb_j["ok"] is True
+                assert lb_j["node"] == "worker-sync"
+                assert lb_j["online"] is True
+                assert lb_j["offline_estimate"] is False
+                assert lb_j["resolved"] == secret_real
+                assert lb_j["read"] is False and lb_j["write"] is False
+
+                # Live MCP fs.read on worker-sync is blocked by synced Hub rule
+                iso_url = f"{hub.base}/{SECRET}/nodes/worker-sync/mcp"
+                tok, _ = _issue_scoped_token(
+                    http, resource_url=iso_url, grants={"worker-sync": "normal"}
+                )
+                async with _mcp_at_url(iso_url, tok["access_token"]) as sess:
+                    rd_denied = await call_tool_json(sess, "fs.read", {"path": secret_real})
+                    assert rd_denied["ok"] is False
+                    assert "directory rule" in rd_denied["error"]
+
+                    # 3. Mutate rule on Hub -> pushed live over WS with NO worker restart
+                    r_allow = http.post(
+                        f"/{SECRET}/audit",
+                        data={
+                            "action": "upsert_path_rule",
+                            "view": "permissions",
+                            "scope": "worker-sync",
+                            "path": blocked_real,
+                            "access": "read_write",
+                            "note": "live unblock",
+                        },
+                        follow_redirects=False,
+                    )
+                    assert r_allow.status_code == 303
+
+                    # Wait briefly for WS frame to land and verify live check-path + fs.write
+                    deadline = time.time() + 5.0
+                    live_ok_j: dict = {}
+                    while time.time() < deadline:
+                        resp = http.get(
+                            f"/{SECRET}/audit/check-path",
+                            params={"path": secret_real, "node": "worker-sync"},
+                        )
+                        live_ok_j = resp.json()
+                        if live_ok_j.get("read") is True and live_ok_j.get("write") is True:
+                            break
+                        time.sleep(0.1)
+                    assert live_ok_j["online"] is True
+                    assert live_ok_j["read"] is True and live_ok_j["write"] is True
+
+                    wr_ok = await call_tool_json(
+                        sess,
+                        "fs.write",
+                        {"path": str(blocked_dir / "synced.txt"), "content": "live-push-ok\n"},
+                    )
+                    assert wr_ok["ok"] is True
+                    assert (blocked_dir / "synced.txt").read_text(encoding="utf-8") == (
+                        "live-push-ok\n"
+                    )

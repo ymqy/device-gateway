@@ -196,14 +196,15 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "view_permissions": ("目录读写规则", "Directory Rules"),
     "view_security": ("已授权客户端与密码", "Clients & Password"),
     "perm_title": (
-        "目录读写权限规则（最长路径前缀优先 · 保存即热生效）",
-        "Directory Permissions (Longest-Prefix · Hot Reload)",
+        "目录读写权限规则（中枢集中下发 · 最长路径前缀优先）",
+        "Fleet Directory Permissions (Hub-Authoritative · Longest-Prefix)",
     ),
     "perm_scope_note": (
-        "生效范围覆盖文件读写、删除废纸篓守卫、终端执行以及异步作业目录检查。"
-        "~/.ssh、~/.cloudflared、~/.config/device-gateway 等密钥目录永久锁定。",
-        "Enforced across fs.*, rm trash guard, shell.exec, and job/workflow cwd checks. "
-        "Secret dirs (~/.ssh, ~/.config/device-gateway) stay locked.",
+        "规则集中保存于中枢主机，支持「全部设备通用（自动展开 ~）」或「单台设备专属」；"
+        "保存后实时下发至在线节点，离线节点重连自动同步。"
+        "~/.ssh、~/.cloudflared、~/.config/device-gateway 等密钥目录在每台机器本地永久锁定。",
+        "Stored centrally on Hub with global (*) or per-device scopes; pushed live over WebSocket "
+        "and synced on reconnect. Secret dirs (~/.ssh, ~/.config/device-gateway) stay locked.",
     ),
     "perm_add_btn": ("保存规则", "Save Rule"),
     "perm_path_ph": (
@@ -216,9 +217,9 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "perm_rw": ("读写", "Read & Write"),
     "perm_del": ("删除", "Delete"),
     "perm_empty": (
-        "尚未添加自定义目录规则，当前按默认四区安全基线"
+        "尚未添加自定义目录规则，各设备当前按默认四区安全基线"
         "（~/dev 可写、~/Documents 只读、密钥目录禁止）运行。",
-        "No custom directory rules yet. Using default 4-zone policy.",
+        "No custom directory rules yet. All devices use the default 4-zone policy.",
     ),
     "perm_sim_title": ("路径权限试测", "Path Access Simulator"),
     "perm_sim_ph": (
@@ -2129,30 +2130,69 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
     suggested = [str(p) for p in (snapshot.get("suggested_paths") or [])]
     proto = snapshot.get("protocol") or {}
     roots = [str(r) for r in (proto.get("roots") or [])]
+    hub_self = str(snapshot.get("hub_self_name") or "hub")
+    fleet_nodes = list(snapshot.get("fleet_nodes") or [])
+    is_worker = isinstance(snapshot.get("hub_link"), dict)
+    has_fleet = bool(fleet_nodes)
 
     datalist_opts = "".join(f"<option value='{_esc(p)}'>" for p in suggested)
     unset_lbl = "按默认四区基线" if zh else "4-zone baseline"
     baseline = f"{'根目录' if zh else 'Roots'}: " + (", ".join(roots) if roots else unset_lbl)
 
-    add_form = (
-        "<form method='post' action='' class='row' "
-        "style='gap:8px;align-items:center;margin-bottom:14px;flex-wrap:wrap'>"
-        "<input type='hidden' name='action' value='upsert_path_rule'>"
-        "<input type='hidden' name='view' value='permissions'>"
-        "<input type='text' name='path' list='dg-suggested-paths' required "
-        f"placeholder='{_esc(t(lang, 'perm_path_ph'))}' "
-        "style='flex:2;min-width:240px'>"
-        f"<datalist id='dg-suggested-paths'>{datalist_opts}</datalist>"
-        "<select name='access' style='min-width:120px'>"
-        f"<option value='read_write'>{_esc(t(lang, 'perm_rw'))}</option>"
-        f"<option value='read'>{_esc(t(lang, 'perm_read'))}</option>"
-        f"<option value='none'>{_esc(t(lang, 'perm_none'))}</option>"
-        "</select>"
-        "<input type='text' name='note' maxlength='200' "
-        f"placeholder='{_esc(t(lang, 'perm_note_ph'))}' style='flex:1;min-width:140px'>"
-        f"<button type='submit' class='btn btn-primary'>{_esc(t(lang, 'perm_add_btn'))}</button>"
-        "</form>"
-    )
+    scope_opts: list[str] = [
+        f"<option value='*'{' selected' if has_fleet else ''}>"
+        f"{'全部设备（通用）' if zh else 'All Devices (*)'}</option>",
+        f"<option value='{_esc(hub_self)}'{'' if has_fleet else ' selected'}>"
+        f"{'仅 ' if zh else 'Only '}{_esc(hub_self)}"
+        f"{'（中枢）' if (zh and has_fleet) else (' (Hub)' if has_fleet else '')}</option>",
+    ]
+    for n in fleet_nodes:
+        nm = str(n["name"])
+        st_hint = (
+            ""
+            if n.get("online")
+            else (" · 离线" if zh else " (offline)")
+        )
+        scope_opts.append(
+            f"<option value='{_esc(nm)}'>"
+            f"{'仅 ' if zh else 'Only '}{_esc(nm)}{_esc(st_hint)}</option>"
+        )
+
+    if is_worker:
+        add_form = (
+            "<div class='flash flash-ok' style='margin-bottom:14px'>"
+            + (
+                "当前节点已接入中枢：以下为中枢下发并已在本机展开生效的目录规则"
+                "（请在 Hub 控制台集中修改）。"
+                if zh
+                else "Connected to Hub: showing locally synced directory rules managed on Hub."
+            )
+            + "</div>"
+        )
+    else:
+        add_form = (
+            "<form method='post' action='' class='row' "
+            "style='gap:8px;align-items:center;margin-bottom:14px;flex-wrap:wrap'>"
+            "<input type='hidden' name='action' value='upsert_path_rule'>"
+            "<input type='hidden' name='view' value='permissions'>"
+            "<select name='scope' style='min-width:150px'>"
+            f"{''.join(scope_opts)}"
+            "</select>"
+            "<input type='text' name='path' list='dg-suggested-paths' required "
+            f"placeholder='{_esc(t(lang, 'perm_path_ph'))}' "
+            "style='flex:2;min-width:220px'>"
+            f"<datalist id='dg-suggested-paths'>{datalist_opts}</datalist>"
+            "<select name='access' style='min-width:110px'>"
+            f"<option value='read_write'>{_esc(t(lang, 'perm_rw'))}</option>"
+            f"<option value='read'>{_esc(t(lang, 'perm_read'))}</option>"
+            f"<option value='none'>{_esc(t(lang, 'perm_none'))}</option>"
+            "</select>"
+            "<input type='text' name='note' maxlength='200' "
+            f"placeholder='{_esc(t(lang, 'perm_note_ph'))}' style='flex:1;min-width:130px'>"
+            f"<button type='submit' class='btn btn-primary'>"
+            f"{_esc(t(lang, 'perm_add_btn'))}</button>"
+            "</form>"
+        )
 
     def _access_pill(acc: str) -> str:
         if acc == "read_write":
@@ -2161,13 +2201,38 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
             return _pill(t(lang, "perm_read"), "warn")
         return _pill(t(lang, "perm_none"), "bad")
 
-    def _switch_btn(path_val: str, target_acc: str, label: str, cur_acc: str) -> str:
+    def _scope_cell(scope_val: str, node_online: bool) -> str:
+        if scope_val == "*":
+            base_pill = _pill("全部设备" if zh else "All Devices", "acc")
+            if not has_fleet:
+                return base_pill
+            sync_pill = (
+                _pill("已同步" if zh else "Synced", "ok")
+                if node_online
+                else _pill("离线重连同步" if zh else "Pending offline", "warn")
+            )
+            return f"<div class='actions'>{base_pill}{sync_pill}</div>"
+        if scope_val == hub_self:
+            lbl = f"{hub_self} · {'中枢' if zh else 'Hub'}" if has_fleet else hub_self
+            return _pill(lbl, "info")
+        dev_pill = _pill(scope_val, "info")
+        sync_pill = (
+            _pill("已同步" if zh else "Synced", "ok")
+            if node_online
+            else _pill("待重连同步" if zh else "Sync on reconnect", "warn")
+        )
+        return f"<div class='actions'>{dev_pill}{sync_pill}</div>"
+
+    def _switch_btn(
+        scope_val: str, path_val: str, target_acc: str, label: str, cur_acc: str
+    ) -> str:
         if target_acc == cur_acc:
             return ""
         return (
             "<form method='post' action='' class='inline-form'>"
             "<input type='hidden' name='action' value='upsert_path_rule'>"
             "<input type='hidden' name='view' value='permissions'>"
+            f"<input type='hidden' name='scope' value='{_esc(scope_val)}'>"
             f"<input type='hidden' name='path' value='{_esc(path_val)}'>"
             f"<input type='hidden' name='access' value='{_esc(target_acc)}'>"
             f"<button type='submit' class='btn btn-sm'>{_esc(label)}</button></form>"
@@ -2175,37 +2240,55 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
 
     rows_html: list[str] = []
     for r in rules:
+        scope_val = str(r.get("scope") or "*")
         p = str(r.get("path") or "")
+        resolved_local = str(r.get("resolved_local") or "")
         acc = str(r.get("access") or "none")
         note = str(r.get("note") or "")
+        node_online = bool(r.get("node_online", True))
         missing_badge = (
             "" if r.get("exists", True) else f" {_pill('不存在' if zh else 'missing', 'warn')}"
         )
         zone_badge = _pill(str(r.get("zone") or ""), "pill-muted")
-        actions = "".join(
-            [
-                _switch_btn(p, "read_write", t(lang, "perm_rw"), acc),
-                _switch_btn(p, "read", t(lang, "perm_read"), acc),
-                _switch_btn(p, "none", t(lang, "perm_none"), acc),
-                "<form method='post' action='' class='inline-form'>"
-                "<input type='hidden' name='action' value='delete_path_rule'>"
-                "<input type='hidden' name='view' value='permissions'>"
-                f"<input type='hidden' name='path' value='{_esc(p)}'>"
-                f"<button type='submit' class='btn btn-danger btn-sm'>"
-                f"{_esc(t(lang, 'perm_del'))}</button></form>",
-            ]
+        resolved_hint = (
+            f"<div class='muted xs' style='margin-top:2px'>"
+            f"{'本机展开' if zh else 'Hub local'}: <code>{_esc(resolved_local)}</code></div>"
+            if resolved_local and resolved_local != p
+            else ""
         )
+        if is_worker:
+            lbl = "Hub 托管" if zh else "Hub"
+            actions_td = f"<td class='muted xs'>{lbl}</td>"
+        else:
+            actions = "".join(
+                [
+                    _switch_btn(scope_val, p, "read_write", t(lang, "perm_rw"), acc),
+                    _switch_btn(scope_val, p, "read", t(lang, "perm_read"), acc),
+                    _switch_btn(scope_val, p, "none", t(lang, "perm_none"), acc),
+                    "<form method='post' action='' class='inline-form'>"
+                    "<input type='hidden' name='action' value='delete_path_rule'>"
+                    "<input type='hidden' name='view' value='permissions'>"
+                    f"<input type='hidden' name='scope' value='{_esc(scope_val)}'>"
+                    f"<input type='hidden' name='path' value='{_esc(p)}'>"
+                    f"<button type='submit' class='btn btn-danger btn-sm'>"
+                    f"{_esc(t(lang, 'perm_del'))}</button></form>",
+                ]
+            )
+            actions_td = f"<td><div class='row' style='gap:6px;flex-wrap:wrap'>{actions}</div></td>"
         rows_html.append(
             "<tr>"
-            f"<td><code class='mono'>{_esc(p)}</code>{missing_badge} {zone_badge}</td>"
+            f"<td>{_scope_cell(scope_val, node_online)}</td>"
+            f"<td><code class='mono'>{_esc(p)}</code>{missing_badge} {zone_badge}"
+            f"{resolved_hint}</td>"
             f"<td>{_access_pill(acc)}</td>"
             f"<td class='muted xs'>{_esc(note or '-')}</td>"
-            f"<td><div class='row' style='gap:6px;flex-wrap:wrap'>{actions}</div></td>"
+            f"{actions_td}"
             "</tr>"
         )
 
     table_html = (
         "<table><thead><tr>"
+        f"<th>{'生效范围' if zh else 'Scope'}</th>"
         f"<th>{'目录路径' if zh else 'Directory Path'}</th>"
         f"<th>{'权限' if zh else 'Access'}</th>"
         f"<th>{'备注' if zh else 'Note'}</th>"
@@ -2215,10 +2298,29 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
         else f"<div class='muted sm' style='padding:12px 0'>{_esc(t(lang, 'perm_empty'))}</div>"
     )
 
+    sim_node_select = ""
+    if has_fleet and not is_worker:
+        sim_opts = [
+            f"<option value='{_esc(hub_self)}'>"
+            f"{_esc(hub_self)}（{'中枢 · 在线' if zh else 'Hub · Online'}）</option>"
+        ]
+        for n in fleet_nodes:
+            nm = str(n["name"])
+            st = (
+                ("在线" if zh else "Online")
+                if n.get("online")
+                else ("离线 · 静态估算" if zh else "Offline · Static")
+            )
+            sim_opts.append(f"<option value='{_esc(nm)}'>{_esc(nm)}（{st}）</option>")
+        sim_node_select = (
+            f"<select id='perm-check-node' style='min-width:170px'>{''.join(sim_opts)}</select>"
+        )
+
     sim_html = (
         "<div class='telem-card' style='margin-top:16px'>"
         f"<div class='telem-head'><strong>{_esc(t(lang, 'perm_sim_title'))}</strong></div>"
-        "<form id='perm-check-form' class='row' style='gap:8px;align-items:center'>"
+        "<form id='perm-check-form' class='row' style='gap:8px;align-items:center;flex-wrap:wrap'>"
+        f"{sim_node_select}"
         f"<input type='text' id='perm-check-input' placeholder='{_esc(t(lang, 'perm_sim_ph'))}' "
         "style='flex:1;min-width:240px'>"
         f"<button type='submit' class='btn'>{_esc(t(lang, 'perm_sim_btn'))}</button>"
@@ -2945,9 +3047,9 @@ def _render_access_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
 
     title = "授权与安全" if zh else "Access & Security"
     sub = (
-        "管理已授权的 AI 客户端令牌、Owner 登录密码与本机目录读写规则"
+        "管理已授权的 AI 客户端令牌、Owner 登录密码与全舰队目录读写规则"
         if zh
-        else "Manage authorized OAuth client tokens, Owner password, and directory rules"
+        else "Manage authorized OAuth client tokens, Owner password, and fleet directory rules"
     )
     return (
         "<section class='page-panel hide' data-page-panel='access'>"

@@ -66,26 +66,31 @@ def _suggested_paths() -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
 
-    def _add(p: Path) -> None:
-        if not p.is_dir():
+    def _add_portable(rel: str) -> None:
+        clean = rel.strip("/")
+        if not clean:
             return
-        real = str(Path(os.path.realpath(p)))
-        if real in seen:
+        target = home / clean
+        if not target.is_dir():
             return
-        zone, _ = fs_guard.classify_path(Path(real))
+        real = Path(os.path.realpath(target))
+        zone, _ = fs_guard.classify_path(real)
         if zone == fs_guard.Zone.SECRET:
             return
-        seen.add(real)
-        out.append(real)
+        portable = f"~/{clean}"
+        if portable in seen:
+            return
+        seen.add(portable)
+        out.append(portable)
 
-    for name in ("dev", "Desktop", "Downloads", "Documents", "Projects", "work"):
-        _add(home / name)
+    for name in ("dev", "Desktop", "Downloads", "Documents", "srv", "Projects", "work"):
+        _add_portable(name)
     dev_dir = home / "dev"
     if dev_dir.is_dir():
         with contextlib.suppress(OSError):
             for child in sorted(dev_dir.iterdir()):
                 if child.is_dir() and not child.name.startswith("."):
-                    _add(child)
+                    _add_portable(f"dev/{child.name}")
                     if len(out) >= 30:
                         break
     return out
@@ -242,21 +247,73 @@ def build_console_snapshot(
     restored_snaps = [
         str(s["id"]) for s in db.recent_snapshots(300) if s.get("restored_at") is not None
     ]
+    hub_self_name = cfg.resolved_node_name()
+    fleet_snap = node_registry.fleet_snapshot() if node_registry is not None else []
+    online_by_node: dict[str, bool] = {
+        hub_self_name: True,
+        **{str(n["name"]): bool(n.get("online")) for n in fleet_snap},
+    }
+    all_workers_online = all(bool(n.get("online")) for n in fleet_snap)
+    is_worker_local = node_worker is not None
+
     path_rules: list[dict[str, Any]] = []
-    for r in db.list_path_rules():
-        rp = Path(str(r["path"]))
-        zone, _ = fs_guard.classify_path(rp)
-        path_rules.append(
-            {
-                "path": r["path"],
-                "access": r["access"],
-                "note": r.get("note") or "",
-                "updated_at": r.get("updated_at"),
-                "exists": os.path.lexists(rp),
-                "is_dir": rp.is_dir(),
-                "zone": zone.value,
-            }
-        )
+    if is_worker_local:
+        for r in db.list_path_rules():
+            rp = Path(str(r["path"]))
+            zone, _ = fs_guard.classify_path(rp)
+            path_rules.append(
+                {
+                    "scope": hub_self_name,
+                    "path": r["path"],
+                    "resolved_local": str(rp),
+                    "access": r["access"],
+                    "note": r.get("note") or "",
+                    "updated_at": r.get("updated_at"),
+                    "exists": os.path.lexists(rp),
+                    "is_dir": rp.is_dir(),
+                    "zone": zone.value,
+                    "node_online": True,
+                }
+            )
+    else:
+        raw_fleet_rules = db.list_fleet_path_rules()
+        if not raw_fleet_rules:
+            raw_fleet_rules = [
+                {"scope": hub_self_name, **r} for r in db.list_path_rules()
+            ]
+        for r in raw_fleet_rules:
+            scope_val = str(r.get("scope") or "*")
+            raw_p = str(r["path"])
+            if scope_val in ("*", hub_self_name):
+                rp = fs_guard.expand_portable_path_local(raw_p)
+                zone, _ = fs_guard.classify_path(rp)
+                exists_local = os.path.lexists(rp)
+                is_dir_local = rp.is_dir()
+                resolved_local = str(rp)
+            else:
+                zone, _ = fs_guard._classify_portable_path(raw_p)
+                exists_local = True
+                is_dir_local = True
+                resolved_local = ""
+            node_online = (
+                all_workers_online
+                if scope_val == "*"
+                else bool(online_by_node.get(scope_val, False))
+            )
+            path_rules.append(
+                {
+                    "scope": scope_val,
+                    "path": raw_p,
+                    "resolved_local": resolved_local,
+                    "access": r["access"],
+                    "note": r.get("note") or "",
+                    "updated_at": r.get("updated_at"),
+                    "exists": exists_local,
+                    "is_dir": is_dir_local,
+                    "zone": zone.value,
+                    "node_online": node_online,
+                }
+            )
     return {
         "version": __version__,
         "safety_mode": db.get_safety_mode(),
@@ -284,7 +341,7 @@ def build_console_snapshot(
         "shell_commands_logged": cfg.logging.shellCommands,
         "viewer_local": is_local,
         "available_days": avail_days,
-        "hub_self_name": cfg.resolved_node_name(),
+        "hub_self_name": hub_self_name,
         "fleet_nodes": [
             {
                 **n,
@@ -293,7 +350,7 @@ def build_console_snapshot(
                     f"/nodes/{n['name']}/mcp"
                 ),
             }
-            for n in (node_registry.fleet_snapshot() if node_registry is not None else [])
+            for n in fleet_snap
         ],
         "hub_link": node_worker.status_dict() if node_worker is not None else None,
         "oauth_grants": db.list_oauth_grants(),
@@ -337,6 +394,12 @@ def _compute_state_sig(
         if node_registry is not None
         else []
     )
+    fleet_rules = db.list_fleet_path_rules()
+    pr_sig = (
+        len(fleet_rules),
+        round(max((float(r.get("updated_at") or 0.0) for r in fleet_rules), default=0.0), 3),
+        len(db.list_path_rules()),
+    )
     link_connected = bool(node_worker.connected) if node_worker is not None else None
     blob = json.dumps(
         {
@@ -348,7 +411,7 @@ def _compute_state_sig(
             "wt": [(r["id"], r["state"], r.get("finished_at")) for r in w_top],
             "at": audit_total,
             "lts": latest_ts,
-            "pr": len(db.list_path_rules()),
+            "pr": pr_sig,
             "oa": db.oauth_summary(),
             "fleet": fleet,
             "link": link_connected,
@@ -368,6 +431,7 @@ async def handle_console_action(
     snapshots: SnapshotStore | None = None,
     record_audit_fn: Callable[[dict[str, Any]], None] | None = None,
     node_registry: NodeRegistry | None = None,
+    hub_self_name: str = "",
     lang: str = "zh",
 ) -> tuple[str, str]:
     zh = lang != "en"
@@ -477,8 +541,13 @@ async def handle_console_action(
         raw_path = str(get_f("path") or "").strip()
         access = str(get_f("access") or "").strip()
         note = str(get_f("note") or "").strip()
-        rule, err = fs_guard.validate_path_rule(raw_path, access, note)
-        if rule is None:
+        raw_scope = str(get_f("scope") or "").strip()
+        has_fleet = await anyio.to_thread.run_sync(db.has_hub_nodes)
+        effective_scope = raw_scope or ("*" if has_fleet else (hub_self_name or "local"))
+        spec, err = fs_guard.validate_fleet_path_rule(
+            effective_scope, raw_path, access, note, hub_self_name=hub_self_name
+        )
+        if spec is None:
             if record_audit_fn is not None:
                 await anyio.to_thread.run_sync(
                     record_audit_fn,
@@ -487,16 +556,35 @@ async def handle_console_action(
                         "actor": "console",
                         "client": "控制台",
                         "tool": "console.path_rule_set",
-                        "args": {"path": raw_path, "access": access, "note": note},
+                        "args": {
+                            "scope": effective_scope,
+                            "path": raw_path,
+                            "access": access,
+                            "note": note,
+                        },
                         "ok": False,
                         "error": err or "invalid path rule",
                         "duration_ms": 0.0,
                     },
                 )
             return "", err or ("目录规则无效。" if zh else "Invalid path rule.")
-        await anyio.to_thread.run_sync(
-            lambda: db.upsert_path_rule(rule.path, rule.access.value, rule.note)
-        )
+
+        def _save_and_compile() -> None:
+            db.upsert_fleet_path_rule(
+                spec["scope"], spec["path"], spec["access"], spec["note"]
+            )
+            if hub_self_name:
+                fs_guard.sync_hub_local_path_rules(db, hub_self_name)
+            else:
+                db.upsert_path_rule(spec["path"], spec["access"], spec["note"])
+
+        await anyio.to_thread.run_sync(_save_and_compile)
+        pushed = 0
+        if node_registry is not None:
+            if spec["scope"] == "*":
+                pushed = await node_registry.push_path_rules(target_node=None)
+            elif spec["scope"] != hub_self_name:
+                pushed = await node_registry.push_path_rules(target_node=spec["scope"])
         if record_audit_fn is not None:
             await anyio.to_thread.run_sync(
                 record_audit_fn,
@@ -505,23 +593,64 @@ async def handle_console_action(
                     "actor": "console",
                     "client": "控制台",
                     "tool": "console.path_rule_set",
-                    "args": {"path": rule.path, "access": rule.access.value, "note": rule.note},
+                    "args": {
+                        "scope": spec["scope"],
+                        "path": spec["path"],
+                        "access": spec["access"],
+                        "note": spec["note"],
+                        "pushed_nodes": pushed,
+                    },
                     "ok": True,
                     "duration_ms": 0.0,
                 },
             )
+        scope_disp = ("全部设备" if zh else "all") if spec["scope"] == "*" else spec["scope"]
+        sync_suffix = (
+            f" · 已推送 {pushed} 台在线节点"
+            if (zh and pushed > 0)
+            else (f" · pushed to {pushed} node(s)" if pushed > 0 else "")
+        )
         lbl = "已保存目录权限" if zh else "Saved directory rule"
-        return f"{lbl}: {rule.path} ({rule.access.value})", ""
+        return f"{lbl} [{scope_disp}]: {spec['path']} ({spec['access']}){sync_suffix}", ""
 
     if action == "delete_path_rule":
         raw_path = str(get_f("path") or "").strip()
+        raw_scope = str(get_f("scope") or "").strip()
         if not raw_path:
             return "", "缺少目录路径。" if zh else "Missing path."
-        deleted = await anyio.to_thread.run_sync(db.delete_path_rule, raw_path)
-        if not deleted:
-            norm = str(fs_guard.resolve_target_path(raw_path, base=Path.home(), follow_leaf=True))
-            if norm != raw_path:
-                deleted = await anyio.to_thread.run_sync(db.delete_path_rule, norm)
+
+        def _delete_and_compile() -> int:
+            removed = db.delete_fleet_path_rule(raw_path, scope=raw_scope or None)
+            if removed == 0:
+                norm_local = str(
+                    fs_guard.resolve_target_path(raw_path, base=Path.home(), follow_leaf=True)
+                )
+                if norm_local != raw_path:
+                    removed = db.delete_fleet_path_rule(norm_local, scope=raw_scope or None)
+                if removed == 0:
+                    portable = fs_guard._to_portable_home_path(Path(norm_local))
+                    if portable and portable != raw_path:
+                        removed = db.delete_fleet_path_rule(portable, scope=raw_scope or None)
+            if hub_self_name:
+                fs_guard.sync_hub_local_path_rules(db, hub_self_name)
+            if removed == 0:
+                if db.delete_path_rule(raw_path):
+                    removed = 1
+                else:
+                    norm_local = str(
+                        fs_guard.resolve_target_path(raw_path, base=Path.home(), follow_leaf=True)
+                    )
+                    if norm_local != raw_path and db.delete_path_rule(norm_local):
+                        removed = 1
+            return removed
+
+        removed = await anyio.to_thread.run_sync(_delete_and_compile)
+        if removed > 0 and node_registry is not None:
+            if not raw_scope or raw_scope == "*":
+                await node_registry.push_path_rules(target_node=None)
+            elif raw_scope != hub_self_name:
+                await node_registry.push_path_rules(target_node=raw_scope)
+        deleted = removed > 0
         if record_audit_fn is not None:
             await anyio.to_thread.run_sync(
                 record_audit_fn,
@@ -530,7 +659,7 @@ async def handle_console_action(
                     "actor": "console",
                     "client": "控制台",
                     "tool": "console.path_rule_delete",
-                    "args": {"path": raw_path},
+                    "args": {"scope": raw_scope or "*", "path": raw_path},
                     "ok": deleted,
                     "duration_ms": 0.0,
                     **({} if deleted else {"error": "rule not found"}),
@@ -907,6 +1036,7 @@ def register_console_routes(
                 snapshots=snapshots,
                 record_audit_fn=record_audit_fn,
                 node_registry=node_registry,
+                hub_self_name=cfg.resolved_node_name(),
                 lang=lang,
             )
             view = str(form.get("view") or "").strip()
@@ -1041,8 +1171,34 @@ def register_console_routes(
         if not _is_authenticated(request):
             return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
         raw = str(request.query_params.get("path") or "")
-        res = await anyio.to_thread.run_sync(fs_guard.evaluate_path_access, cfg, raw)
-        return JSONResponse(res, headers=no_index_hdrs)
+        target_node = str(request.query_params.get("node") or "").strip()
+        hub_self_name = cfg.resolved_node_name()
+        if not target_node or target_node == hub_self_name:
+            res = await anyio.to_thread.run_sync(fs_guard.evaluate_path_access, cfg, raw)
+            if res.get("ok"):
+                res = {
+                    **res,
+                    "node": hub_self_name,
+                    "online": True,
+                    "offline_estimate": False,
+                }
+            return JSONResponse(res, headers=no_index_hdrs)
+
+        if node_registry is not None and node_registry.is_online(target_node):
+            live_res = await node_registry.check_remote_path(target_node, raw)
+            if live_res is not None:
+                return JSONResponse(live_res, headers=no_index_hdrs)
+
+        exists = await anyio.to_thread.run_sync(db.get_hub_node, target_node)
+        if exists is None:
+            return JSONResponse(
+                {"ok": False, "error": f"unknown node: {target_node}"},
+                status_code=404,
+                headers=no_index_hdrs,
+            )
+        specs = await anyio.to_thread.run_sync(db.effective_fleet_rules_for_node, target_node)
+        est = fs_guard.evaluate_offline_node_path(raw, specs, node_name=target_node)
+        return JSONResponse(est, headers=no_index_hdrs)
 
     async def _serve_self_service_api(request: Request) -> Response:
         if not _plane_allowed(request):
