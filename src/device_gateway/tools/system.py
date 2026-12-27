@@ -114,6 +114,7 @@ def collect_device_info(
         "deviceName": cfg.resolved_device_name(),
         "safetyMode": db.get_safety_mode() if db is not None else "normal",
         "tunnelRunning": probe_tunnel_running(),
+        "roots": list(cfg.roots),
         "os": {
             "platform": "macOS" if platform.system() == "Darwin" else platform.system(),
             "productVersion": release,

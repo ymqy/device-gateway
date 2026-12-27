@@ -92,6 +92,106 @@ _HOME_RED_SUBS: tuple[str, ...] = (
 )
 _YELLOW_ANCHOR_SUBS: tuple[str, ...] = ("Desktop", "Downloads", "dev")
 
+
+def describe_default_baseline_rules() -> list[dict[str, Any]]:
+    """Return structured metadata describing the built-in 4-zone default directory baseline."""
+    yellow_paths = [
+        *(f"~/{s}" for s in ("dev", "srv", "Desktop", "Downloads")),
+        "~/*",
+    ]
+    green_paths = [
+        "/tmp",
+        "~/.config/device-gateway/shots",
+        "~/.config/device-gateway/worktrees",
+        "node_modules / .venv / dist / build / target",
+    ]
+    red_home_paths = [f"~/{s}" for s in _HOME_RED_SUBS]
+    red_sys_paths = [
+        p for p in _SYSTEM_RED_RAW if not p.startswith("/private/")
+    ]
+    secret_paths = [
+        f"~/{sub}" for sub, _ in _HOME_PROTECTED if sub != ".device-gateway"
+    ]
+    return [
+        {
+            "id": "yellow_workspace",
+            "zone": Zone.YELLOW.value,
+            "access": AccessLevel.READ_WRITE.value,
+            "locked": False,
+            "paths": yellow_paths,
+            "prefill_paths": ["~/dev", "~/srv", "~/Desktop", "~/Downloads"],
+            "title_zh": "工作区黄区",
+            "title_en": "Workspace (Yellow)",
+            "note_zh": (
+                "允许读取、写入与删除（rm 自动转入废纸篓；"
+                "~、~/dev、~/Desktop、~/Downloads 根目录本身与 .git 元数据受防误删保护）"
+            ),
+            "note_en": (
+                "Read, write, and reversible Trash delete "
+                "(~, ~/dev, ~/Desktop, ~/Downloads anchors and .git protected)."
+            ),
+        },
+        {
+            "id": "green_temp_cache",
+            "zone": Zone.GREEN.value,
+            "access": AccessLevel.READ_WRITE.value,
+            "locked": False,
+            "paths": green_paths,
+            "prefill_paths": ["/tmp"],
+            "title_zh": "临时与缓存绿区",
+            "title_en": "Temp & Build Cache (Green)",
+            "note_zh": "允许自由读写与清理临时文件、截图目录、隔离工作树及构建缓存产物",
+            "note_en": (
+                "Full read/write/clean access for temp dirs, gateway shots/worktrees, "
+                "and build caches."
+            ),
+        },
+        {
+            "id": "red_home",
+            "zone": Zone.RED.value,
+            "access": AccessLevel.READ.value,
+            "locked": False,
+            "paths": red_home_paths,
+            "prefill_paths": ["~/Documents", "~/Pictures", "~/.agents"],
+            "title_zh": "个人与配置红区",
+            "title_en": "Personal & Config (Red)",
+            "note_zh": (
+                "默认仅允许只读查看（含已注册 SKILL.md），禁止写入与删除；"
+                "可在上方添加规则对指定子目录放开读写或设为禁止"
+            ),
+            "note_en": (
+                "Read-only by default (writes & deletes blocked); "
+                "add an override rule above to grant write or deny."
+            ),
+        },
+        {
+            "id": "red_system",
+            "zone": Zone.RED.value,
+            "access": AccessLevel.READ.value,
+            "locked": False,
+            "paths": red_sys_paths,
+            "prefill_paths": ["/opt", "/etc"],
+            "title_zh": "系统环境红区",
+            "title_en": "System Paths (Red)",
+            "note_zh": "系统与运行环境默认仅允许只读排障，禁止写入与删除",
+            "note_en": "System directories are read-only for inspection; writes & deletes blocked.",
+        },
+        {
+            "id": "secret_locked",
+            "zone": Zone.SECRET.value,
+            "access": AccessLevel.NONE.value,
+            "locked": True,
+            "paths": secret_paths,
+            "prefill_paths": [],
+            "title_zh": "密钥与凭证禁区",
+            "title_en": "Credentials & Secrets (Locked)",
+            "note_zh": "读写删全部禁止；在每台机器本地硬编码锁定，添加任何规则均不可覆盖",
+            "note_en": (
+                "All read/write/delete blocked; permanently locked locally on every machine."
+            ),
+        },
+    ]
+
 _CACHE_LOCK = threading.Lock()
 _CACHED_STAMP: tuple[str, int, int, int, int] | None = None
 _CACHED_RULES: tuple[PathRule, ...] = ()

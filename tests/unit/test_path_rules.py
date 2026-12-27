@@ -446,3 +446,28 @@ def test_fleet_path_rules_precedence_portable_and_sovereignty(
         assert off_ssh["ok"] and off_ssh["zone"] == "secret" and off_ssh["read"] is False
     finally:
         db.close()
+
+
+def test_describe_default_baseline_rules_and_device_roots():
+    from device_gateway.tools import system as sys_tools
+
+    rows = fs_guard.describe_default_baseline_rules()
+    by_id = {r["id"]: r for r in rows}
+    assert set(by_id) == {
+        "yellow_workspace",
+        "green_temp_cache",
+        "red_home",
+        "red_system",
+        "secret_locked",
+    }
+    assert "~/dev" in by_id["yellow_workspace"]["paths"]
+    assert by_id["yellow_workspace"]["access"] == "read_write"
+    assert "~/Documents" in by_id["red_home"]["paths"]
+    assert by_id["red_home"]["access"] == "read"
+    assert "~/.ssh" in by_id["secret_locked"]["paths"]
+    assert by_id["secret_locked"]["access"] == "none"
+    assert by_id["secret_locked"]["locked"] is True
+
+    info = sys_tools.collect_device_info(Config(roots=["~/dev", "~/srv"]))
+    assert info["roots"] == ["~/dev", "~/srv"]
+    assert sys_tools.collect_device_info(Config())["roots"] == []

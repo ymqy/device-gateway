@@ -130,6 +130,14 @@ class NodeRegistry:
             item["os"] = (
                 (live.device_info.get("os") if live else None) or meta.get("os") or {}
             )
+            live_roots = (
+                live.device_info.get("roots")
+                if (live is not None and isinstance(live.device_info, dict))
+                else None
+            )
+            item["roots"] = list(
+                live_roots if isinstance(live_roots, list) else (meta.get("roots") or [])
+            )
             if live is not None:
                 item["last_seen_at"] = live.last_seen_at
                 item["effective_ceiling"] = strictest_mode(
@@ -286,6 +294,11 @@ class NodeRegistry:
             "safety_mode": sess.safety_mode,
             "tool_count": len(sess.tools),
             "os": sess.device_info.get("os") if isinstance(sess.device_info, dict) else {},
+            "roots": (
+                list(sess.device_info.get("roots") or [])
+                if isinstance(sess.device_info, dict)
+                else []
+            ),
         }
         await anyio.to_thread.run_sync(
             lambda: self._db.touch_hub_node(sess.name, meta=meta)
