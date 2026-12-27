@@ -620,9 +620,15 @@ def test_render_audit_dashboard_ux_enhancements():
         lang="zh",
     )
 
-    # Collapsible 01/02 layers + head theme init (no FOUC) + closable flash
-    assert "<details id='layer-protocol' class='layer-sec layer-fold'>" in html
-    assert "<details id='layer-capabilities' class='layer-sec layer-fold'>" in html
+    # First-class Protocol & Capabilities sections (Tools page) + head theme init + closable flash
+    assert "<section id='layer-protocol'>" in html
+    assert "<section id='layer-capabilities'>" in html
+    assert "data-page-panel='tools'" in html
+    assert "class='status-strip'" in html
+    assert "class='date-stepper'" in html
+    assert "class='job-row'" in html
+    assert "class='path-tester'" in html
+    assert "class='rules-table'" in html
     assert html.index("localStorage.getItem('dg_theme')") < html.index("<style>")
     assert "flash-close" in html
 
@@ -926,8 +932,8 @@ def test_agent_device_attribution_console_split_and_soft_hints(tmp_path):
     snap_4z["day_jobs"] = []
     snap_4z["day_workflows"] = []
     html_4z = render_audit_dashboard(snap_4z, day="2026-12-27", show_logout=True, lang="zh")
-    assert "会话工作台 (0)" in html_4z
-    assert "后台作业 (1)" in html_4z
+    assert "会话工作台 <span class='nav-count'>0</span>" in html_4z
+    assert "后台作业 <span class='nav-count'>1</span>" in html_4z
     assert "四区安全基线" in html_4z
     assert "0 个文件根目录" not in html_4z
     assert "<div class='act-sum'>-</div>" not in html_4z

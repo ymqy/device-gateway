@@ -636,7 +636,10 @@ async def test_tailnet_console_self_service_and_dual_plane_e2e(tmp_path: Path) -
             assert dash.status_code == 200
             assert "+ 添加机器" in dash.text
             assert "接入 AI 客户端" in dash.text
-            assert "授权与密码" in dash.text
+            assert "data-nav-page='tools'" in dash.text
+            assert "data-nav-page='access'" in dash.text
+            assert "class='status-strip'" in dash.text
+            assert "class='settings-section'" in dash.text
 
             # Self-service: issue node enrollment command from browser API
             ss_node = admin.post(
