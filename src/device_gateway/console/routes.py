@@ -171,8 +171,20 @@ def build_console_snapshot(
         for rj in fn.get("recent_jobs") or []:
             if isinstance(rj, dict):
                 remote_jobs_pool.append({**dict(rj), "node": str(rj.get("node") or fn_name)})
+    dedup_jobs: dict[str, dict[str, Any]] = {}
+    for item in local_jobs_pool:
+        dedup_jobs[str(item["id"])] = item
+    for item in remote_jobs_pool:
+        jid = str(item["id"])
+        existing = dedup_jobs.get(jid)
+        if existing is None:
+            dedup_jobs[jid] = item
+        else:
+            hub_log = str(existing.get("log_path") or "")
+            if not hub_log or not Path(hub_log).is_file():
+                dedup_jobs[jid] = item
     all_jobs_pool = sorted(
-        [*local_jobs_pool, *remote_jobs_pool],
+        dedup_jobs.values(),
         key=lambda item: float(item.get("created_at") or 0.0),
         reverse=True,
     )
@@ -219,8 +231,15 @@ def build_console_snapshot(
                 w_copy.setdefault("steps", [])
                 w_copy.setdefault("events", [])
                 remote_wfs_pool.append(w_copy)
+    dedup_wfs: dict[str, dict[str, Any]] = {}
+    for w_item in local_wfs_pool:
+        dedup_wfs[str(w_item["id"])] = w_item
+    for w_item in remote_wfs_pool:
+        wid = str(w_item["id"])
+        if wid not in dedup_wfs:
+            dedup_wfs[wid] = w_item
     all_wfs_pool = sorted(
-        [*local_wfs_pool, *remote_wfs_pool],
+        dedup_wfs.values(),
         key=lambda item: float(item.get("created_at") or 0.0),
         reverse=True,
     )
@@ -336,13 +355,19 @@ def build_console_snapshot(
                     "node_online": node_online,
                 }
             )
+    local_job_ids = {str(j["id"]) for j in local_jobs_pool}
     job_counts = dict(db.count_jobs_by_state())
     for rj in remote_jobs_pool:
+        if str(rj.get("id") or "") in local_job_ids:
+            continue
         st = str(rj.get("state") or "")
         if st:
             job_counts[st] = job_counts.get(st, 0) + 1
+    local_wf_ids = {str(w["id"]) for w in local_wfs_pool}
     wf_counts = dict(db.count_workflows_by_state())
     for rw in remote_wfs_pool:
+        if str(rw.get("id") or "") in local_wf_ids:
+            continue
         st = str(rw.get("state") or "")
         if st:
             wf_counts[st] = wf_counts.get(st, 0) + 1
