@@ -653,6 +653,11 @@ class GatewayMCPServer(MCPServer[None]):
             for n in (self._nodes.fleet_snapshot() if self._nodes is not None else [])
         }
         hub_safety = self._db.get_safety_mode() if self._db is not None else "normal"
+        hub_self_eff = (
+            str(self._db.get_hub_self_policy()["effective_mode"])
+            if self._db is not None
+            else "normal"
+        )
         for n in permitted:
             tok_mode = grants[n] if grants is not None else "normal"
             if n == self._hub_self_name:
@@ -662,7 +667,8 @@ class GatewayMCPServer(MCPServer[None]):
                         "role": "hub",
                         "online": True,
                         "tokenGrant": tok_mode,
-                        "effectiveMode": strictest_mode(hub_safety, tok_mode),
+                        "hubMode": hub_self_eff,
+                        "effectiveMode": strictest_mode(hub_safety, hub_self_eff, tok_mode),
                     }
                 )
             elif remote := fleet_by_name.get(n):
@@ -854,6 +860,23 @@ class GatewayMCPServer(MCPServer[None]):
             )
 
         if target == self._hub_self_name:
+            hub_self_eff = (
+                str(self._db.get_hub_self_policy()["effective_mode"])
+                if self._db is not None
+                else "normal"
+            )
+            if hub_self_eff == "locked":
+                return json_tool_result(
+                    {
+                        "ok": False,
+                        "error": f"node {target!r} is locked on Hub",
+                        "rule": "hub_node:locked",
+                        "hint": (
+                            f"Temporarily unlock via `dg node unlock {target} --ttl 900` "
+                            "or from the Web Console."
+                        ),
+                    }
+                )
             is_ro = self._is_call_read_only(name, args_clean)
             if token_mode == "read_only" and not is_ro:
                 return json_tool_result(
@@ -864,6 +887,18 @@ class GatewayMCPServer(MCPServer[None]):
                         ),
                         "rule": "oauth_scope:read_only",
                         "hint": "Re-authorize with normal (read-write) access if intended.",
+                    }
+                )
+            if hub_self_eff == "read_only" and not is_ro:
+                return json_tool_result(
+                    {
+                        "ok": False,
+                        "error": f"tool {name!r} blocked: node {target!r} is read_only on Hub",
+                        "rule": "hub_node:read_only",
+                        "hint": (
+                            f"Run `dg node unlock {target} --ttl 900` or "
+                            f"`dg node mode {target} normal` on Hub."
+                        ),
                     }
                 )
             res = await self.local_call_tool(name, args_clean, context)
@@ -1142,20 +1177,6 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
     )
     node_registry.attach(server.notify_tools_changed)
 
-    if cfg.hub is not None:
-        node_worker = NodeWorker(
-            hub_cfg=cfg.hub,
-            db=db,
-            list_tools_fn=server.local_list_tools,
-            call_tool_fn=server.local_call_tool,
-            is_read_only_fn=server._is_call_read_only,
-            device_info_fn=lambda: sys_tools.collect_device_info(cfg, mounts, db),
-            summarize_args_fn=lambda t, a: summarize_args(t, a, cfg.logging.shellCommands),
-            record_audit_fn=audit_writer.record,
-            shell_logged=cfg.logging.shellCommands,
-            cfg=cfg,
-        )
-
     async def _on_local_mounts_changed() -> None:
         await server.notify_tools_changed()
         if node_worker is not None:
@@ -1171,6 +1192,24 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
     workflow_manager = workflows.register(
         server, cfg, db, job_manager, mounts=mounts, snapshots=snapshots
     )
+
+    if cfg.hub is not None:
+        node_worker = NodeWorker(
+            hub_cfg=cfg.hub,
+            db=db,
+            list_tools_fn=server.local_list_tools,
+            call_tool_fn=server.local_call_tool,
+            is_read_only_fn=server._is_call_read_only,
+            device_info_fn=lambda: sys_tools.collect_device_info(cfg, mounts, db),
+            summarize_args_fn=lambda t, a: summarize_args(t, a, cfg.logging.shellCommands),
+            record_audit_fn=audit_writer.record,
+            shell_logged=cfg.logging.shellCommands,
+            cfg=cfg,
+            mounts=mounts,
+            job_manager=job_manager,
+            workflow_manager=workflow_manager,
+            snapshots=snapshots,
+        )
 
     started_at = time.monotonic()
     last_sweep = -60.0
@@ -1237,11 +1276,14 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
     def _list_approvable_fleet_devices() -> list[dict[str, Any]]:
         if not db.has_hub_nodes():
             return []
+        hub_eff = strictest_mode(
+            db.get_safety_mode(), str(db.get_hub_self_policy()["effective_mode"])
+        )
         hub_entry = {
             "name": hub_self_name,
             "role": "hub",
             "online": True,
-            "effective_mode": db.get_safety_mode(),
+            "effective_mode": hub_eff,
         }
         remotes = [
             {

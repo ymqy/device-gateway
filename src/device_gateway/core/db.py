@@ -347,6 +347,82 @@ class GatewayDB:
             self._safety_data_version = self._data_version_locked()
         return clean
 
+    def get_hub_self_policy(self, *, now: float | None = None) -> dict[str, Any]:
+        ts = time.time() if now is None else now
+        row = self._one("SELECT value FROM gateway_meta WHERE key = 'hub_self_policy'")
+        parsed: dict[str, Any] = {}
+        if row and row.get("value"):
+            with contextlib.suppress(ValueError, TypeError):
+                obj = json.loads(str(row["value"]))
+                if isinstance(obj, dict):
+                    parsed = obj
+        raw_mode = str(parsed.get("hub_mode") or "normal").strip().lower()
+        hub_mode = raw_mode if raw_mode in HUB_NODE_MODES else "normal"
+        lease_mode = parsed.get("lease_mode")
+        raw_until = parsed.get("lease_until")
+        lease_until = float(raw_until) if raw_until is not None else None
+        lease_active = bool(
+            lease_mode in HUB_LEASE_MODES and lease_until is not None and lease_until >= ts
+        )
+        effective_mode = str(lease_mode) if lease_active else hub_mode
+        return {
+            "hub_mode": hub_mode,
+            "lease_mode": str(lease_mode) if lease_active else None,
+            "lease_until": lease_until if lease_active else None,
+            "lease_active": lease_active,
+            "lease_remaining_seconds": max(0, int(lease_until - ts))
+            if (lease_active and lease_until is not None)
+            else 0,
+            "effective_mode": effective_mode,
+        }
+
+    def _write_hub_self_policy(self, payload: dict[str, Any], *, now: float) -> None:
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO gateway_meta (key, value, updated_at)"
+                " VALUES ('hub_self_policy', ?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET"
+                "   value = excluded.value, updated_at = excluded.updated_at",
+                (json.dumps(payload, ensure_ascii=False), now),
+            )
+
+    def set_hub_self_mode(self, hub_mode: str) -> dict[str, Any]:
+        clean = hub_mode.strip().lower()
+        if clean not in HUB_NODE_MODES:
+            raise ValueError(
+                f"invalid hub_mode {hub_mode!r}; expected one of {sorted(HUB_NODE_MODES)}"
+            )
+        now = time.time()
+        self._write_hub_self_policy(
+            {"hub_mode": clean, "lease_mode": None, "lease_until": None}, now=now
+        )
+        return self.get_hub_self_policy(now=now)
+
+    def set_hub_self_lease(
+        self, *, lease_mode: str = "normal", ttl_seconds: int = 900
+    ) -> dict[str, Any]:
+        clean_lease = lease_mode.strip().lower()
+        if clean_lease not in HUB_LEASE_MODES:
+            raise ValueError(
+                f"invalid lease_mode {lease_mode!r}; expected one of {sorted(HUB_LEASE_MODES)}"
+            )
+        now = time.time()
+        cur = self.get_hub_self_policy(now=now)
+        until = now + max(10, min(int(ttl_seconds), 7 * 86400))
+        self._write_hub_self_policy(
+            {"hub_mode": cur["hub_mode"], "lease_mode": clean_lease, "lease_until": until},
+            now=now,
+        )
+        return self.get_hub_self_policy(now=now)
+
+    def clear_hub_self_lease(self) -> bool:
+        now = time.time()
+        cur = self.get_hub_self_policy(now=now)
+        self._write_hub_self_policy(
+            {"hub_mode": cur["hub_mode"], "lease_mode": None, "lease_until": None}, now=now
+        )
+        return True
+
     def issue_pairing_code(
         self, *, ttl_seconds: int = 90, kind: str = "pair", length: int = 8
     ) -> dict[str, Any]:

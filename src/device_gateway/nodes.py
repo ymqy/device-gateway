@@ -7,10 +7,12 @@ import base64
 import contextlib
 import json
 import secrets
+import shutil
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import anyio
@@ -29,10 +31,23 @@ from .core.config import Config, HubLinkConfig
 from .core.db import GatewayDB
 from .guard import paths as fs_guard
 from .guard.shell import redact_command_secrets, scrub_egress_text
+from .orchestration import adapters as orch_adapters
 
 _SHOT_MEDIA = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
 _MAX_SHOT_BYTES = 15 * 1024 * 1024
 _MODE_RANK = {"normal": 0, "read_only": 1, "paused": 2, "locked": 2}
+
+
+def _tail_log_text(path_str: str, max_bytes: int = 2000) -> str:
+    try:
+        p = Path(path_str)
+        size = p.stat().st_size
+        with p.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
 
 
 def strictest_mode(*modes: str) -> str:
@@ -60,6 +75,13 @@ class LiveNodeSession:
     device_info: dict[str, Any] = field(default_factory=dict)
     tools: list[types.Tool] = field(default_factory=list)
     read_only_tools: set[str] = field(default_factory=set)
+    mount_details: list[dict[str, Any]] = field(default_factory=list)
+    installed_adapters: list[str] = field(default_factory=list)
+    profiles_count: int = 0
+    jobs_max: int = 2
+    recent_jobs: list[dict[str, Any]] = field(default_factory=list)
+    recent_workflows: list[dict[str, Any]] = field(default_factory=list)
+    restored_snapshots: list[str] = field(default_factory=list)
     pending: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -130,6 +152,38 @@ class NodeRegistry:
             item["os"] = (
                 (live.device_info.get("os") if live else None) or meta.get("os") or {}
             )
+            live_uptime = (
+                live.device_info.get("uptimeSeconds")
+                if (live is not None and isinstance(live.device_info, dict))
+                else None
+            )
+            item["uptime_seconds"] = (
+                int(live_uptime)
+                if isinstance(live_uptime, (int, float))
+                else (
+                    int(meta["uptime_seconds"])
+                    if isinstance(meta.get("uptime_seconds"), (int, float))
+                    else None
+                )
+            )
+            live_disk = (
+                live.device_info.get("disk")
+                if (live is not None and isinstance(live.device_info, dict))
+                else None
+            )
+            item["disk"] = (
+                dict(live_disk)
+                if isinstance(live_disk, dict)
+                else (dict(meta["disk"]) if isinstance(meta.get("disk"), dict) else {})
+            )
+            live_skills = (
+                live.device_info.get("skills")
+                if (live is not None and isinstance(live.device_info, dict))
+                else None
+            )
+            item["skills"] = list(
+                live_skills if isinstance(live_skills, list) else (meta.get("skills") or [])
+            )
             live_roots = (
                 live.device_info.get("roots")
                 if (live is not None and isinstance(live.device_info, dict))
@@ -139,11 +193,43 @@ class NodeRegistry:
                 live_roots if isinstance(live_roots, list) else (meta.get("roots") or [])
             )
             if live is not None:
+                live_mounts = (
+                    list(live.mount_details)
+                    if live.mount_details
+                    else [
+                        dict(m)
+                        for m in (live.device_info.get("mounts") or [])
+                        if isinstance(m, dict)
+                    ]
+                )
+                item["mount_details"] = live_mounts
+                item["installed_adapters"] = list(live.installed_adapters)
+                item["profiles_count"] = int(live.profiles_count)
+                item["jobs_max"] = int(live.jobs_max)
+                item["tools_summary"] = [
+                    {
+                        "name": t.name,
+                        "title": t.title or t.name,
+                        "read_only": t.name in live.read_only_tools,
+                    }
+                    for t in live.tools
+                ]
+                item["recent_jobs"] = [dict(j) for j in live.recent_jobs]
+                item["recent_workflows"] = [dict(w) for w in live.recent_workflows]
+                item["restored_snapshots"] = list(live.restored_snapshots)
                 item["last_seen_at"] = live.last_seen_at
                 item["effective_ceiling"] = strictest_mode(
                     row["effective_mode"], live.max_mode, live.safety_mode
                 )
             else:
+                item["mount_details"] = list(meta.get("mount_details") or [])
+                item["installed_adapters"] = list(meta.get("installed_adapters") or [])
+                item["profiles_count"] = int(meta.get("profiles_count") or 0)
+                item["jobs_max"] = int(meta.get("jobs_max") or 2)
+                item["tools_summary"] = list(meta.get("tools_summary") or [])
+                item["recent_jobs"] = []
+                item["recent_workflows"] = []
+                item["restored_snapshots"] = []
                 item["effective_ceiling"] = strictest_mode(
                     row["effective_mode"], item["max_mode"], item["node_safety_mode"]
                 )
@@ -233,7 +319,14 @@ class NodeRegistry:
                 ftype = str(frame.get("type") or "")
                 if ftype in ("hello", "state"):
                     await self._apply_node_state(sess, frame)
-                elif ftype in ("result", "shot_result", "check_path_result"):
+                elif ftype in (
+                    "result",
+                    "shot_result",
+                    "check_path_result",
+                    "snapshot_diff_result",
+                    "snapshot_restore_result",
+                    "control_task_result",
+                ):
                     req_id = str(frame.get("id") or "")
                     fut = sess.pending.pop(req_id, None)
                     if fut is not None and not fut.done():
@@ -288,17 +381,54 @@ class NodeRegistry:
                 ro_set.add(t.name)
         sess.read_only_tools = ro_set
 
+        if isinstance(frame.get("mount_details"), list):
+            sess.mount_details = [dict(m) for m in frame["mount_details"] if isinstance(m, dict)]
+        elif isinstance(sess.device_info.get("mounts"), list):
+            sess.mount_details = [
+                dict(m) for m in sess.device_info["mounts"] if isinstance(m, dict)
+            ]
+        if isinstance(frame.get("installed_adapters"), list):
+            sess.installed_adapters = [
+                str(a) for a in frame["installed_adapters"] if isinstance(a, str) and a
+            ]
+        if isinstance(frame.get("profiles_count"), int):
+            sess.profiles_count = frame["profiles_count"]
+        if isinstance(frame.get("jobs_max"), int):
+            sess.jobs_max = frame["jobs_max"]
+        if isinstance(frame.get("recent_jobs"), list):
+            sess.recent_jobs = [dict(j) for j in frame["recent_jobs"] if isinstance(j, dict)]
+        if isinstance(frame.get("recent_workflows"), list):
+            sess.recent_workflows = [
+                dict(w) for w in frame["recent_workflows"] if isinstance(w, dict)
+            ]
+        if isinstance(frame.get("restored_snapshots"), list):
+            sess.restored_snapshots = [
+                str(s) for s in frame["restored_snapshots"] if isinstance(s, str) and s
+            ]
+
+        dev_info = sess.device_info if isinstance(sess.device_info, dict) else {}
         meta = {
             "version": sess.version,
             "max_mode": sess.max_mode,
             "safety_mode": sess.safety_mode,
             "tool_count": len(sess.tools),
-            "os": sess.device_info.get("os") if isinstance(sess.device_info, dict) else {},
-            "roots": (
-                list(sess.device_info.get("roots") or [])
-                if isinstance(sess.device_info, dict)
-                else []
-            ),
+            "os": dev_info.get("os") if isinstance(dev_info.get("os"), dict) else {},
+            "uptime_seconds": dev_info.get("uptimeSeconds"),
+            "disk": dev_info.get("disk") if isinstance(dev_info.get("disk"), dict) else {},
+            "skills": list(dev_info.get("skills") or []),
+            "roots": list(dev_info.get("roots") or []),
+            "mount_details": sess.mount_details,
+            "installed_adapters": sess.installed_adapters,
+            "profiles_count": sess.profiles_count,
+            "jobs_max": sess.jobs_max,
+            "tools_summary": [
+                {
+                    "name": t.name,
+                    "title": t.title or t.name,
+                    "read_only": t.name in ro_set,
+                }
+                for t in sess.tools
+            ],
         }
         await anyio.to_thread.run_sync(
             lambda: self._db.touch_hub_node(sess.name, meta=meta)
@@ -331,10 +461,9 @@ class NodeRegistry:
                 continue
         return pushed
 
-    async def check_remote_path(
-        self, node_name: str, raw_path: str, *, timeout: float = 10.0
+    async def _rpc_node(
+        self, node_name: str, payload: dict[str, Any], *, timeout: float = 15.0
     ) -> dict[str, Any] | None:
-        """Evaluate effective path access live on an online worker over WebSocket."""
         sess = self._live.get(node_name)
         if sess is None:
             return None
@@ -345,16 +474,21 @@ class NodeRegistry:
         try:
             async with sess.send_lock:
                 await sess.ws.send_text(
-                    json.dumps(
-                        {"type": "check_path", "id": req_id, "path": raw_path},
-                        ensure_ascii=False,
-                    )
+                    json.dumps({**payload, "id": req_id}, ensure_ascii=False)
                 )
-            reply = await asyncio.wait_for(fut, timeout=timeout)
+            return await asyncio.wait_for(fut, timeout=timeout)
         except Exception:
             sess.pending.pop(req_id, None)
             return None
-        res = reply.get("result")
+
+    async def check_remote_path(
+        self, node_name: str, raw_path: str, *, timeout: float = 10.0
+    ) -> dict[str, Any] | None:
+        """Evaluate effective path access live on an online worker over WebSocket."""
+        reply = await self._rpc_node(
+            node_name, {"type": "check_path", "path": raw_path}, timeout=timeout
+        )
+        res = reply.get("result") if isinstance(reply, dict) else None
         if isinstance(res, dict):
             return {
                 **res,
@@ -363,6 +497,58 @@ class NodeRegistry:
                 "offline_estimate": False,
             }
         return None
+
+    async def diff_snapshot_across_fleet(
+        self, snapshot_id: str, *, timeout: float = 15.0
+    ) -> dict[str, Any] | None:
+        """Locate and diff a snapshot across online worker nodes."""
+        for name in self.live_names():
+            reply = await self._rpc_node(
+                name,
+                {"type": "snapshot_diff", "snapshot_id": snapshot_id},
+                timeout=timeout,
+            )
+            res = reply.get("result") if isinstance(reply, dict) else None
+            if isinstance(res, dict) and res.get("ok"):
+                return {**res, "node": name}
+        return None
+
+    async def restore_snapshot_across_fleet(
+        self, snapshot_id: str, *, timeout: float = 15.0
+    ) -> dict[str, Any] | None:
+        """Locate and restore a snapshot across online worker nodes."""
+        for name in self.live_names():
+            reply = await self._rpc_node(
+                name,
+                {"type": "snapshot_restore", "snapshot_id": snapshot_id},
+                timeout=timeout,
+            )
+            res = reply.get("result") if isinstance(reply, dict) else None
+            if not isinstance(res, dict):
+                continue
+            err_l = str(res.get("error") or "").lower()
+            if res.get("ok") or "not found" not in err_l:
+                return {**res, "node": name}
+        return None
+
+    async def control_remote_task(
+        self,
+        node_name: str,
+        task_action: str,
+        target_id: str,
+        *,
+        timeout: float = 20.0,
+    ) -> dict[str, Any]:
+        """Cancel or resume a background job or workflow running on an online worker."""
+        reply = await self._rpc_node(
+            node_name,
+            {"type": "control_task", "action": task_action, "target_id": target_id},
+            timeout=timeout,
+        )
+        res = reply.get("result") if isinstance(reply, dict) else None
+        if isinstance(res, dict):
+            return res
+        return {"ok": False, "error": f"node {node_name!r} is offline or did not respond"}
 
     async def disconnect_node(self, name: str) -> None:
         async with self._lock:
@@ -513,10 +699,18 @@ class NodeWorker:
         record_audit_fn: Callable[[dict[str, Any]], None],
         shell_logged: bool = False,
         cfg: Config | None = None,
+        mounts: Any = None,
+        job_manager: Any = None,
+        workflow_manager: Any = None,
+        snapshots: Any = None,
     ):
         self._hub = hub_cfg
         self._db = db
         self._cfg = cfg
+        self._mounts = mounts
+        self._job_manager = job_manager
+        self._workflow_manager = workflow_manager
+        self._snapshots = snapshots
         self._list_tools_fn = list_tools_fn
         self._call_tool_fn = call_tool_fn
         self._is_read_only_fn = is_read_only_fn
@@ -566,10 +760,73 @@ class NodeWorker:
             self._task = None
         self._connected = False
 
+    def _collect_worker_telemetry(self) -> dict[str, Any]:
+        cfg = self._cfg
+        mount_details: list[dict[str, Any]] = []
+        if self._mounts is not None:
+            for m in self._mounts.statuses():
+                detail = dict(m)
+                detail["transport"] = "MCP stdio"
+                if cfg is not None and (mcfg := cfg.mounts.get(str(m["name"]))):
+                    detail["command"] = f"{mcfg.command} {' '.join(mcfg.args)}".strip()
+                    detail["enabled"] = mcfg.enabled
+                mount_details.append(detail)
+        installed_adapters: list[str] = []
+        profiles_count = 0
+        jobs_max = 2
+        if cfg is not None:
+            templates = cfg.resolved_agents()
+            for name, tmpl in sorted(templates.items()):
+                if shutil.which(orch_adapters.template_binary(tmpl)) is not None:
+                    installed_adapters.append(name)
+            if "shell" not in templates and shutil.which("bash") is not None:
+                installed_adapters.append("shell")
+            profiles_count = len(orch_adapters.scan_profiles(cfg))
+            jobs_max = cfg.jobs.maxConcurrent
+
+        recent_jobs: list[dict[str, Any]] = []
+        for raw_j in self._db.recent_jobs(30):
+            item = dict(raw_j)
+            item["node"] = self._hub.nodeName
+            if isinstance(item.get("prompt"), str) and len(item["prompt"]) > 4000:
+                item["prompt"] = item["prompt"][:4000] + "…"
+            if isinstance(item.get("result"), str) and len(item["result"]) > 4000:
+                item["result"] = item["result"][:4000] + "…"
+            item["log_tail"] = (
+                "" if item.get("result") else _tail_log_text(str(item.get("log_path", "")))
+            )
+            recent_jobs.append(item)
+
+        recent_wfs: list[dict[str, Any]] = []
+        for raw_w in self._db.recent_workflow_runs(15):
+            w = dict(raw_w)
+            w["node"] = self._hub.nodeName
+            w["steps"] = self._db.get_workflow_steps(str(w["id"]))
+            with contextlib.suppress(ValueError):
+                w["events"] = json.loads(w.get("events_json") or "[]")
+            w.setdefault("events", [])
+            recent_wfs.append(w)
+
+        restored_snaps = [
+            str(s["id"])
+            for s in self._db.recent_snapshots(200)
+            if s.get("restored_at") is not None
+        ]
+        return {
+            "mount_details": mount_details,
+            "installed_adapters": installed_adapters,
+            "profiles_count": profiles_count,
+            "jobs_max": jobs_max,
+            "recent_jobs": recent_jobs,
+            "recent_workflows": recent_wfs,
+            "restored_snapshots": restored_snaps,
+        }
+
     async def _build_state_frame(self, kind: str) -> dict[str, Any]:
         tools = await self._list_tools_fn()
         dev_info = await anyio.to_thread.run_sync(self._device_info_fn)
         safety = await anyio.to_thread.run_sync(self._db.get_safety_mode)
+        telem = await anyio.to_thread.run_sync(self._collect_worker_telemetry)
         ro_names = [
             t.name
             for t in tools
@@ -585,6 +842,7 @@ class NodeWorker:
             "device_info": dev_info,
             "tools": [t.model_dump(mode="json", by_alias=True, exclude_none=True) for t in tools],
             "read_only_tools": sorted(set(ro_names)),
+            **telem,
         }
 
     async def _run_loop(self) -> None:
@@ -631,14 +889,27 @@ class NodeWorker:
         in_flight: set[asyncio.Task[None]] = set()
 
         async def _state_watcher() -> None:
-            last_safety = await anyio.to_thread.run_sync(self._db.get_safety_mode)
+            def _probe_sig() -> tuple[Any, ...]:
+                return (
+                    self._db.get_safety_mode(),
+                    tuple(
+                        (r["id"], r["state"], r.get("finished_at"))
+                        for r in self._db.recent_jobs(5)
+                    ),
+                    tuple(
+                        (r["id"], r["state"], r.get("finished_at"))
+                        for r in self._db.recent_workflow_runs(5)
+                    ),
+                )
+
+            last_sig = await anyio.to_thread.run_sync(_probe_sig)
             while not self._stop_event.is_set():
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._state_dirty.wait(), timeout=10.0)
-                cur_safety = await anyio.to_thread.run_sync(self._db.get_safety_mode)
-                if self._state_dirty.is_set() or cur_safety != last_safety:
+                    await asyncio.wait_for(self._state_dirty.wait(), timeout=5.0)
+                cur_sig = await anyio.to_thread.run_sync(_probe_sig)
+                if self._state_dirty.is_set() or cur_sig != last_sig:
                     self._state_dirty.clear()
-                    last_safety = cur_safety
+                    last_sig = cur_sig
                     frame = await self._build_state_frame("state")
                     async with send_lock:
                         await ws.send(json.dumps(frame, ensure_ascii=False))
@@ -667,6 +938,18 @@ class NodeWorker:
                     t.add_done_callback(in_flight.discard)
                 elif ftype == "check_path":
                     t = asyncio.create_task(self._dispatch_check_path(ws, send_lock, frame))
+                    in_flight.add(t)
+                    t.add_done_callback(in_flight.discard)
+                elif ftype == "snapshot_diff":
+                    t = asyncio.create_task(self._dispatch_snapshot_diff(ws, send_lock, frame))
+                    in_flight.add(t)
+                    t.add_done_callback(in_flight.discard)
+                elif ftype == "snapshot_restore":
+                    t = asyncio.create_task(self._dispatch_snapshot_restore(ws, send_lock, frame))
+                    in_flight.add(t)
+                    t.add_done_callback(in_flight.discard)
+                elif ftype == "control_task":
+                    t = asyncio.create_task(self._dispatch_control_task(ws, send_lock, frame))
                     in_flight.add(t)
                     t.add_done_callback(in_flight.discard)
         finally:
@@ -726,6 +1009,67 @@ class NodeWorker:
             await ws.send(
                 json.dumps(
                     {"type": "check_path_result", "id": req_id, "result": res},
+                    ensure_ascii=False,
+                )
+            )
+
+    async def _dispatch_snapshot_diff(
+        self, ws: Any, send_lock: asyncio.Lock, frame: dict[str, Any]
+    ) -> None:
+        req_id = str(frame.get("id") or "")
+        sid = str(frame.get("snapshot_id") or "").strip()
+        if self._snapshots is None:
+            res: dict[str, Any] = {"ok": False, "error": "snapshots unavailable"}
+        else:
+            res = await anyio.to_thread.run_sync(lambda: self._snapshots.diff(snapshot_id=sid))
+        async with send_lock:
+            await ws.send(
+                json.dumps(
+                    {"type": "snapshot_diff_result", "id": req_id, "result": res},
+                    ensure_ascii=False,
+                )
+            )
+
+    async def _dispatch_snapshot_restore(
+        self, ws: Any, send_lock: asyncio.Lock, frame: dict[str, Any]
+    ) -> None:
+        req_id = str(frame.get("id") or "")
+        sid = str(frame.get("snapshot_id") or "").strip()
+        if self._snapshots is None:
+            res: dict[str, Any] = {"ok": False, "error": "snapshots unavailable"}
+        else:
+            res = await anyio.to_thread.run_sync(lambda: self._snapshots.restore(snapshot_id=sid))
+            if res.get("ok"):
+                self._state_dirty.set()
+        async with send_lock:
+            await ws.send(
+                json.dumps(
+                    {"type": "snapshot_restore_result", "id": req_id, "result": res},
+                    ensure_ascii=False,
+                )
+            )
+
+    async def _dispatch_control_task(
+        self, ws: Any, send_lock: asyncio.Lock, frame: dict[str, Any]
+    ) -> None:
+        req_id = str(frame.get("id") or "")
+        act = str(frame.get("action") or "").strip()
+        tid = str(frame.get("target_id") or "").strip()
+        res: dict[str, Any]
+        if act == "cancel_job" and self._job_manager is not None:
+            res = await anyio.to_thread.run_sync(self._job_manager.cancel, tid)
+        elif act == "cancel_workflow" and self._workflow_manager is not None:
+            res = await self._workflow_manager.cancel(tid)
+        elif act == "resume_workflow" and self._workflow_manager is not None:
+            res = await self._workflow_manager.run(resume_id=tid, wait_seconds=3.0)
+        else:
+            res = {"ok": False, "error": f"unsupported task control action: {act}"}
+        if res.get("ok"):
+            self._state_dirty.set()
+        async with send_lock:
+            await ws.send(
+                json.dumps(
+                    {"type": "control_task_result", "id": req_id, "result": res},
                     ensure_ascii=False,
                 )
             )
@@ -793,6 +1137,10 @@ class NodeWorker:
                     ensure_ascii=False,
                 )
             )
+        if tool.startswith(("job.", "workflow.", "skill.", "skills.", "fs.")) or (
+            tool == "shell.exec"
+        ):
+            self._state_dirty.set()
 
     async def _execute_with_local_sovereignty(
         self, tool: str, args: dict[str, Any], *, hub_eff: str

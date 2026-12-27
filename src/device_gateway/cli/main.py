@@ -1272,9 +1272,13 @@ def node_token(node_name: str, hub_mode: str, ttl: str, copy_clip: bool) -> None
 def node_mode(node_name: str, hub_mode: str) -> None:
     """Set a node's persistent Hub mode (`locked`, `read_only`, `normal`)."""
     paths.ensure_dirs()
+    hub_self = load_config().resolved_node_name()
     db = GatewayDB(paths.gateway_db())
     try:
-        updated = db.set_hub_node_mode(node_name, hub_mode)
+        if node_name.strip() == hub_self:
+            updated = db.set_hub_self_mode(hub_mode)
+        else:
+            updated = db.set_hub_node_mode(node_name, hub_mode)
     finally:
         db.close()
     if updated is None:
@@ -1302,16 +1306,27 @@ def node_mode(node_name: str, hub_mode: str) -> None:
 def node_unlock(node_name: str, ttl: str, lease_mode: str, revoke: bool) -> None:
     """Grant (or `--revoke`) a time-bounded unlock lease on a `locked` / `read_only` node."""
     paths.ensure_dirs()
+    hub_self = load_config().resolved_node_name()
+    is_self = node_name.strip() == hub_self
     db = GatewayDB(paths.gateway_db())
     try:
         if revoke:
-            if not db.clear_hub_node_lease(node_name):
-                raise click.ClickException(f"Unknown node {node_name!r}.")
-            base_m = db.effective_hub_node_mode(node_name) or "locked"
+            if is_self:
+                db.clear_hub_self_lease()
+                base_m = str(db.get_hub_self_policy()["effective_mode"])
+            else:
+                if not db.clear_hub_node_lease(node_name):
+                    raise click.ClickException(f"Unknown node {node_name!r}.")
+                base_m = db.effective_hub_node_mode(node_name) or "locked"
             click.echo(f"node {node_name}: lease revoked (reverted to {base_m})")
             return
         ttl_sec = _parse_ttl_seconds(ttl)
-        updated = db.set_hub_node_lease(node_name, lease_mode=lease_mode, ttl_seconds=ttl_sec)
+        if is_self:
+            updated = db.set_hub_self_lease(lease_mode=lease_mode, ttl_seconds=ttl_sec)
+        else:
+            updated = db.set_hub_node_lease(
+                node_name, lease_mode=lease_mode, ttl_seconds=ttl_sec
+            )
     finally:
         db.close()
     if updated is None:
@@ -1327,9 +1342,13 @@ def node_unlock(node_name: str, ttl: str, lease_mode: str, revoke: bool) -> None
 def node_lock(node_name: str) -> None:
     """Immediately lock a node on the Hub and clear any active lease."""
     paths.ensure_dirs()
+    hub_self = load_config().resolved_node_name()
     db = GatewayDB(paths.gateway_db())
     try:
-        updated = db.set_hub_node_mode(node_name, "locked")
+        if node_name.strip() == hub_self:
+            updated = db.set_hub_self_mode("locked")
+        else:
+            updated = db.set_hub_node_mode(node_name, "locked")
     finally:
         db.close()
     if updated is None:
