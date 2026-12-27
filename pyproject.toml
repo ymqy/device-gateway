@@ -1,6 +1,6 @@
 [project]
 name = "device-gateway"
-version = "0.5.0"
+version = "0.5.1"
 description = "Expose machines to Gemini (Cloud MCP) via a unified single-domain Hub or standalone endpoint."
 readme = "README.md"
 requires-python = ">=3.12"
