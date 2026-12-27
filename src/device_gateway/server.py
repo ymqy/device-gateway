@@ -53,6 +53,7 @@ from .core import (
 )
 from .core.config import Config
 from .core.db import GatewayDB
+from .guard import paths as fs_guard
 from .guard.shell import (
     ensure_rm_shim,
     redact_command_secrets,
@@ -1048,6 +1049,9 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
     snapshots = SnapshotStore(db, retention_days=cfg.policy.snapshotRetentionDays)
     base, mcp_path = cfg.resolved_public_base_url(), f"/{cfg.pathSecret}/mcp"
     hub_self_name = cfg.resolved_node_name()
+    if cfg.hub is None:
+        db.seed_fleet_rules_from_local_if_empty(hub_self_name)
+        fs_guard.sync_hub_local_path_rules(db, hub_self_name)
 
     provider = (
         auth.OAuthProvider(
@@ -1149,6 +1153,7 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
             summarize_args_fn=lambda t, a: summarize_args(t, a, cfg.logging.shellCommands),
             record_audit_fn=audit_writer.record,
             shell_logged=cfg.logging.shellCommands,
+            cfg=cfg,
         )
 
     async def _on_local_mounts_changed() -> None:

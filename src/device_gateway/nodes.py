@@ -25,8 +25,9 @@ from . import __version__
 from .auth import RateLimiter, client_key
 from .core import config as paths
 from .core import json_tool_result
-from .core.config import HubLinkConfig
+from .core.config import Config, HubLinkConfig
 from .core.db import GatewayDB
+from .guard import paths as fs_guard
 from .guard.shell import redact_command_secrets, scrub_egress_text
 
 _SHOT_MEDIA = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
@@ -224,7 +225,7 @@ class NodeRegistry:
                 ftype = str(frame.get("type") or "")
                 if ftype in ("hello", "state"):
                     await self._apply_node_state(sess, frame)
-                elif ftype in ("result", "shot_result"):
+                elif ftype in ("result", "shot_result", "check_path_result"):
                     req_id = str(frame.get("id") or "")
                     fut = sess.pending.pop(req_id, None)
                     if fut is not None and not fut.done():
@@ -289,8 +290,66 @@ class NodeRegistry:
         await anyio.to_thread.run_sync(
             lambda: self._db.touch_hub_node(sess.name, meta=meta)
         )
+        if frame.get("type") == "hello":
+            await self.push_path_rules(target_node=sess.name)
         if [t.name for t in parsed_tools] != old_names or frame.get("type") == "hello":
             await self._notify_changed()
+
+    async def push_path_rules(self, target_node: str | None = None) -> int:
+        """Push effective Hub `fleet_path_rules` to one online worker or all online workers."""
+        if target_node and target_node != "*":
+            targets = [target_node] if target_node in self._live else []
+        else:
+            targets = list(self._live)
+        pushed = 0
+        for name in targets:
+            sess = self._live.get(name)
+            if sess is None:
+                continue
+            rules = await anyio.to_thread.run_sync(
+                self._db.effective_fleet_rules_for_node, name
+            )
+            frame = {"type": "sync_path_rules", "rules": rules}
+            try:
+                async with sess.send_lock:
+                    await sess.ws.send_text(json.dumps(frame, ensure_ascii=False))
+                pushed += 1
+            except Exception:
+                continue
+        return pushed
+
+    async def check_remote_path(
+        self, node_name: str, raw_path: str, *, timeout: float = 10.0
+    ) -> dict[str, Any] | None:
+        """Evaluate effective path access live on an online worker over WebSocket."""
+        sess = self._live.get(node_name)
+        if sess is None:
+            return None
+        req_id = secrets.token_hex(8)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        sess.pending[req_id] = fut
+        try:
+            async with sess.send_lock:
+                await sess.ws.send_text(
+                    json.dumps(
+                        {"type": "check_path", "id": req_id, "path": raw_path},
+                        ensure_ascii=False,
+                    )
+                )
+            reply = await asyncio.wait_for(fut, timeout=timeout)
+        except Exception:
+            sess.pending.pop(req_id, None)
+            return None
+        res = reply.get("result")
+        if isinstance(res, dict):
+            return {
+                **res,
+                "node": node_name,
+                "online": True,
+                "offline_estimate": False,
+            }
+        return None
 
     async def disconnect_node(self, name: str) -> None:
         async with self._lock:
@@ -440,9 +499,11 @@ class NodeWorker:
         summarize_args_fn: Callable[[str, dict[str, Any]], dict[str, Any]],
         record_audit_fn: Callable[[dict[str, Any]], None],
         shell_logged: bool = False,
+        cfg: Config | None = None,
     ):
         self._hub = hub_cfg
         self._db = db
+        self._cfg = cfg
         self._list_tools_fn = list_tools_fn
         self._call_tool_fn = call_tool_fn
         self._is_read_only_fn = is_read_only_fn
@@ -581,12 +642,18 @@ class NodeWorker:
                 if not isinstance(frame, dict):
                     continue
                 ftype = str(frame.get("type") or "")
-                if ftype == "call":
+                if ftype == "sync_path_rules":
+                    await self._apply_synced_path_rules(frame)
+                elif ftype == "call":
                     t = asyncio.create_task(self._dispatch_call(ws, send_lock, frame))
                     in_flight.add(t)
                     t.add_done_callback(in_flight.discard)
                 elif ftype == "shot":
                     t = asyncio.create_task(self._dispatch_shot(ws, send_lock, frame))
+                    in_flight.add(t)
+                    t.add_done_callback(in_flight.discard)
+                elif ftype == "check_path":
+                    t = asyncio.create_task(self._dispatch_check_path(ws, send_lock, frame))
                     in_flight.add(t)
                     t.add_done_callback(in_flight.discard)
         finally:
@@ -627,6 +694,28 @@ class NodeWorker:
         res = await anyio.to_thread.run_sync(_read_local_shot)
         async with send_lock:
             await ws.send(json.dumps({"type": "shot_result", "id": req_id, **res}))
+
+    async def _apply_synced_path_rules(self, frame: dict[str, Any]) -> None:
+        raw_rules = frame.get("rules")
+        if not isinstance(raw_rules, list):
+            return
+        specs = [r for r in raw_rules if isinstance(r, dict)]
+        await anyio.to_thread.run_sync(fs_guard.apply_synced_path_rules, self._db, specs)
+
+    async def _dispatch_check_path(
+        self, ws: Any, send_lock: asyncio.Lock, frame: dict[str, Any]
+    ) -> None:
+        req_id = str(frame.get("id") or "")
+        raw_path = str(frame.get("path") or "")
+        cfg = self._cfg if self._cfg is not None else Config()
+        res = await anyio.to_thread.run_sync(fs_guard.evaluate_path_access, cfg, raw_path)
+        async with send_lock:
+            await ws.send(
+                json.dumps(
+                    {"type": "check_path_result", "id": req_id, "result": res},
+                    ensure_ascii=False,
+                )
+            )
 
     async def _dispatch_call(
         self, ws: Any, send_lock: asyncio.Lock, frame: dict[str, Any]
