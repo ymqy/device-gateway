@@ -1351,4 +1351,20 @@
       }
     });
   }
+
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-prefill-rule]');
+    if (!btn) return;
+    const pathVal = btn.getAttribute('data-prefill-rule') || '';
+    const pathInput = document.getElementById('perm-rule-path');
+    const ruleForm = document.getElementById('perm-rule-form');
+    if (!pathInput) return;
+    pathInput.value = pathVal;
+    if (ruleForm) ruleForm.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    pathInput.focus();
+    try {
+      const n = pathInput.value.length;
+      pathInput.setSelectionRange(n, n);
+    } catch (_) {}
+  });
 })();

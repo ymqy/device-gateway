@@ -773,3 +773,17 @@ def test_agent_device_attribution_console_split_and_soft_hints(tmp_path):
     assert "data-anode-filter='macmini'" in html
     assert "data-aclient-filter='控制台'" in html
 
+    # 4. Default 4-zone baseline table is always rendered without misleading (0) tab badge
+    assert "内置默认基线规则（常驻生效）" in html
+    assert "~/.ssh" in html
+    assert "~/Documents" in html
+    assert "永久锁定 · 不可覆盖" in html
+    assert "data-prefill-rule='~/Documents'" in html
+    assert "目录读写规则 (0)" not in html
+
+    # When a node has local `roots`, a clear warning banner is rendered
+    snap["scoped_roots_by_node"] = {"macmini": ["~/dev", "~/srv"]}
+    html_roots = render_audit_dashboard(snap, day="2026-12-26", show_logout=True, lang="zh")
+    assert "本地 roots 白名单限制生效中" in html_roots
+    assert "macmini: ~/dev, ~/srv" in html_roots
+

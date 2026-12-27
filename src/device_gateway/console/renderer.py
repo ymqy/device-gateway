@@ -9,6 +9,7 @@ from html import escape
 from pathlib import Path
 from typing import Any
 
+from ..guard.paths import describe_default_baseline_rules
 from .presenter import (
     build_capability_domains,
     build_sessions,
@@ -2134,10 +2135,46 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
     fleet_nodes = list(snapshot.get("fleet_nodes") or [])
     is_worker = isinstance(snapshot.get("hub_link"), dict)
     has_fleet = bool(fleet_nodes)
+    baseline_rules = list(snapshot.get("baseline_rules") or describe_default_baseline_rules())
+
+    raw_scoped = snapshot.get("scoped_roots_by_node")
+    scoped_roots: dict[str, list[str]] = {}
+    if isinstance(raw_scoped, dict):
+        for k, v in raw_scoped.items():
+            items = [str(x) for x in (v or []) if str(x).strip()]
+            if items:
+                scoped_roots[str(k)] = items
+    elif roots:
+        scoped_roots[hub_self] = roots
 
     datalist_opts = "".join(f"<option value='{_esc(p)}'>" for p in suggested)
-    unset_lbl = "按默认四区基线" if zh else "4-zone baseline"
-    baseline = f"{'根目录' if zh else 'Roots'}: " + (", ".join(roots) if roots else unset_lbl)
+    if scoped_roots:
+        header_badge = _pill(
+            "存在本地根目录限制" if zh else "Local roots active",
+            "warn",
+        )
+        items_txt = " · ".join(f"{n}: {', '.join(rs)}" for n, rs in scoped_roots.items())
+        roots_banner = (
+            "<div class='flash flash-warn' style='margin-bottom:14px'><div>"
+            f"<strong>{'本地 roots 白名单限制生效中' if zh else 'Local roots restriction active'}"
+            f"</strong>：{ _esc(items_txt)}。"
+            + (
+                "超出该机器本地 roots 的目录在未添加自定义覆盖规则前不可访问"
+                "（如需统一走下方四区基线，可将该机器 config.jsonc 中 roots 设为空 []）。"
+                if zh
+                else (
+                    "Paths outside those roots are denied unless overridden above "
+                    "(set roots to [] in config.jsonc to use the 4-zone baseline)."
+                )
+            )
+            + "</div></div>"
+        )
+    else:
+        header_badge = _pill(
+            "默认策略: 四区安全基线" if zh else "Default: 4-Zone Baseline",
+            "ok",
+        )
+        roots_banner = ""
 
     scope_opts: list[str] = [
         f"<option value='*'{' selected' if has_fleet else ''}>"
@@ -2148,11 +2185,7 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
     ]
     for n in fleet_nodes:
         nm = str(n["name"])
-        st_hint = (
-            ""
-            if n.get("online")
-            else (" · 离线" if zh else " (offline)")
-        )
+        st_hint = "" if n.get("online") else (" · 离线" if zh else " (offline)")
         scope_opts.append(
             f"<option value='{_esc(nm)}'>"
             f"{'仅 ' if zh else 'Only '}{_esc(nm)}{_esc(st_hint)}</option>"
@@ -2171,18 +2204,18 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
         )
     else:
         add_form = (
-            "<form method='post' action='' class='row' "
-            "style='gap:8px;align-items:center;margin-bottom:14px;flex-wrap:wrap'>"
+            "<form id='perm-rule-form' method='post' action='' class='row' "
+            "style='gap:8px;align-items:center;margin-bottom:16px;flex-wrap:wrap'>"
             "<input type='hidden' name='action' value='upsert_path_rule'>"
             "<input type='hidden' name='view' value='permissions'>"
             "<select name='scope' style='min-width:150px'>"
             f"{''.join(scope_opts)}"
             "</select>"
-            "<input type='text' name='path' list='dg-suggested-paths' required "
+            "<input id='perm-rule-path' type='text' name='path' list='dg-suggested-paths' required "
             f"placeholder='{_esc(t(lang, 'perm_path_ph'))}' "
             "style='flex:2;min-width:220px'>"
             f"<datalist id='dg-suggested-paths'>{datalist_opts}</datalist>"
-            "<select name='access' style='min-width:110px'>"
+            "<select id='perm-rule-access' name='access' style='min-width:110px'>"
             f"<option value='read_write'>{_esc(t(lang, 'perm_rw'))}</option>"
             f"<option value='read'>{_esc(t(lang, 'perm_read'))}</option>"
             f"<option value='none'>{_esc(t(lang, 'perm_none'))}</option>"
@@ -2286,16 +2319,95 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
             "</tr>"
         )
 
-    table_html = (
+    custom_head = (
+        "<div class='row' style='justify-content:space-between;gap:8px;margin-bottom:8px'>"
+        f"<strong class='sm'>{'自定义覆盖规则' if zh else 'Custom Override Rules'}"
+        f" ({len(rows_html)})</strong>"
+        f"<span class='muted xs'>"
+        + (
+            "优先级高于下方默认基线 · 同深度下单机规则覆盖全部设备"
+            if zh
+            else "Overrides baseline below · per-node beats * at equal depth"
+        )
+        + "</span></div>"
+    )
+    if rows_html:
+        custom_body = (
+            "<table><thead><tr>"
+            f"<th>{'生效范围' if zh else 'Scope'}</th>"
+            f"<th>{'目录路径' if zh else 'Directory Path'}</th>"
+            f"<th>{'权限' if zh else 'Access'}</th>"
+            f"<th>{'备注' if zh else 'Note'}</th>"
+            f"<th>{'快捷切换' if zh else 'Actions'}</th>"
+            f"</tr></thead><tbody>{''.join(rows_html)}</tbody></table>"
+        )
+    else:
+        empty_note = (
+            "当前未添加自定义覆盖规则，所有接入设备均按下方「内置默认基线规则」执行。"
+            if zh
+            else "No custom overrides configured. All machines follow the default baseline below."
+        )
+        custom_body = f"<div class='muted xs' style='padding:4px 0 8px'>{_esc(empty_note)}</div>"
+
+    zone_tones = {"yellow": "info", "green": "ok", "red": "warn", "secret": "bad"}
+    base_rows_html: list[str] = []
+    for br in baseline_rules:
+        z = str(br.get("zone") or "")
+        z_title = str(br.get("title_zh" if zh else "title_en") or z)
+        z_note = str(br.get("note_zh" if zh else "note_en") or "")
+        b_acc = str(br.get("access") or "none")
+        b_paths = [str(p) for p in (br.get("paths") or [])]
+        path_chips = " ".join(
+            f"<code class='mono' style='display:inline-block;margin:1px 3px 1px 0'>"
+            f"{_esc(p)}</code>"
+            for p in b_paths
+        )
+        if br.get("locked"):
+            ov_cell = _pill(
+                "永久锁定 · 不可覆盖" if zh else "Permanently Locked",
+                "bad",
+            )
+        elif is_worker:
+            ov_cell = f"<span class='muted xs'>{'仅中枢可定制' if zh else 'Hub only'}</span>"
+        else:
+            prefills = [str(p) for p in (br.get("prefill_paths") or [])]
+            btns = "".join(
+                f"<button type='button' class='btn btn-sm' data-prefill-rule='{_esc(p)}'>"
+                f"{'定制 ' if zh else 'Override '}{_esc(p)}</button>"
+                for p in prefills
+            )
+            ov_cell = f"<div class='actions' style='gap:4px'>{btns}</div>"
+        base_rows_html.append(
+            "<tr>"
+            f"<td><div class='actions' style='gap:6px'>"
+            f"{_pill(z_title, zone_tones.get(z, ''))}</div></td>"
+            f"<td>{path_chips}</td>"
+            f"<td>{_access_pill(b_acc)}</td>"
+            f"<td class='muted xs'>{_esc(z_note)}</td>"
+            f"<td>{ov_cell}</td>"
+            "</tr>"
+        )
+
+    base_title = "内置默认基线规则（常驻生效）" if zh else "Built-in Default Baseline Rules"
+    baseline_section = (
+        "<div style='margin-top:18px;padding-top:14px;border-top:1px solid var(--border)'>"
+        "<div class='row' style='justify-content:space-between;gap:8px;margin-bottom:8px'>"
+        f"<strong class='sm'>{base_title}</strong>"
+        "<span class='muted xs'>"
+        + (
+            "未命中上方自定义规则时按此四区边界兜底执行"
+            if zh
+            else "Fallback 4-zone policy when no custom override matches"
+        )
+        + "</span></div>"
         "<table><thead><tr>"
-        f"<th>{'生效范围' if zh else 'Scope'}</th>"
-        f"<th>{'目录路径' if zh else 'Directory Path'}</th>"
-        f"<th>{'权限' if zh else 'Access'}</th>"
-        f"<th>{'备注' if zh else 'Note'}</th>"
-        f"<th>{'快捷切换' if zh else 'Actions'}</th>"
-        f"</tr></thead><tbody>{''.join(rows_html)}</tbody></table>"
-        if rows_html
-        else f"<div class='muted sm' style='padding:12px 0'>{_esc(t(lang, 'perm_empty'))}</div>"
+        f"<th>{'安全分区' if zh else 'Zone'}</th>"
+        f"<th>{'默认路径范围' if zh else 'Default Paths'}</th>"
+        f"<th>{'默认权限' if zh else 'Default'}</th>"
+        f"<th>{'边界说明' if zh else 'Guardrails'}</th>"
+        f"<th>{'定制覆盖' if zh else 'Override'}</th>"
+        f"</tr></thead><tbody>{''.join(base_rows_html)}</tbody></table>"
+        "</div>"
     )
 
     sim_node_select = ""
@@ -2333,10 +2445,10 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
         "<div class='panel'>"
         "<div class='panel-head' style='margin-bottom:6px'>"
         f"<h2>{_esc(t(lang, 'perm_title'))}</h2>"
-        f"<span class='muted xs'>{_esc(baseline)}</span>"
+        f"{header_badge}"
         "</div>"
         f"<div class='muted sm' style='margin-bottom:14px'>{_esc(t(lang, 'perm_scope_note'))}</div>"
-        f"{add_form}{table_html}{sim_html}</div>"
+        f"{roots_banner}{add_form}{custom_head}{custom_body}{baseline_section}{sim_html}</div>"
     )
 
 
@@ -3010,6 +3122,11 @@ def _render_access_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
     grants = snapshot.get("oauth_grants") or []
     rules_n = len(snapshot.get("path_rules") or [])
 
+    perm_tab_lbl = (
+        f"{_esc(t(lang, 'view_permissions'))} ({rules_n})"
+        if rules_n > 0
+        else _esc(t(lang, "view_permissions"))
+    )
     if has_ss:
         tabs_html = (
             "<div class='view-tabs' role='tablist'>"
@@ -3018,7 +3135,7 @@ def _render_access_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
             f"{_esc(t(lang, 'view_security'))} ({len(grants)})</button>"
             "<button type='button' role='tab' aria-selected='false' class='tab' "
             "data-view='permissions'>"
-            f"{_esc(t(lang, 'view_permissions'))} ({rules_n})</button>"
+            f"{perm_tab_lbl}</button>"
             "</div>"
         )
         panels_html = (
@@ -3036,7 +3153,7 @@ def _render_access_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
             "<div class='view-tabs' role='tablist'>"
             "<button type='button' role='tab' aria-selected='true' class='tab active' "
             "data-view='permissions'>"
-            f"{_esc(t(lang, 'view_permissions'))} ({rules_n})</button>"
+            f"{perm_tab_lbl}</button>"
             "</div>"
         )
         panels_html = (

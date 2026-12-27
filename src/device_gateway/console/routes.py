@@ -314,6 +314,13 @@ def build_console_snapshot(
                     "node_online": node_online,
                 }
             )
+    scoped_roots_by_node: dict[str, list[str]] = {}
+    if cfg.roots:
+        scoped_roots_by_node[hub_self_name] = list(cfg.roots)
+    for n in fleet_snap:
+        n_roots = [str(r) for r in (n.get("roots") or []) if str(r).strip()]
+        if n_roots:
+            scoped_roots_by_node[str(n["name"])] = n_roots
     return {
         "version": __version__,
         "safety_mode": db.get_safety_mode(),
@@ -337,6 +344,8 @@ def build_console_snapshot(
         "audit_total": audit_total,
         "restored_snapshots": restored_snaps,
         "path_rules": path_rules,
+        "baseline_rules": fs_guard.describe_default_baseline_rules(),
+        "scoped_roots_by_node": scoped_roots_by_node,
         "suggested_paths": _suggested_paths(),
         "shell_commands_logged": cfg.logging.shellCommands,
         "viewer_local": is_local,
