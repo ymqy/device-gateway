@@ -193,10 +193,11 @@
     setInterval(tickLive, 1000);
   }
 
-  // 2-Level Workspace Navigation: Top Primary Pages (fleet | activity | access)
-  // + Sub-tabs inside each secondary page
+  // 2-Level Workspace Navigation: Top Primary Pages (fleet | tools | activity | access)
+  // + Sub-tabs inside secondary pages
   const viewToPage = {
     fleet: 'fleet',
+    tools: 'tools',
     sessions: 'activity',
     audit: 'activity',
     jobs: 'activity',
@@ -206,6 +207,7 @@
   };
   const pageDefaultView = () => ({
     fleet: null,
+    tools: null,
     activity: 'sessions',
     access: document.querySelector('[data-view="security"]') ? 'security' : 'permissions',
   });
@@ -269,6 +271,15 @@
   document.querySelectorAll('[data-goto-view]').forEach((b) => {
     b.addEventListener('click', () => {
       setView(b.getAttribute('data-goto-view') || 'fleet');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+  });
+  document.querySelectorAll('[data-goto-tools]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const targetNode = b.getAttribute('data-goto-tools') || 'all';
+      setPage('tools');
+      const fBtn = document.querySelector(`[data-cap-filter="${targetNode}"]`);
+      if (fBtn) fBtn.click();
       window.scrollTo({ top: 0, behavior: 'smooth' });
     });
   });
@@ -665,10 +676,16 @@
   const syncAuto = (on) => {
     if (timer) { clearInterval(timer); timer = null; }
     if (autoBtn) {
-      autoBtn.classList.toggle('btn-primary', on);
-      autoBtn.textContent = isZh
-        ? (on ? '实时刷新: 开' : '自动刷新')
-        : (on ? 'Live: ON' : 'Auto Refresh');
+      autoBtn.classList.toggle('active', on);
+      autoBtn.replaceChildren();
+      if (on) {
+        const dot = document.createElement('span');
+        dot.className = 'dot ok pulse';
+        autoBtn.appendChild(dot);
+        autoBtn.appendChild(document.createTextNode(' Live'));
+      } else {
+        autoBtn.textContent = isZh ? '自动刷新' : 'Auto Refresh';
+      }
     }
     if (on) {
       timer = setInterval(async () => {
@@ -803,6 +820,7 @@
       setView('jobs');
       const card = document.getElementById(`job-${jid}`);
       if (card) {
+        if (card.tagName === 'DETAILS') card.open = true;
         card.scrollIntoView({ behavior: 'smooth', block: 'center' });
         card.classList.remove('jump-highlight');
         void card.offsetWidth;
@@ -1357,10 +1375,10 @@
       document.querySelectorAll('[data-cap-pane]').forEach((pane) => {
         const match = pane.getAttribute('data-cap-pane') === target;
         pane.classList.toggle('hide', !match);
-        if (match && capSummaryEl) {
-          const sum = pane.getAttribute('data-cap-sum') || '';
-          if (sum) capSummaryEl.textContent = `· ${sum}`;
-        }
+      if (match && capSummaryEl) {
+        const sum = pane.getAttribute('data-cap-sum') || '';
+        if (sum) capSummaryEl.textContent = sum;
+      }
       });
     });
   });
@@ -1369,6 +1387,8 @@
     const btn = e.target.closest('[data-prefill-rule]');
     if (!btn) return;
     const pathVal = btn.getAttribute('data-prefill-rule') || '';
+    const drawer = document.getElementById('rule-add-drawer');
+    if (drawer && drawer.tagName === 'DETAILS') drawer.open = true;
     const pathInput = document.getElementById('perm-rule-path');
     const ruleForm = document.getElementById('perm-rule-form');
     if (!pathInput) return;
