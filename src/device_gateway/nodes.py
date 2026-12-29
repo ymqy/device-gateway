@@ -893,6 +893,11 @@ class NodeWorker:
                 return (
                     self._db.get_safety_mode(),
                     tuple(
+                        (m.get("name"), m.get("status"), m.get("sessionState"),
+                         m.get("sessionRevision"), m.get("lastActivityAt"))
+                        for m in (self._mounts.statuses() if self._mounts else [])
+                    ),
+                    tuple(
                         (r["id"], r["state"], r.get("finished_at"))
                         for r in self._db.recent_jobs(5)
                     ),
@@ -1060,6 +1065,8 @@ class NodeWorker:
             res = await anyio.to_thread.run_sync(self._job_manager.cancel, tid)
         elif act == "cancel_workflow" and self._workflow_manager is not None:
             res = await self._workflow_manager.cancel(tid)
+        elif act == "release_gui" and tid and self._mounts is not None:
+            res = await self._mounts.release("gui", expected_revision=tid)
         elif act == "resume_workflow" and self._workflow_manager is not None:
             res = await self._workflow_manager.run(resume_id=tid, wait_seconds=3.0)
         else:
@@ -1137,7 +1144,7 @@ class NodeWorker:
                     ensure_ascii=False,
                 )
             )
-        if tool.startswith(("job.", "workflow.", "skill.", "skills.", "fs.")) or (
+        if tool.startswith(("job.", "workflow.", "skill.", "skills.", "fs.", "gui.")) or (
             tool == "shell.exec"
         ):
             self._state_dirty.set()

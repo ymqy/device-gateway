@@ -2847,6 +2847,48 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
                 )
         return f"<div class='seg-track seg-sm {track_tone}' role='group'>{''.join(segs)}</div>"
 
+    def _gui_session_html(node_name: str, mount_details: list[dict[str, Any]], online: bool) -> str:
+        gui = next((m for m in mount_details if m.get("name") == "gui"), None)
+        if gui is None:
+            return ""
+        state = str(gui.get("sessionState") or "unknown") if online else "unavailable"
+        if gui.get("status") != "connected":
+            state = "unavailable"
+        labels = {
+            "released": ("已释放", "Released"),
+            "idle": ("空闲待释放", "Idle — pending release"),
+            "busy": ("执行中", "Busy"),
+            "unavailable": ("不可用", "Unavailable"),
+            "unknown": ("状态未知", "Unknown"),
+        }
+        label = labels.get(state, labels["unknown"])[0 if zh else 1]
+        deadline = gui.get("releaseAt")
+        seconds = (max(0, int(deadline - time.time()))
+                   if isinstance(deadline, (int, float)) else gui.get("releaseInSeconds"))
+        if state == "idle" and isinstance(seconds, (int, float)):
+            label += f" · {max(0, int(seconds))}s"
+        last = gui.get("lastActivityAt")
+        if isinstance(last, (int, float)):
+            last_text = datetime.fromtimestamp(last).strftime("%H:%M:%S")
+            label += (" · 最近 " if zh else " · Last ") + last_text
+        button = ""
+        revision = gui.get("sessionRevision")
+        if state == "idle" and revision:
+            button = (
+                "<form method='post' action='' class='inline-form'>"
+                "<input type='hidden' name='action' value='release_gui'>"
+                f"<input type='hidden' name='session_revision' value='{_esc(revision)}'>"
+                "<input type='hidden' name='view' value='fleet'>"
+                f"<input type='hidden' name='node_name' value='{_esc(node_name)}'>"
+                "<button type='submit' class='btn btn-sm'>"
+                f"{'释放 GUI' if zh else 'Release GUI'}</button>"
+                "</form>"
+            )
+        return (
+            "<div class='dev-mid'><span class='dev-mid-label'>GUI</span>"
+            f"<span>{_esc(label)}</span>{button}</div>"
+        )
+
     # Device Cards Grid (Slim ~164px 3-band cards)
     cards: list[str] = []
 
@@ -2957,7 +2999,8 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         f"{'在线' if zh else 'Online'}</span>"
         "</div>"
         f"{hub_lease_banner}{hub_mid_html}"
-        "<div class='dev-foot'>"
+        + _gui_session_html(hub_name, list(snapshot.get("mount_details") or []), True)
+        + "<div class='dev-foot'>"
         "<div class='endpoint-inline'>"
         f"<code title='{_esc(hub_mcp_url or hub_ep_disp)}'>{_esc(hub_ep_disp)}</code>"
         f"{hub_ep_copy}</div>"
@@ -3075,7 +3118,8 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
             "</div>"
             f"{status_html}</div>"
             f"{lease_banner}"
-            "<div class='dev-mid'>"
+            + _gui_session_html(nname, list(n.get("mount_details") or []), online)
+            + "<div class='dev-mid'>"
             f"<span class='dev-mid-label'>{'节点权限' if zh else 'Access'}</span>"
             f"{_node_valve_html(nname, base_m, eff_m, bool(n.get('lease_active')))}"
             "</div>"

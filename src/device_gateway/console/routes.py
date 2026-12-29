@@ -458,6 +458,9 @@ def _compute_state_sig(
                 n["max_mode"],
                 n["node_safety_mode"],
                 n["tool_count"],
+                [(m.get("name"), m.get("status"), m.get("sessionState"),
+                  m.get("sessionRevision"), m.get("lastActivityAt"))
+                 for m in (n.get("mount_details") or [])],
                 [(j["id"], j.get("state")) for j in (n.get("recent_jobs") or [])[:3]],
                 [(w["id"], w.get("state")) for w in (n.get("recent_workflows") or [])[:2]],
             )
@@ -477,7 +480,8 @@ def _compute_state_sig(
         {
             "mode": db.get_safety_mode(),
             "hub_self": db.get_hub_self_policy()["effective_mode"],
-            "mounts": mounts.statuses(),
+            "mounts": [{k: v for k, v in m.items() if k != "releaseInSeconds"}
+                       for m in mounts.statuses()],
             "jc": db.count_jobs_by_state(),
             "wc": db.count_workflows_by_state(),
             "jt": [(r["id"], r["state"], r.get("finished_at")) for r in j_top],
@@ -506,11 +510,38 @@ async def handle_console_action(
     node_registry: NodeRegistry | None = None,
     hub_self_name: str = "",
     lang: str = "zh",
+    mounts: MountManager | None = None,
 ) -> tuple[str, str]:
     zh = lang != "en"
     get_f = form.get
     def now_iso() -> str:
         return datetime.now().astimezone().isoformat(timespec="milliseconds")
+
+    if action == "release_gui":
+        target = str(get_f("node_name") or "").strip()
+        revision = str(get_f("session_revision") or "").strip()
+        if not revision:
+            return "", "GUI session state missing; refresh and retry"
+        if target and target != hub_self_name:
+            if node_registry is None:
+                return "", "Node unavailable"
+            res = await node_registry.control_remote_task(
+                target, "release_gui", revision, timeout=125.0
+            )
+        elif mounts is not None:
+            res = await mounts.release("gui", expected_revision=revision)
+        else:
+            return "", "GUI mount unavailable"
+        if record_audit_fn is not None:
+            await anyio.to_thread.run_sync(
+                record_audit_fn,
+                {"ts": now_iso(), "actor": "console", "client": "控制台",
+                 "tool": "gui.js_reset", "args": {"node": target},
+                 "ok": bool(res.get("ok")), "duration_ms": 0.0},
+            )
+        if res.get("ok"):
+            return ("已释放 GUI 会话" if zh else "GUI session released"), ""
+        return "", str(res.get("error") or "GUI release failed")
 
     if action == "set_safety_mode":
         raw_mode = str(get_f("mode") or "").strip().lower()
@@ -1185,6 +1216,7 @@ def register_console_routes(
                 node_registry=node_registry,
                 hub_self_name=cfg.resolved_node_name(),
                 lang=lang,
+                mounts=mounts,
             )
             view = str(form.get("view") or "").strip()
             if view:

@@ -938,3 +938,37 @@ def test_agent_device_attribution_console_split_and_soft_hints(tmp_path):
     assert "0 个文件根目录" not in html_4z
     assert "<div class='act-sum'>-</div>" not in html_4z
 
+
+def test_fleet_gui_release_status_and_target():
+    from device_gateway.console.renderer import _render_fleet_page
+
+    snap = _sample_snapshot([])
+    snap["mount_details"] = [{"name": "gui", "status": "disabled"}]
+    snap["fleet_nodes"] = [
+        {
+            "name": "macbook",
+            "online": True,
+            "mount_details": [
+                {
+                    "name": "gui",
+                    "status": "connected",
+                    "sessionState": "idle",
+                    "sessionRevision": "revision-1",
+                    "releaseInSeconds": 42,
+                    "lastActivityAt": 1796097123.0,
+                }
+            ],
+        },
+        {
+            "name": "offline",
+            "online": False,
+            "mount_details": [{"name": "gui", "status": "connected", "sessionState": "idle"}],
+        },
+    ]
+    html = _render_fleet_page(snap, "2026-12-02", "zh")
+    assert "空闲待释放 · 42s" in html
+    assert "释放 GUI" in html
+    assert html.count("value='release_gui'") == 1
+    assert "name='node_name' value='macbook'" in html
+    snap["fleet_nodes"][0]["mount_details"][0]["sessionState"] = "busy"
+    assert "value='release_gui'" not in _render_fleet_page(snap, "2026-12-02", "zh")
