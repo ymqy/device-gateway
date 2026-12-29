@@ -561,6 +561,10 @@ class _WorkflowRunContext:
             raise WorkflowScriptError(
                 f"mount_call({tool!r}) requires mode='workspace_write' for non-read-only tools"
             )
+        if tool.strip() in ("gui.session_begin", "session_begin") or (
+            arguments and "gui_session_id" in arguments
+        ):
+            raise WorkflowScriptError("GUI task handles are not supported in persisted workflows")
         res = await self._mounts.call_any(tool, arguments or {})
         texts = [
             scrub_egress_text(item.text)

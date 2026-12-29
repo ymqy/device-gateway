@@ -221,3 +221,297 @@ def test_disclaim_resolve_mount_executable_expands_tilde(tmp_path, monkeypatch):
     exe.write_text("#!/bin/sh\n", encoding="utf-8")
     exe.chmod(0o755)
     assert resolve_mount_executable("~/my-lcu") == str(exe)
+
+
+@pytest.mark.asyncio
+async def test_watch_releases_idle_without_another_gui_call(monkeypatch):
+    monkeypatch.setattr("device_gateway.mounts.WATCH_INTERVAL", 0.01)
+    cfg = Config(
+        mounts={"gui": MountConfig(command="lcu", resetTool="js_reset", idleResetSeconds=300)}
+    )
+    mgr = MountManager(cfg)
+    mount = mgr._mounts["gui"]
+    session = MagicMock()
+    session.call_tool = AsyncMock(return_value=types.CallToolResult(content=[]))
+    session.send_ping = AsyncMock(side_effect=MCPError(ERR_METHOD_NOT_FOUND, "No ping"))
+    mount.session = session
+    mount.status = "connected"
+    mount.all_tool_map = {"gui.js": "js", "gui.js_reset": "js_reset"}
+    await mgr.call(mount, "js", {"code": "1"})
+    mount.last_used_at = time.monotonic() - 301
+    async with mount.lock:
+        task = asyncio.create_task(mgr._watch(mount, session))
+        await asyncio.sleep(0.04)
+        assert session.call_tool.await_count == 1
+        assert not (await mgr.release())["ok"]
+    try:
+        await asyncio.sleep(0.08)
+        assert session.call_tool.await_count == 2
+        session.call_tool.assert_awaited_with("js_reset", {})
+        assert mgr.statuses()[0]["sessionState"] == "released"
+    finally:
+        mount.dead.set()
+        await asyncio.wait_for(task, timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_failed_reset_keeps_dirty_and_manual_release_retries():
+    cfg = Config(
+        mounts={"gui": MountConfig(command="lcu", resetTool="js_reset", idleResetSeconds=300)}
+    )
+    mgr = MountManager(cfg)
+    mount = mgr._mounts["gui"]
+    mount.status = "connected"
+    session = MagicMock()
+    session.call_tool = AsyncMock(
+        side_effect=[
+            types.CallToolResult(content=[]),
+            types.CallToolResult(content=[], is_error=True),
+            types.CallToolResult(content=[]),
+        ]
+    )
+    mount.session = session
+    mount.all_tool_map = {"gui.js": "js", "gui.js_reset": "js_reset"}
+    await mgr.call(mount, "js", {"code": "1"})
+    assert not (await mgr.release())["ok"]
+    assert mount.dirty
+    assert (await mgr.release())["ok"]
+    assert not mount.dirty
+
+
+@pytest.mark.asyncio
+async def test_cancelled_gui_call_stays_dirty():
+    cfg = Config(
+        mounts={"gui": MountConfig(command="lcu", resetTool="js_reset", idleResetSeconds=300)}
+    )
+    mgr = MountManager(cfg)
+    mount = mgr._mounts["gui"]
+    session = MagicMock()
+    session.call_tool = AsyncMock(side_effect=asyncio.CancelledError)
+    mount.session = session
+    with pytest.raises(asyncio.CancelledError):
+        await mgr.call(mount, "js", {"code": "1"})
+    assert mount.dirty
+    assert mount.last_used_at is not None
+
+
+@pytest.mark.asyncio
+async def test_console_release_routes_exact_node():
+    from device_gateway.console.routes import handle_console_action
+
+    local = MagicMock()
+    local.release = AsyncMock(return_value={"ok": True})
+    registry = MagicMock()
+    registry.control_remote_task = AsyncMock(return_value={"ok": True})
+    for node in ("macmini", "macbook"):
+        ok, err = await handle_console_action(
+            action="release_gui",
+            form={"node_name": node, "session_revision": "nonce"},
+            db=MagicMock(),
+            job_manager=MagicMock(),
+            workflow_manager=MagicMock(),
+            mounts=local,
+            node_registry=registry,
+            hub_self_name="macmini",
+        )
+        assert ok and not err
+    local.release.assert_awaited_once_with("gui", expected_revision="nonce")
+    registry.control_remote_task.assert_awaited_once_with(
+        "macbook", "release_gui", "nonce", timeout=125.0
+    )
+
+
+@pytest.mark.asyncio
+async def test_inflight_call_status_and_release():
+    cfg = Config(
+        mounts={"gui": MountConfig(command="lcu", resetTool="js_reset", idleResetSeconds=300)}
+    )
+    mgr = MountManager(cfg)
+    mount = mgr._mounts["gui"]
+    mount.status = "connected"
+    mount.all_tool_map = {"gui.js": "js", "gui.js_reset": "js_reset"}
+    entered = asyncio.Event()
+    exit_call = asyncio.Event()
+
+    async def call(name, args):
+        entered.set()
+        await exit_call.wait()
+        return types.CallToolResult(content=[])
+
+    session = MagicMock()
+    session.call_tool = AsyncMock(side_effect=call)
+    mount.session = session
+    task = asyncio.create_task(mgr.call(mount, "js", {"code": "1"}))
+    await entered.wait()
+    try:
+        assert mgr.statuses()[0]["sessionState"] == "busy"
+        assert mgr.statuses()[0]["releaseInSeconds"] is None
+        assert not (await mgr.release())["ok"]
+    finally:
+        exit_call.set()
+        await task
+    assert mgr.statuses()[0]["sessionState"] == "idle"
+
+
+@pytest.mark.asyncio
+async def test_gui_task_handle_prevents_stale_or_cross_task_reset():
+    import json
+
+    cfg = Config(
+        mounts={"gui": MountConfig(command="lcu", resetTool="js_reset", idleResetSeconds=30)}
+    )
+    mgr = MountManager(cfg)
+    mount = mgr._mounts["gui"]
+    session = MagicMock()
+    session.list_tools = AsyncMock(
+        return_value=SimpleNamespace(
+            tools=[
+                types.Tool(
+                    name="js",
+                    input_schema={
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": False,
+                    },
+                ),
+                types.Tool(
+                    name="js_reset",
+                    input_schema={
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": False,
+                    },
+                ),
+            ]
+        )
+    )
+    session.call_tool = AsyncMock(return_value=types.CallToolResult(content=[]))
+    mount.session = session
+    mount.status = "connected"
+    await mgr._sync_tools(mount, session)
+    assert "gui_session_id" in mgr.inspect_tools(tool_name="gui.js")["input_schema"]["properties"]
+    first = await mgr.call_tool("gui.session_begin", {})
+    a = json.loads(first.content[0].text)["gui_session_id"]
+    assert (await mgr.call_tool("gui.session_begin", {})).is_error
+    assert (await mgr.call_tool("gui.js", {"code": "1"})).is_error
+    assert (await mgr.call_tool("gui.js_reset", {})).is_error
+    assert not (await mgr.call_tool("gui.js", {"code": "1", "gui_session_id": a})).is_error
+    session.call_tool.assert_awaited_with("js", {"code": "1"})
+    assert not (await mgr.call_tool("gui.js_reset", {"gui_session_id": a})).is_error
+    second = await mgr.call_any("gui.session_begin")
+    b = json.loads(second.content[0].text)["gui_session_id"]
+    assert a != b
+    assert (await mgr.call_any("gui.js_reset", {"gui_session_id": a})).is_error
+    assert mount.gui_session_id == b
+    assert not (await mgr.call_tool("gui.js", {"code": "2", "gui_session_id": b})).is_error
+    mount.last_used_at = time.monotonic() - 301
+    assert (await mgr.call_tool("gui.js", {"code": "must not run", "gui_session_id": b})).is_error
+    session.call_tool.assert_awaited_with("js_reset", {})
+    assert mount.gui_session_id is None
+
+
+def test_gui_session_handle_not_in_audit_args():
+    from device_gateway.server import summarize_args
+
+    args = {"gui_session_id": "example-secret", "code": "1"}
+    assert "example-secret" not in str(summarize_args("gui.js", args, False))
+    assert "example-secret" not in str(
+        summarize_args("mount.call", {"tool": "gui.js", "arguments": args}, False)
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancelled_request_keeps_gui_busy_until_downstream_returns():
+    cfg = Config(mounts={"gui": MountConfig(command="lcu", resetTool="js_reset")})
+    mgr = MountManager(cfg)
+    mount = mgr._mounts["gui"]
+    mount.status = "connected"
+    mount.all_tool_map = {"gui.js": "js", "gui.js_reset": "js_reset"}
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def downstream(name, args):
+        if name == "js":
+            started.set()
+            await finish.wait()
+        return types.CallToolResult(content=[])
+
+    session = MagicMock()
+    session.call_tool = AsyncMock(side_effect=downstream)
+    mount.session = session
+    call = asyncio.create_task(mgr.call(mount, "js", {"code": "a"}))
+    await started.wait()
+    assert (await mgr.call(mount, "js", {"code": "must not run"})).is_error
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert mount.lock.locked()
+    assert not (await mgr.release())["ok"]
+    finish.set()
+    await asyncio.gather(*list(mgr._gui_calls), return_exceptions=True)
+    assert (await mgr.release())["ok"]
+    assert [c.args[0] for c in session.call_tool.await_args_list] == ["js", "js_reset"]
+
+
+@pytest.mark.asyncio
+async def test_stale_console_revision_and_application_reset_failure():
+    cfg = Config(mounts={"gui": MountConfig(command="lcu", resetTool="js_reset")})
+    mgr = MountManager(cfg)
+    mount = mgr._mounts["gui"]
+    mount.status = "connected"
+    mount.all_tool_map = {"gui.js": "js", "gui.js_reset": "js_reset"}
+    session = MagicMock()
+    session.call_tool = AsyncMock(return_value=types.CallToolResult(content=[]))
+    mount.session = session
+    await mgr.call(mount, "js", {"code": "a"})
+    rev = mount.revision
+    assert (await mgr.release(expected_revision=rev))["ok"]
+    await mgr.call(mount, "js", {"code": "b"})
+    assert not (await mgr.release(expected_revision=rev))["ok"]
+    session.call_tool.return_value = types.CallToolResult(
+        content=[types.TextContent(type="text", text='{"ok":false,"error":"failed"}')]
+    )
+    assert not (await mgr.release(expected_revision=mount.revision))["ok"]
+    assert mount.dirty
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_pre_reset_does_not_dispatch_js():
+    cfg = Config(
+        mounts={"gui": MountConfig(command="lcu", resetTool="js_reset", idleResetSeconds=30)}
+    )
+    mgr = MountManager(cfg)
+    mount = mgr._mounts["gui"]
+    mount.all_tool_map = {"gui.js": "js", "gui.js_reset": "js_reset"}
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def downstream(name, args):
+        if name == "js_reset":
+            started.set()
+            await finish.wait()
+        return types.CallToolResult(content=[])
+
+    session = MagicMock()
+    session.call_tool = AsyncMock(side_effect=downstream)
+    mount.session = session
+    mount.dirty = True
+    mount.last_used_at = time.monotonic() - 31
+    call = asyncio.create_task(mgr.call(mount, "js", {"code": "must not run"}))
+    await started.wait()
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    finish.set()
+    await asyncio.gather(*list(mgr._gui_calls), return_exceptions=True)
+    assert [c.args[0] for c in session.call_tool.await_args_list] == ["js_reset"]
+
+
+@pytest.mark.asyncio
+async def test_custom_mount_reset_preserves_arguments():
+    cfg = Config(mounts={"custom": MountConfig(command="fake", resetTool="reset")})
+    mgr = MountManager(cfg)
+    mount = mgr._mounts["custom"]
+    session = MagicMock()
+    session.call_tool = AsyncMock(return_value=types.CallToolResult(content=[]))
+    mount.session = session
+    await mgr.call(mount, "reset", {"target": "fixture"})
+    session.call_tool.assert_awaited_once_with("reset", {"target": "fixture"})

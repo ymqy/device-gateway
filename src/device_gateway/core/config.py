@@ -207,8 +207,9 @@ DEFAULT_RULES_FILES: tuple[str, ...] = ("~/.agents/AGENTS.md",)
 DEFAULT_GUI_TOOLS: tuple[str, ...] = ("js", "js_reset")
 DEFAULT_GUI_COMMAND = "~/.local/share/lcu/current/bin/lcu"
 DEFAULT_GUI_DESCRIPTION_NOTE = (
-    "Shared persistent REPL across chats: auto-resets after 5 min idle; "
-    "call gui.js_reset first if starting a fresh task immediately or hitting stale bindings."
+    "Shared persistent REPL per device: configurable idle reset; "
+    "use gui.session_begin, then pass its gui_session_id and reset at task end. "
+    "Legacy clients may omit the handle only when unowned."
 )
 _CFG = ConfigDict(extra="forbid", strict=True, populate_by_name=True)
 
@@ -237,6 +238,7 @@ class MountConfig(BaseModel):
     destructiveTools: list[str] = Field(default_factory=list)
     resetTool: str = ""
     idleResetSeconds: int = Field(default=0, ge=0, le=86400)
+    taskIdleResetSeconds: int = Field(default=300, ge=0, le=86400)
     descriptionNote: str = ""
     enabled: bool = True
     disclaim: bool = True
@@ -437,7 +439,8 @@ def default_init_config(path_secret: str) -> dict[str, Any]:
                 "args": ["mcp"],
                 "tools": list(DEFAULT_GUI_TOOLS),
                 "resetTool": "js_reset",
-                "idleResetSeconds": 300,
+                "idleResetSeconds": 30,
+                "taskIdleResetSeconds": 300,
                 "descriptionNote": DEFAULT_GUI_DESCRIPTION_NOTE,
                 "enabled": Path(os.path.expanduser(DEFAULT_GUI_COMMAND)).is_file(),
             }

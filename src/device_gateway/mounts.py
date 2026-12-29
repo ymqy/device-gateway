@@ -86,7 +86,9 @@ if __name__ == "__main__":
     exec_disclaimed(sys.argv[1:])
 
 import asyncio  # noqa: E402
+import json  # noqa: E402
 import logging  # noqa: E402
+import secrets  # noqa: E402
 import time  # noqa: E402
 from collections.abc import Awaitable, Callable  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
@@ -140,6 +142,10 @@ class _Mount:
     initial_done: asyncio.Event = field(default_factory=asyncio.Event)
     dirty: bool = False
     last_used_at: float | None = None
+    last_activity_at: float | None = None
+    active_call: bool = False
+    gui_session_id: str | None = None
+    revision: str = field(default_factory=lambda: secrets.token_hex(16))
 
 
 class MountManager:
@@ -156,6 +162,7 @@ class MountManager:
         }
         self._on_tools_changed: Callable[[], Awaitable[None]] | None = None
         self._tasks: list[asyncio.Task[Any]] = []
+        self._gui_calls: set[asyncio.Task[Any]] = set()
         self._stopping = False
         self._warmed_up = False
 
@@ -177,6 +184,11 @@ class MountManager:
 
     async def stop(self) -> None:
         self._stopping = True
+        for t in self._gui_calls:
+            t.cancel()
+        for t in list(self._gui_calls):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
         for m in self._mounts.values():
             m.dead.set()
             m.initial_done.set()
@@ -231,6 +243,9 @@ class MountManager:
                     mount.dead.clear()
                     mount.dirty = False
                     mount.last_used_at = None
+                    mount.last_activity_at = None
+                    mount.gui_session_id = None
+                    mount.revision = secrets.token_hex(16)
                     mount.ever_connected = True
                     mount.status = STATUS_CONNECTED
                     mount.last_error = None
@@ -253,20 +268,136 @@ class MountManager:
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, BACKOFF_MAX)
 
+    @staticmethod
+    def _idle_seconds(mount: _Mount) -> int:
+        return (
+            mount.cfg.taskIdleResetSeconds if mount.gui_session_id else mount.cfg.idleResetSeconds
+        )
+
+    def _idle_due(self, mount: _Mount) -> bool:
+        reset = mount.cfg.resetTool.strip()
+        return bool(
+            reset
+            and self._idle_seconds(mount) > 0
+            and (mount.dirty or mount.gui_session_id is not None)
+            and mount.last_used_at is not None
+            and time.monotonic() - mount.last_used_at >= self._idle_seconds(mount)
+            and reset in mount.all_tool_map.values()
+        )
+
+    @staticmethod
+    def _reset_completed(mount: _Mount) -> None:
+        mount.dirty = False
+        mount.last_used_at = None
+        mount.gui_session_id = None
+        mount.revision = secrets.token_hex(16)
+
+    async def _reset_locked(
+        self, mount: _Mount, session: ClientSession, arguments: dict[str, Any] | None = None
+    ) -> types.CallToolResult:
+        was_active = mount.active_call
+        mount.active_call = True
+        try:
+            result = await asyncio.wait_for(
+                session.call_tool(mount.cfg.resetTool.strip(), arguments or {}), timeout=120.0
+            )
+        finally:
+            mount.active_call = was_active
+        if not result.is_error:
+            payloads = [result.structured_content]
+            for block in result.content:
+                if isinstance(block, types.TextContent) and block.text.lstrip().startswith("{"):
+                    with contextlib.suppress(ValueError):
+                        payloads.append(json.loads(block.text))
+            if any(isinstance(p, dict) and p.get("ok") is False for p in payloads):
+                return result.model_copy(update={"is_error": True})
+            self._reset_completed(mount)
+        return result
+
+    async def _settle_gui(
+        self, coro: Awaitable[Any], started: asyncio.Event, abandoned: asyncio.Event
+    ) -> Any:
+        # Caller disconnect/cancel is not a downstream completion acknowledgement.
+        # Keep the operation and its lock alive independently until the upstream reply.
+        task = asyncio.create_task(coro)
+        self._gui_calls.add(task)
+
+        def finished(done: asyncio.Task[Any]) -> None:
+            self._gui_calls.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(finished)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            abandoned.set()
+            if not started.is_set():
+                task.cancel()
+            raise
+
+    async def release(
+        self, prefix: str = "gui", *, expected_revision: str | None = None
+    ) -> dict[str, Any]:
+        started = asyncio.Event()
+        return await self._settle_gui(
+            self._release(prefix, expected_revision, started), started, asyncio.Event()
+        )
+
+    async def _release(
+        self, prefix: str, expected_revision: str | None, started: asyncio.Event
+    ) -> dict[str, Any]:
+        """Release an idle mounted session without interrupting an in-flight call."""
+        mount = self._mounts.get(prefix)
+        if mount is None or mount.session is None or mount.dead.is_set():
+            return {"ok": False, "error": f"mount {prefix} unavailable"}
+        if mount.lock.locked():
+            return {"ok": False, "error": f"mount {prefix} busy; retry after the call"}
+        async with mount.lock:
+            started.set()
+            session = mount.session
+            if session is None or mount.dead.is_set():
+                return {"ok": False, "error": f"mount {prefix} unavailable"}
+            if expected_revision is not None and expected_revision != mount.revision:
+                return {"ok": False, "error": "GUI session changed; refresh and retry"}
+            if mount.cfg.resetTool.strip() not in mount.all_tool_map.values():
+                return {"ok": False, "error": f"mount {prefix} has no reset tool"}
+            try:
+                result = await self._reset_locked(mount, session)
+            except Exception as exc:
+                mount.dead.set()
+                return {"ok": False, "error": f"reset failed: {type(exc).__name__}"}
+            return {
+                "ok": not bool(result.is_error),
+                **({"error": "reset tool reported an error"} if result.is_error else {}),
+            }
+
     async def _watch(self, mount: _Mount, session: ClientSession) -> None:
+        ping_supported = True
         while not self._stopping and not mount.dead.is_set():
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(mount.dead.wait(), timeout=WATCH_INTERVAL)
             if self._stopping or mount.dead.is_set() or mount.lock.locked():
                 continue
             try:
-                await asyncio.wait_for(session.send_ping(), timeout=PING_TIMEOUT)
+                async with mount.lock:
+                    if self._idle_due(mount):
+                        log.info("mount %s idle; releasing session", mount.prefix)
+                        result = await self._reset_locked(mount, session)
+                        if result.is_error:
+                            log.warning("mount %s idle reset failed", mount.prefix)
+                            # Do not advertise a released session; retry after the idle interval.
+                            mount.last_used_at = time.monotonic()
+                            mount.last_activity_at = time.time()
+                    if ping_supported:
+                        try:
+                            await asyncio.wait_for(session.send_ping(), timeout=PING_TIMEOUT)
+                        except MCPError as exc:
+                            if exc.error.code != ERR_METHOD_NOT_FOUND:
+                                raise
+                            ping_supported = False
             except asyncio.CancelledError:
                 raise
-            except MCPError as exc:
-                if exc.error.code == ERR_METHOD_NOT_FOUND:
-                    await mount.dead.wait()
-                return
             except Exception:
                 return
 
@@ -299,11 +430,23 @@ class MountManager:
             gw_name = f"{mount.prefix}.{t.name}"
             base_desc = f"[mounted from {mount.prefix}]\n{t.description or ''}".strip()
             desc = f"{base_desc}\n\n[gateway note] {note}" if note else base_desc
+            schema = sanitize_tool_parameters(dict(t.input_schema or {"type": "object"}))
+            if mount.prefix == "gui" and t.name in ("js", mount.cfg.resetTool):
+                schema["properties"] = {
+                    **schema.get("properties", {}),
+                    "gui_session_id": {
+                        "type": "string",
+                        "description": (
+                            "Task handle returned by gui.session_begin. "
+                            "Required while a task owns the GUI."
+                        ),
+                    },
+                }
             wrapped = types.Tool(
                 name=gw_name,
                 title=t.title,
                 description=desc,
-                input_schema=sanitize_tool_parameters(dict(t.input_schema or {"type": "object"})),
+                input_schema=schema,
                 output_schema=dict(t.output_schema) if t.output_schema is not None else None,
                 annotations=self._effective_annotations(mount, t.name, t.annotations),
                 icons=getattr(t, "icons", None),
@@ -313,6 +456,27 @@ class MountManager:
             if allowed is None or t.name in allowed:
                 pinned.append(wrapped)
                 pinned_map[gw_name] = t.name
+        if (
+            mount.prefix == "gui"
+            and "gui.js" in pinned_map
+            and mount.cfg.resetTool in pinned_map.values()
+        ):
+            begin = types.Tool(
+                name="gui.session_begin",
+                description=(
+                    "Acquire an exclusive, temporary GUI task handle. Pass gui_session_id to every "
+                    "gui.js and gui.js_reset call; reset once when the complete GUI task ends. "
+                    "If busy, wait or ask the owner to release; never reset another task."
+                ),
+                input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+                annotations=types.ToolAnnotations(
+                    read_only_hint=False, destructive_hint=False, open_world_hint=False
+                ),
+            )
+            pinned.append(begin)
+            all_tools.append(begin)
+            pinned_map[begin.name] = "__session_begin__"
+            all_map[begin.name] = "__session_begin__"
         mount.tools = pinned
         mount.tool_map = pinned_map
         mount.all_tools = all_tools
@@ -408,32 +572,83 @@ class MountManager:
     async def call(
         self, mount: _Mount, original: str, arguments: dict[str, Any]
     ) -> types.CallToolResult:
+        if mount.prefix == "gui":
+            if mount.lock.locked():
+                return json_tool_result(
+                    {"ok": False, "error": "GUI busy; retry from fresh state"}, is_error=True
+                )
+            started, abandoned = asyncio.Event(), asyncio.Event()
+            return await self._settle_gui(
+                self._call(mount, original, arguments, started, abandoned), started, abandoned
+            )
+        return await self._call(mount, original, arguments)
+
+    async def _call(
+        self,
+        mount: _Mount,
+        original: str,
+        arguments: dict[str, Any],
+        started: asyncio.Event | None = None,
+        abandoned: asyncio.Event | None = None,
+    ) -> types.CallToolResult:
         async with mount.lock:
-            if (session := mount.session) is None:
+            if started is not None:
+                started.set()
+            if (session := mount.session) is None or mount.dead.is_set():
                 return self._unavailable(mount)
+            mount.active_call = True
             try:
                 reset_tool = mount.cfg.resetTool.strip()
-                idle_s = mount.cfg.idleResetSeconds
-                if (
-                    reset_tool
-                    and idle_s > 0
-                    and original != reset_tool
-                    and mount.dirty
-                    and mount.last_used_at is not None
-                    and (time.monotonic() - mount.last_used_at) >= idle_s
-                    and reset_tool in mount.all_tool_map.values()
-                ):
-                    log.info("mount %s idle >= %ss; running %s", mount.prefix, idle_s, reset_tool)
-                    await session.call_tool(reset_tool, {})
-                    mount.dirty = False
-                result = await session.call_tool(original, arguments)
-                if reset_tool and original == reset_tool:
-                    mount.dirty = False
-                    mount.last_used_at = None
-                else:
-                    mount.dirty = True
+                is_gui = mount.prefix == "gui"
+                begin = is_gui and original == "__session_begin__"
+                arguments = dict(arguments) if is_gui else arguments
+                ident = arguments.pop("gui_session_id", None) if is_gui else None
+                if is_gui and not begin and ident != mount.gui_session_id:
+                    error = (
+                        "GUI session owned by another task"
+                        if mount.gui_session_id
+                        else "GUI session expired; acquire a new handle"
+                    )
+                    return json_tool_result({"ok": False, "error": error}, is_error=True)
+                if original != reset_tool and self._idle_due(mount):
+                    result = await self._reset_locked(mount, session)
+                    if result.is_error:
+                        return result
+                    if ident is not None:
+                        return json_tool_result(
+                            {"ok": False, "error": "GUI session expired; acquire a new handle"},
+                            is_error=True,
+                        )
+                if abandoned is not None and abandoned.is_set():
+                    return json_tool_result(
+                        {"ok": False, "error": "request cancelled"}, is_error=True
+                    )
+                if begin:
+                    if mount.gui_session_id or mount.dirty:
+                        return json_tool_result(
+                            {"ok": False, "error": "GUI session busy"}, is_error=True
+                        )
+                    mount.gui_session_id = secrets.token_urlsafe(24)
+                    mount.revision = secrets.token_hex(16)
                     mount.last_used_at = time.monotonic()
-                return result
+                    mount.last_activity_at = time.time()
+                    return json_tool_result({"ok": True, "gui_session_id": mount.gui_session_id})
+                if reset_tool and original == reset_tool:
+                    return await self._reset_locked(mount, session, arguments)
+                # Mark dirty before dispatch: an interrupted call can still have side effects.
+                mount.dirty = True
+                mount.revision = secrets.token_hex(16)
+                try:
+                    if mount.prefix == "gui":
+                        # Hard transport watchdog, longer than a legitimate tool/approval pause.
+                        # The client may time out sooner, but the lock stays held until this reply.
+                        return await asyncio.wait_for(
+                            session.call_tool(original, arguments), timeout=600.0
+                        )
+                    return await session.call_tool(original, arguments)
+                finally:
+                    mount.last_used_at = time.monotonic()
+                    mount.last_activity_at = time.time()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -443,6 +658,8 @@ class MountManager:
                     mount.status = STATUS_RESTARTING
                 log.warning("mount %s call %s failed: %s", mount.prefix, original, mount.last_error)
                 return self._unavailable(mount)
+            finally:
+                mount.active_call = False
 
     def _unavailable(self, mount: _Mount) -> types.CallToolResult:
         if mount.status == STATUS_DISABLED:
@@ -457,15 +674,45 @@ class MountManager:
         return json_tool_result({"ok": False, "error": err, "hint": hint}, is_error=True)
 
     def statuses(self) -> list[dict[str, Any]]:
-        return [
-            {
-                "name": m.prefix,
-                "status": m.status,
-                "toolCount": m.tool_count,
-                "totalToolCount": len(m.all_tools),
-            }
-            for m in self._mounts.values()
-        ]
+        result = []
+        for m in self._mounts.values():
+            occupied = m.dirty or m.gui_session_id is not None
+            idle_seconds = self._idle_seconds(m)
+            available = m.status == STATUS_CONNECTED and not m.dead.is_set() and m.session
+            state = (
+                "unavailable"
+                if not available
+                else "busy"
+                if m.active_call
+                else "idle"
+                if occupied
+                else "released"
+            )
+            remaining = (
+                max(0, round(idle_seconds - (time.monotonic() - m.last_used_at)))
+                if state == "idle" and m.last_used_at is not None and idle_seconds > 0
+                else None
+            )
+            result.append(
+                {
+                    "name": m.prefix,
+                    "status": m.status,
+                    "toolCount": m.tool_count,
+                    "totalToolCount": len(m.all_tools),
+                    "sessionState": state,
+                    "taskOwned": m.gui_session_id is not None,
+                    "sessionRevision": m.revision,
+                    "lastActivityAt": m.last_activity_at,
+                    "idleResetSeconds": idle_seconds,
+                    "releaseInSeconds": remaining,
+                    "releaseAt": (
+                        m.last_activity_at + idle_seconds
+                        if remaining is not None and m.last_activity_at is not None
+                        else None
+                    ),
+                }
+            )
+        return result
 
 
 # --- MCP Tool Registration (mount.tools / mount.call) ------------------------------

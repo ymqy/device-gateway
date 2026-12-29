@@ -80,7 +80,7 @@ def test_full_file(dg_home):
     assert init_gui["args"] == ["mcp"]
     assert init_gui["tools"] == ["js", "js_reset"]
     assert init_gui["resetTool"] == "js_reset"
-    assert init_gui["idleResetSeconds"] == 300
+    assert init_gui["idleResetSeconds"] == 30
     extra = cfg.mounts["extra"]
     assert extra.command == "some-mcp" and extra.args == ["serve", "--x"]
     assert extra.env == {"K": "V"} and extra.tools == ["t1", "t2"] and extra.enabled is False

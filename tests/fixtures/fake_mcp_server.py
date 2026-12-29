@@ -50,6 +50,16 @@ def main() -> None:
         os._exit(7)
         return "unreachable"
 
+    if os.environ.get("FAKE_GUI") == "1":
+
+        @server.tool()
+        def js(code: str) -> str:
+            return json.dumps({"ok": True, "code": code})
+
+        @server.tool()
+        def js_reset() -> str:
+            return json.dumps({"ok": True, "reset": True})
+
     server.run()  # stdio transport
 
 

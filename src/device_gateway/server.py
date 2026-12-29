@@ -90,8 +90,12 @@ _INSTRUCTIONS = (
     "are pinned shortcuts for mounted MCP servers sharing one persistent backend — use "
     "`mount.tools` and `mount.call` to inspect and call ANY mounted tool beyond the pinned "
     "shortcuts. For GUI control (`gui.js` / `gui.js_reset` via LCU): the gateway auto-resets the "
-    "shared `cua_repl` JS state after 5 min idle; call `gui.js_reset` first when starting a fresh "
-    "task immediately or encountering stale bindings, then run a single bootstrap expression "
+    "shared CUA JS state after configurable idle time. Use gui.session_begin to acquire the device "
+    "for a complete GUI task, pass its gui_session_id with every gui.js call, and pass the same "
+    "handle to gui.js_reset immediately after completion or cancellation. A competing task must "
+    "not reset or reuse the session. If the handle expired, acquire a fresh one and reinitialize. "
+    "Legacy clients without a handle may use an unowned session only. In a fresh session, run a "
+    "single bootstrap expression "
     '(`await cua.getState()` or `let app = await cua.getApp("...")`) to load the API '
     "documentation. If LCU reports that an app requires approval (`lcu apps allow <App>`), inform "
     "the user (requires Touch ID on the Mac) instead of retrying in a loop. For screenshot links "
@@ -135,7 +139,11 @@ def _get(obj: Any, *keys: str) -> Any:
 def summarize_args(tool: str, args: dict[str, Any], shell_full: bool) -> dict[str, Any]:
     summary: dict[str, Any] = {}
     for k, v in args.items():
-        if tool == "shell.exec" and k == "cmd":
+        if k == "gui_session_id":
+            summary[k] = "<redacted>"
+        elif tool == "mount.call" and k == "arguments" and isinstance(v, dict):
+            summary[k] = summarize_args(str(args.get("tool") or ""), v, shell_full)
+        elif tool == "shell.exec" and k == "cmd":
             summary[k] = (
                 redact_command_secrets(str(v), max_chars=2000)
                 if shell_full

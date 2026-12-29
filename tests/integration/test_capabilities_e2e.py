@@ -213,10 +213,10 @@ async def test_builtin_shell_job_and_tool_count_e2e(dg_home: Path, tmp_path: Pat
         async with mcp_session(gw) as session:
             tools = (await session.list_tools()).tools
             names = {t.name for t in tools}
-            # 21 native (+ 2 pinned LCU gui.* = 23 when mounted)
+            # 21 native (+ 3 GUI tools = 24 when mounted)
             native = [t for t in tools if not t.name.startswith("gui.")]
             assert len(native) == 21, len(native)
-            assert len(tools) in (21, 23), len(tools)
+            assert len(tools) in (21, 23, 24), len(tools)
             assert {"shell.exec", "job.start", "fs.undo", "mount.tools", "mount.call"} <= names
             for t in native:
                 dumped = json.dumps(t.input_schema)
@@ -246,3 +246,48 @@ async def test_builtin_shell_job_and_tool_count_e2e(dg_home: Path, tmp_path: Pat
             native_after = [t for t in tools_after if not t.name.startswith("gui.")]
             assert len(native_after) == 21
             assert len(tools_after) == len(tools)
+
+
+@pytest.mark.asyncio
+async def test_gui_task_lifecycle_over_stateless_http(dg_home: Path):
+    cfg = {
+        "mounts": {
+            "gui": {
+                "command": sys.executable,
+                "args": [str(FAKE_MCP_SERVER)],
+                "env": {"FAKE_GUI": "1"},
+                "tools": ["js", "js_reset"],
+                "resetTool": "js_reset",
+                "idleResetSeconds": 2,
+                "taskIdleResetSeconds": 2,
+            }
+        }
+    }
+    with running_gateway(dg_home, env_extra={"DG_AUTH": "disable"}, config_extra=cfg) as gw:
+        async with mcp_session(gw) as first, mcp_session(gw) as second:
+            await wait_mount(first, "gui", "connected")
+            a = (await call_tool_json(first, "gui.session_begin", {}))["gui_session_id"]
+            assert (await second.call_tool("gui.js_reset", {})).is_error
+            assert (await call_tool_json(first, "gui.js", {"code": "test", "gui_session_id": a}))[
+                "code"
+            ] == "test"
+            assert (await call_tool_json(first, "gui.js_reset", {"gui_session_id": a}))["reset"]
+            b = (await call_tool_json(second, "gui.session_begin", {}))["gui_session_id"]
+            assert b != a
+            assert (await first.call_tool("gui.js_reset", {"gui_session_id": a})).is_error
+            assert (await call_tool_json(second, "gui.js", {"code": "next", "gui_session_id": b}))[
+                "code"
+            ] == "next"
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                info = await call_tool_json(second, "device.info", {})
+                if info["mounts"][0]["sessionState"] == "released":
+                    break
+                await asyncio.sleep(0.1)
+            else:
+                pytest.fail("idle session did not release")
+            assert (
+                await first.call_tool("gui.js", {"gui_session_id": b, "code": "stale"})
+            ).is_error
+            assert (await call_tool_json(first, "gui.js", {"code": "legacy"}))["code"] == "legacy"
+            assert (await call_tool_json(first, "gui.js_reset", {}))["reset"]
