@@ -972,3 +972,17 @@ def test_fleet_gui_release_status_and_target():
     assert "name='node_name' value='macbook'" in html
     snap["fleet_nodes"][0]["mount_details"][0]["sessionState"] = "busy"
     assert "value='release_gui'" not in _render_fleet_page(snap, "2026-12-02", "zh")
+
+
+def test_operation_history_defaults_to_descending_with_original_numbers():
+    entries = [
+        {"ts": f"2026-12-02T14:00:0{i}+08:00", "tool": "gui.js",
+         "args": {"code": f"step-{i}"}, "ok": True, "duration_ms": 10}
+        for i in (3, 2, 1)
+    ]
+    snap = _sample_snapshot(entries)
+    snap["jobs"] = []
+    html = render_audit_dashboard(snap, day="2026-12-02", show_logout=False)
+    assert "data-tl-order='1' data-order='desc'" in html
+    assert html.index("class='tl-num'>#3") < html.index("class='tl-num'>#2")
+    assert html.index("class='tl-num'>#2") < html.index("class='tl-num'>#1")

@@ -194,6 +194,7 @@ _STRINGS: dict[str, tuple[str, str]] = {
     "spot_latest": ("最新一步操作", "Latest operation"),
     "hist_ops": ("历史操作轨迹", "Operation History"),
     "order_asc": ("正序 #1 → #N", "Order: #1 → #N"),
+    "order_desc": ("倒序 #N → #1", "Order: #N → #1"),
 }
 
 _STATE_ZH: dict[str, str] = {
@@ -1678,7 +1679,7 @@ def _render_session_detail(
                 job_sid_map=job_sid_map,
                 restored_snapshots=restored_snapshots,
             )
-            for i, item in enumerate(steps, start=1)
+            for i, item in reversed(list(enumerate(steps, start=1)))
         )
         fail_btn = (
             f"<button type='button' class='btn btn-sm' data-tl-fail='1'>"
@@ -1691,8 +1692,8 @@ def _render_session_detail(
             f"<h3>{_esc(t(lang, 'hist_ops'))} ({len(steps)})</h3>"
             "<div class='actions'>"
             f"{fail_btn}"
-            "<button type='button' class='btn btn-sm' data-tl-order='1' data-order='asc'>"
-            f"{_esc(t(lang, 'order_asc'))}</button>"
+            "<button type='button' class='btn btn-sm' data-tl-order='1' data-order='desc'>"
+            f"{_esc(t(lang, 'order_desc'))}</button>"
             "<button type='button' class='btn btn-sm' data-tl-fold='1'>"
             f"{_esc(t(lang, 'fold_polls'))}</button>"
             "</div></div>"
@@ -3370,14 +3371,20 @@ def render_audit_dashboard(
             if zh
             else "Gateway is PAUSED: all incoming MCP tool calls are blocked."
         )
-        flash_html += f"<div class='flash flash-bad'><strong>{_esc(msg)}</strong></div>"
+        flash_html += (
+            "<div class='flash flash-bad flash-safety'>"
+            f"<strong>{_esc(msg)}</strong></div>"
+        )
     elif safety_mode == "read_only":
         msg = (
             "网关当前处于「全局只读」保护：所有写文件、终端执行与可写作业均已拦截。"
             if zh
             else "Gateway is in Global Read-Only mode: all mutating tool calls are blocked."
         )
-        flash_html += f"<div class='flash flash-warn'><strong>{_esc(msg)}</strong></div>"
+        flash_html += (
+            "<div class='flash flash-warn flash-safety'>"
+            f"<strong>{_esc(msg)}</strong></div>"
+        )
 
     if flash_ok:
         flash_html += (
