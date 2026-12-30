@@ -783,6 +783,8 @@ def doctor(grant: bool, open_pane: str | None) -> None:
         for prefix, m in cfg.mounts.items():
             if not m.enabled:
                 report("OK", f"mount.{prefix}", "disabled")
+            elif m.is_remote:
+                report("OK", f"mount.{prefix}", f"remote ({m.url.strip()})")
             else:
                 expanded = os.path.expanduser(m.command)
                 cmd = shutil.which(expanded) or (

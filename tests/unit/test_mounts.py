@@ -515,3 +515,136 @@ async def test_custom_mount_reset_preserves_arguments():
     mount.session = session
     await mgr.call(mount, "reset", {"target": "fixture"})
     session.call_tool.assert_awaited_once_with("reset", {"target": "fixture"})
+
+
+def test_remote_mount_config_validation():
+    remote = MountConfig(
+        url="http://100.64.1.186:8765/mcp",
+        headers={"Authorization": "Bearer secret-token"},
+        readOnlyTools=["screenshot"],
+    )
+    assert remote.is_remote is True
+    assert MountConfig(command="lcu", args=["mcp"]).is_remote is False
+
+    with pytest.raises(ValueError, match="either command or url"):
+        MountConfig()
+    with pytest.raises(ValueError, match="both command and url"):
+        MountConfig(command="lcu", url="http://100.64.1.186:8765/mcp")
+    with pytest.raises(ValueError, match="absolute http"):
+        MountConfig(url="ws://100.64.1.186:8765/mcp")
+    with pytest.raises(ValueError, match="args and env"):
+        MountConfig(url="http://100.64.1.186:8765/mcp", args=["--foo"])
+    with pytest.raises(ValueError, match="headers are only valid"):
+        MountConfig(command="lcu", headers={"Authorization": "Bearer x"})
+
+
+@pytest.mark.asyncio
+async def test_remote_http_mount_opens_streamable_http_transport(monkeypatch):
+    import contextlib
+
+    captured: dict[str, object] = {}
+
+    @contextlib.asynccontextmanager
+    async def fake_http_client(headers=None):
+        captured["headers"] = headers
+        yield "fake-client"
+
+    @contextlib.asynccontextmanager
+    async def fake_streamable(url, *, http_client=None):
+        captured["url"] = url
+        captured["http_client"] = http_client
+        yield ("read-stream", "write-stream")
+
+    monkeypatch.setattr("device_gateway.mounts.create_mcp_http_client", fake_http_client)
+    monkeypatch.setattr("device_gateway.mounts.streamable_http_client", fake_streamable)
+
+    cfg = Config(
+        mounts={
+            "android": MountConfig(
+                url="http://100.64.1.186:8765/mcp",
+                headers={"Authorization": "Bearer phone-token"},
+            )
+        }
+    )
+    mgr = MountManager(cfg)
+    mount = mgr._mounts["android"]
+    async with mgr._open_transport(mount) as streams:
+        assert streams == ("read-stream", "write-stream")
+
+    assert captured == {
+        "headers": {"Authorization": "Bearer phone-token"},
+        "url": "http://100.64.1.186:8765/mcp",
+        "http_client": "fake-client",
+    }
+
+
+async def test_oauth_refresh_auth_rotates_and_persists_tokens(tmp_path, monkeypatch):
+    import json
+
+    import httpx2
+
+    from device_gateway.core.config import MountOAuthConfig
+    from device_gateway.mounts import _OAuthRefreshAuth
+
+    token_file = tmp_path / "oauth" / "android.json"
+    token_file.parent.mkdir(parents=True)
+    token_file.write_text(
+        json.dumps(
+            {
+                "access_token": "old-access",
+                "refresh_token": "old-refresh",
+                "expires_at": 1.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    refresh_calls: list[dict[str, str]] = []
+
+    def refresh_handler(request: httpx2.Request) -> httpx2.Response:
+        assert str(request.url) == "https://phone.example.ts.net/oauth/token"
+        form = dict(p.split("=", 1) for p in request.content.decode().split("&"))
+        refresh_calls.append(form)
+        return httpx2.Response(
+            200,
+            json={
+                "access_token": "new-access",
+                "refresh_token": "new-refresh",
+                "expires_in": 3600,
+            },
+        )
+
+    orig_async_client = httpx2.AsyncClient
+
+    def fake_async_client(**kwargs):
+        kwargs["transport"] = httpx2.MockTransport(refresh_handler)
+        return orig_async_client(**kwargs)
+
+    monkeypatch.setattr("device_gateway.mounts.httpx2.AsyncClient", fake_async_client)
+
+    auth = _OAuthRefreshAuth(
+        MountOAuthConfig(
+            tokenUrl="https://phone.example.ts.net/oauth/token",
+            clientId="cid-1",
+            tokenFile=str(token_file),
+        )
+    )
+
+    seen_auth: list[str] = []
+
+    def mcp_handler(request: httpx2.Request) -> httpx2.Response:
+        seen_auth.append(request.headers.get("Authorization", ""))
+        return httpx2.Response(200, json={"ok": True})
+
+    async with orig_async_client(transport=httpx2.MockTransport(mcp_handler), auth=auth) as client:
+        resp = await client.post("https://phone.example.ts.net/mcp", json={})
+        assert resp.status_code == 200
+
+    assert seen_auth == ["Bearer new-access"]
+    assert refresh_calls == [
+        {"grant_type": "refresh_token", "refresh_token": "old-refresh", "client_id": "cid-1"}
+    ]
+    saved = json.loads(token_file.read_text(encoding="utf-8"))
+    assert saved["access_token"] == "new-access"
+    assert saved["refresh_token"] == "new-refresh"
+    assert saved["expires_at"] > 1.0

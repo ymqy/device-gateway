@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import os
 import platform
 import re
@@ -228,11 +229,30 @@ class JobsConfig(BaseModel):
     maxConcurrent: int = Field(default=2, ge=1, le=16)
 
 
+class MountOAuthConfig(BaseModel):
+    model_config = _CFG
+    tokenUrl: str
+    clientId: str = Field(min_length=1)
+    tokenFile: str = Field(min_length=1)
+
+    @field_validator("tokenUrl")
+    @classmethod
+    def _check_token_url(cls, v: str) -> str:
+        parsed = urlparse(v.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"oauth.tokenUrl must be an absolute http(s) URL, got {v!r}")
+        return v.strip()
+
+
 class MountConfig(BaseModel):
     model_config = _CFG
-    command: str
+    command: str = ""
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
+    url: str = ""
+    headers: dict[str, str] = Field(default_factory=dict)
+    resolveIp: str = ""
+    oauth: MountOAuthConfig | None = None
     tools: list[str] = Field(default_factory=list)
     readOnlyTools: list[str] = Field(default_factory=list)
     destructiveTools: list[str] = Field(default_factory=list)
@@ -243,12 +263,9 @@ class MountConfig(BaseModel):
     enabled: bool = True
     disclaim: bool = True
 
-    @field_validator("command")
-    @classmethod
-    def _check_command(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("command must not be empty")
-        return v
+    @property
+    def is_remote(self) -> bool:
+        return bool(self.url.strip())
 
     @field_validator("tools", "readOnlyTools", "destructiveTools")
     @classmethod
@@ -260,7 +277,35 @@ class MountConfig(BaseModel):
         return v
 
     @model_validator(mode="after")
-    def _check_annotation_overlap(self) -> MountConfig:
+    def _check_mount_config(self) -> MountConfig:
+        has_cmd = bool(self.command.strip())
+        has_url = bool(self.url.strip())
+        if has_cmd and has_url:
+            raise ValueError("mount cannot specify both command and url")
+        if not has_cmd and not has_url:
+            raise ValueError("mount requires either command or url")
+        if has_url:
+            parsed = urlparse(self.url.strip())
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise ValueError(
+                    f"mount url must be an absolute http(s) URL, got {self.url!r}"
+                )
+            if self.args or self.env:
+                raise ValueError("args and env are only valid for stdio command mounts")
+            if self.resolveIp.strip():
+                try:
+                    ipaddress.ip_address(self.resolveIp.strip())
+                except ValueError as exc:
+                    raise ValueError(
+                        f"mount resolveIp must be a valid IP address, got {self.resolveIp!r}"
+                    ) from exc
+        else:
+            if self.headers:
+                raise ValueError("headers are only valid for remote url mounts")
+            if self.resolveIp.strip():
+                raise ValueError("resolveIp is only valid for remote url mounts")
+            if self.oauth is not None:
+                raise ValueError("oauth is only valid for remote url mounts")
         if overlap := sorted(set(self.readOnlyTools) & set(self.destructiveTools)):
             raise ValueError(f"readOnlyTools and destructiveTools overlap: {overlap}")
         if self.idleResetSeconds > 0 and not self.resetTool.strip():

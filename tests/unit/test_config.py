@@ -121,8 +121,21 @@ def test_explicit_public_base_url_wins_over_port():
         ({"agents": {"a": 1}}, "must be a string"),
         ({"mounts": []}, "'mounts' must be an object"),
         ({"mounts": {"gui": []}}, "'mounts.gui' must be an object"),
-        ({"mounts": {"gui": {}}}, "command' is required"),
-        ({"mounts": {"gui": {"command": "  "}}}, "must not be empty"),
+        ({"mounts": {"gui": {}}}, "either command or url"),
+        ({"mounts": {"gui": {"command": "  "}}}, "either command or url"),
+        (
+            {"mounts": {"gui": {"command": "x", "url": "http://100.64.1.1:8765/mcp"}}},
+            "both command and url",
+        ),
+        ({"mounts": {"gui": {"url": "ftp://100.64.1.1:8765/mcp"}}}, "absolute http"),
+        (
+            {"mounts": {"gui": {"command": "x", "headers": {"Authorization": "Bearer x"}}}},
+            "headers are only valid",
+        ),
+        (
+            {"mounts": {"gui": {"url": "http://100.64.1.1:8765/mcp", "args": ["-x"]}}},
+            "args and env",
+        ),
         ({"mounts": {"gui": {"command": 1}}}, "must be a string"),
         ({"mounts": {"gui": {"command": "x", "nope": 1}}}, "unknown mounts.gui keys"),
         ({"mounts": {"gui": {"command": "x", "args": "y"}}}, "must be an array"),

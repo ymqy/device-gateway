@@ -264,7 +264,11 @@ def build_console_snapshot(
         detail = dict(m)
         detail["transport"] = "MCP stdio"
         if mcfg := cfg.mounts.get(str(m["name"])):
-            detail["command"] = f"{mcfg.command} {' '.join(mcfg.args)}".strip()
+            if mcfg.is_remote:
+                detail["transport"] = "MCP Streamable HTTP"
+                detail["command"] = mcfg.url.strip()
+            else:
+                detail["command"] = f"{mcfg.command} {' '.join(mcfg.args)}".strip()
             detail["enabled"] = mcfg.enabled
         mount_details.append(detail)
 

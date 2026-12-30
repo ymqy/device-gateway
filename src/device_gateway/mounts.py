@@ -90,12 +90,19 @@ import json  # noqa: E402
 import logging  # noqa: E402
 import secrets  # noqa: E402
 import time  # noqa: E402
-from collections.abc import Awaitable, Callable  # noqa: E402
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
+from pathlib import Path  # noqa: E402
+from urllib.parse import urlparse  # noqa: E402
 
+import httpx2  # noqa: E402
 import mcp.types as types  # noqa: E402
 from mcp import ClientSession  # noqa: E402
 from mcp.client.stdio import StdioServerParameters, stdio_client  # noqa: E402
+from mcp.client.streamable_http import (  # noqa: E402
+    create_mcp_http_client,
+    streamable_http_client,
+)
 from mcp.shared.exceptions import MCPError  # noqa: E402
 from mcp.types import ToolAnnotations  # noqa: E402
 
@@ -104,7 +111,7 @@ from .core import (  # noqa: E402
     normalize_tool_annotations,
     sanitize_tool_parameters,
 )
-from .core.config import Config, MountConfig  # noqa: E402
+from .core.config import Config, MountConfig, MountOAuthConfig  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -119,6 +126,192 @@ STATUS_CONNECTED = "connected"
 STATUS_RESTARTING = "restarting"
 STATUS_FAILED = "failed"
 STATUS_DISABLED = "disabled"
+
+
+# --- Remote HTTP Transport & OAuth 2.1 Refresh Helpers -----------------------------
+
+OAUTH_REFRESH_SKEW_SECONDS = 60.0
+
+
+class _ResolveTransport(httpx2.AsyncHTTPTransport):
+    """Overrides DNS resolution for specific hosts while preserving Host & TLS SNI."""
+
+    def __init__(self, host_map: dict[str, str], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._host_map = dict(host_map)
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        host = request.url.host
+        if host in self._host_map:
+            orig_host = host
+            new_url = request.url.copy_with(host=self._host_map[host])
+            headers = request.headers.copy()
+            if "host" not in headers:
+                port = request.url.port
+                headers["host"] = f"{orig_host}:{port}" if port else orig_host
+            ext = dict(request.extensions)
+            ext["sni_hostname"] = orig_host
+            request = httpx2.Request(
+                request.method,
+                new_url,
+                headers=headers,
+                stream=request.stream,
+                extensions=ext,
+            )
+        return await super().handle_async_request(request)
+
+
+class _OAuthRefreshAuth(httpx2.Auth):
+    """Bearer auth backed by a JSON token file with automatic OAuth 2.1 refresh."""
+
+    def __init__(self, cfg: MountOAuthConfig, host_map: dict[str, str] | None = None) -> None:
+        self._token_url = cfg.tokenUrl
+        self._client_id = cfg.clientId
+        self._token_file = Path(cfg.tokenFile).expanduser()
+        self._host_map = dict(host_map or {})
+        self._lock = asyncio.Lock()
+        self._access_token = ""
+        self._refresh_token = ""
+        self._expires_at = 0.0
+        self._load_tokens()
+
+    def _load_tokens(self) -> None:
+        if not self._token_file.is_file():
+            return
+        try:
+            data = json.loads(self._token_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log.warning("failed to read oauth token file %s: %s", self._token_file, exc)
+            return
+        if isinstance(data, dict):
+            self._access_token = str(data.get("access_token") or "")
+            self._refresh_token = str(data.get("refresh_token") or "")
+            raw_exp = data.get("expires_at")
+            self._expires_at = float(raw_exp) if isinstance(raw_exp, (int, float)) else 0.0
+
+    def _save_tokens(self) -> None:
+        self._token_file.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            self._token_file.parent.chmod(0o700)
+        payload = {
+            "access_token": self._access_token,
+            "refresh_token": self._refresh_token,
+            "expires_at": self._expires_at,
+            "client_id": self._client_id,
+            "token_url": self._token_url,
+        }
+        tmp = self._token_file.with_suffix(f"{self._token_file.suffix}.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        with contextlib.suppress(OSError):
+            tmp.chmod(0o600)
+        os.replace(tmp, self._token_file)
+
+    def _needs_refresh(self) -> bool:
+        if not self._access_token:
+            return True
+        return bool(
+            self._expires_at and time.time() >= self._expires_at - OAUTH_REFRESH_SKEW_SECONDS
+        )
+
+    async def _ensure_token(self, *, failed_token: str | None = None) -> str:
+        if failed_token is None and not self._needs_refresh():
+            return self._access_token
+        async with self._lock:
+            if (
+                failed_token is not None
+                and self._access_token
+                and self._access_token != failed_token
+            ):
+                return self._access_token
+            if failed_token is None and not self._needs_refresh():
+                return self._access_token
+            if not self._refresh_token:
+                self._load_tokens()
+            if not self._refresh_token:
+                raise RuntimeError(f"oauth refresh_token missing in {self._token_file}")
+            kwargs: dict[str, Any] = {"timeout": httpx2.Timeout(15.0)}
+            if self._host_map:
+                kwargs["transport"] = _ResolveTransport(self._host_map)
+            async with httpx2.AsyncClient(**kwargs) as client:
+                resp = await client.post(
+                    self._token_url,
+                    data={
+                        "grant_type": "refresh_token",
+                        "refresh_token": self._refresh_token,
+                        "client_id": self._client_id,
+                    },
+                )
+            resp.raise_for_status()
+            body = resp.json()
+            new_access = str(body.get("access_token") or "")
+            if not new_access:
+                raise RuntimeError("oauth token refresh response missing access_token")
+            self._access_token = new_access
+            if new_refresh := body.get("refresh_token"):
+                self._refresh_token = str(new_refresh)
+            expires_in = body.get("expires_in")
+            self._expires_at = (
+                time.time() + float(expires_in)
+                if isinstance(expires_in, (int, float)) and expires_in > 0
+                else 0.0
+            )
+            self._save_tokens()
+            log.info("refreshed oauth token for %s", self._token_url)
+            return self._access_token
+
+    async def async_auth_flow(
+        self, request: httpx2.Request
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        token = await self._ensure_token()
+        request.headers["Authorization"] = f"Bearer {token}"
+        response = yield request
+        if response.status_code == 401:
+            await response.aread()
+            token = await self._ensure_token(failed_token=token)
+            request.headers["Authorization"] = f"Bearer {token}"
+            yield request
+
+
+@contextlib.asynccontextmanager
+async def open_remote_mcp_streams(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    resolve_ip: str = "",
+    oauth: MountOAuthConfig | None = None,
+) -> AsyncIterator[tuple[Any, Any]]:
+    """Open a Streamable HTTP MCP transport with optional IP override & OAuth 2.1 refresh."""
+    host_map: dict[str, str] = {}
+    if resolve_ip:
+        url_host = urlparse(url).hostname
+        if url_host:
+            host_map[url_host] = resolve_ip
+        if oauth is not None:
+            token_host = urlparse(oauth.tokenUrl).hostname
+            if token_host and token_host == url_host:
+                host_map[token_host] = resolve_ip
+    auth: httpx2.Auth | None = (
+        _OAuthRefreshAuth(oauth, host_map=host_map) if oauth is not None else None
+    )
+    if host_map:
+        client_kwargs: dict[str, Any] = {
+            "timeout": httpx2.Timeout(30.0, read=300.0),
+            "transport": _ResolveTransport(host_map),
+        }
+        if headers is not None:
+            client_kwargs["headers"] = headers
+        if auth is not None:
+            client_kwargs["auth"] = auth
+        http_cm: Any = httpx2.AsyncClient(**client_kwargs)
+    elif auth is not None:
+        http_cm = create_mcp_http_client(headers=headers, auth=auth)
+    else:
+        http_cm = create_mcp_http_client(headers=headers)
+    async with (
+        http_cm as http_client,
+        streamable_http_client(url, http_client=http_client) as streams,
+    ):
+        yield streams
 
 
 # --- Persistent Mount Manager ------------------------------------------------------
@@ -231,12 +424,26 @@ class MountManager:
             args = list(mount.cfg.args)
         return StdioServerParameters(command=command, args=args, env=dict(mount.cfg.env) or None)
 
+    @contextlib.asynccontextmanager
+    async def _open_transport(self, mount: _Mount) -> AsyncIterator[tuple[Any, Any]]:
+        if mount.cfg.is_remote:
+            async with open_remote_mcp_streams(
+                mount.cfg.url.strip(),
+                headers=dict(mount.cfg.headers) or None,
+                resolve_ip=mount.cfg.resolveIp.strip(),
+                oauth=mount.cfg.oauth,
+            ) as streams:
+                yield streams
+        else:
+            params = self._stdio_params(mount)
+            async with stdio_client(params) as streams:
+                yield streams
+
     async def _supervise(self, mount: _Mount) -> None:
         backoff = BACKOFF_START
         while not self._stopping:
-            params = self._stdio_params(mount)
             try:
-                async with stdio_client(params) as (r, w), ClientSession(r, w) as session:
+                async with self._open_transport(mount) as (r, w), ClientSession(r, w) as session:
                     await session.initialize()
                     await self._sync_tools(mount, session)
                     mount.session = session
