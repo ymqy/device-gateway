@@ -205,7 +205,7 @@ wheels = [
 
 [[package]]
 name = "device-gateway"
-version = "0.4.3"
+version = "0.5.2"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
