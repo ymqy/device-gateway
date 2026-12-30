@@ -648,3 +648,91 @@ async def test_oauth_refresh_auth_rotates_and_persists_tokens(tmp_path, monkeypa
     assert saved["access_token"] == "new-access"
     assert saved["refresh_token"] == "new-refresh"
     assert saved["expires_at"] > 1.0
+
+
+async def test_virtual_remote_node_registration_and_dispatch(tmp_path):
+    import mcp.types as types
+    import pytest
+
+    from device_gateway.core import json_tool_result
+    from device_gateway.core.config import Config, RemoteNodeConfig
+    from device_gateway.core.db import GatewayDB
+    from device_gateway.nodes import NodeRegistry
+
+    cfg = Config(
+        remoteNodes={
+            "android": RemoteNodeConfig(
+                url="https://droidbridge.tail.ts.net/mcp",
+                resolveIp="100.64.1.106",
+                osName="Android",
+                readOnlyTools=["context"],
+            )
+        }
+    )
+    assert "android" in cfg.remoteNodes
+    with pytest.raises(ValueError):
+        Config(remoteNodes={"bad node!": RemoteNodeConfig(url="https://example.com/mcp")})
+
+    db = GatewayDB(tmp_path / "gw.db")
+    try:
+        reg = NodeRegistry(db)
+        seen_calls: list[tuple[str, dict, str]] = []
+
+        async def handler(tool_name: str, args: dict, hub_mode: str) -> types.CallToolResult:
+            seen_calls.append((tool_name, args, hub_mode))
+            return json_tool_result({"ok": True, "tool": tool_name})
+
+        tool = types.Tool(
+            name="context",
+            description="Device context",
+            input_schema={"type": "object", "properties": {}},
+            annotations=types.ToolAnnotations(read_only_hint=True),
+        )
+        await reg.register_virtual_node(
+            "android",
+            version="DroidBridge 0.9.9",
+            tools=[tool],
+            read_only_tools={"context"},
+            device_info={
+                "os": {"platform": "Android", "productVersion": ""},
+                "hostname": "android",
+            },
+            call_handler=handler,
+        )
+
+        assert reg.is_online("android")
+        assert reg.is_remote_tool_read_only("android", "context", {})
+        snap = {n["name"]: n for n in reg.fleet_snapshot()}
+        assert snap["android"]["online"] is True
+        assert snap["android"]["os"]["platform"] == "Android"
+        assert snap["android"]["tool_count"] == 1
+
+        res = await reg.call_tool(
+            "android", "context", {"action": "status"}, hub_effective_mode="normal"
+        )
+        assert not res.is_error
+        assert seen_calls == [("context", {"action": "status"}, "normal")]
+
+        # Gateway meta-tools (device.info / mount.tools / mount.call) work on virtual nodes
+        assert reg.is_remote_tool_read_only("android", "device.info", {})
+        assert reg.is_remote_tool_read_only("android", "mount.tools", {})
+        assert reg.is_remote_tool_read_only("android", "mount.call", {"tool": "context"})
+        info_res = await reg.call_tool("android", "device.info", {}, hub_effective_mode="normal")
+        assert "android" in info_res.content[0].text and "context" in info_res.content[0].text
+        tools_res = await reg.call_tool(
+            "android", "mount.tools", {"tool": "context"}, hub_effective_mode="normal"
+        )
+        assert "inputSchema" in tools_res.content[0].text
+        call_res = await reg.call_tool(
+            "android",
+            "mount.call",
+            {"tool": "context", "arguments": {"action": "ping"}},
+            hub_effective_mode="normal",
+        )
+        assert not call_res.is_error
+        assert seen_calls[-1] == ("context", {"action": "ping"}, "normal")
+
+        await reg.unregister_virtual_node("android")
+        assert not reg.is_online("android")
+    finally:
+        db.close()

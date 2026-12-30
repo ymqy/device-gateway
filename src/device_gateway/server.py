@@ -62,7 +62,7 @@ from .guard.shell import (
 )
 from .guard.snapshots import SnapshotStore
 from .mounts import MountManager
-from .nodes import NodeRegistry, NodeWorker, strictest_mode
+from .nodes import NodeRegistry, NodeWorker, RemoteNodeManager, strictest_mode
 from .orchestration import adapters, jobs, workflows
 from .tls import auto_renew_loop
 from .tools import fs as fs_tools
@@ -1120,6 +1120,7 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
 
     mounts = MountManager(cfg)
     node_registry = NodeRegistry(db)
+    remote_nodes = RemoteNodeManager(cfg, node_registry)
     audit_writer = AuditWriter(paths.audit_dir())
     node_worker: NodeWorker | None = None
     tls_stop = asyncio.Event()
@@ -1130,6 +1131,7 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
         nonlocal tls_task
         job_manager.start_worker()
         await mounts.start()
+        await remote_nodes.start()
         if node_worker is not None:
             node_worker.start()
         if cfg.console.tlsPort > 0 and cfg.console.cloudflareTokenFile and cfg.console.url:
@@ -1159,6 +1161,7 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
             if node_worker is not None:
                 await node_worker.stop()
             await workflow_manager.close()
+            await remote_nodes.stop()
             await mounts.stop()
             job_manager.close()
             db.close()

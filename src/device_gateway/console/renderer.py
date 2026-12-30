@@ -3027,7 +3027,13 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         tool_cnt = int(n.get("tool_count") or 0)
         n_disk = n.get("disk") if isinstance(n.get("disk"), dict) else {}
         n_up = n.get("uptime_seconds")
-        meta_parts = [_human_os_label(os_obj), f"{tool_cnt} {t(lang, 'kpi_tools_unit')}"]
+        dev_model = str(n.get("device_model") or "").strip()
+        software = str(n.get("software") or "").strip()
+        meta_parts = [
+            *([dev_model] if dev_model else []),
+            _human_os_label(os_obj),
+            f"{tool_cnt} {t(lang, 'kpi_tools_unit')}",
+        ]
         if isinstance(n_up, (int, float)) and n_up >= 0:
             meta_parts.append(f"{t(lang, 'uptime')} {_fmt_uptime(int(n_up), lang)}")
         if isinstance(n_disk.get("freeBytes"), (int, float)) and n_disk["freeBytes"] > 0:
@@ -3087,7 +3093,7 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
                 "<button type='submit' class='menu-item'>"
                 f"{'临时解锁读写 15 分钟' if zh else 'Unlock RW 15m'}</button></form>"
             )
-        if has_ss:
+        if has_ss and not software:
             menu_items.append(
                 f"<button type='button' class='menu-item' data-open-add-node='{_esc(nname)}'>"
                 f"{'重新获取接入命令' if zh else 'Re-issue Join Command'}</button>"
@@ -3114,7 +3120,7 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
             "<div class='dev-name-row'>"
             f"<span class='dot {st_dot_cls}'></span>"
             f"<h2 class='dev-name'>{_esc(nname)}</h2>"
-            f"<span class='mono-tag'>{'节点' if zh else 'Worker'}</span></div>"
+            f"<span class='mono-tag'>{_esc(software or ('节点' if zh else 'Worker'))}</span></div>"
             f"<div class='dev-meta'>{_esc(n_meta_line)}</div>"
             "</div>"
             f"{status_html}</div>"

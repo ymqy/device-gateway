@@ -798,6 +798,12 @@ def doctor(grant: bool, open_pane: str | None) -> None:
                     _doctor_check_lcu(cmd, prefix, report)
                 else:
                     report("OK", f"mount.{prefix}", cmd)
+        for rname, rnode in cfg.remoteNodes.items():
+            if not rnode.enabled:
+                report("OK", f"remoteNode.{rname}", "disabled")
+            else:
+                extra = f" via {rnode.resolveIp.strip()}" if rnode.resolveIp.strip() else ""
+                report("OK", f"remoteNode.{rname}", f"{rnode.url.strip()}{extra}")
         agents = [
             n
             for n, tmpl in sorted(cfg.resolved_agents().items())

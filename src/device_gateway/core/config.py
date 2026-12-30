@@ -313,6 +313,55 @@ class MountConfig(BaseModel):
         return self
 
 
+class RemoteNodeConfig(BaseModel):
+    model_config = _CFG
+    url: str
+    headers: dict[str, str] = Field(default_factory=dict)
+    resolveIp: str = ""
+    oauth: MountOAuthConfig | None = None
+    tools: list[str] = Field(default_factory=list)
+    readOnlyTools: list[str] = Field(default_factory=list)
+    destructiveTools: list[str] = Field(default_factory=list)
+    deviceModel: str = ""
+    osName: str = "Remote"
+    osVersion: str = ""
+    arch: str = ""
+    descriptionNote: str = ""
+    enabled: bool = True
+
+    @field_validator("url")
+    @classmethod
+    def _check_url(cls, v: str) -> str:
+        parsed = urlparse(v.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                f"remoteNode url must be an absolute http(s) URL, got {v!r}"
+            )
+        return v.strip()
+
+    @field_validator("tools", "readOnlyTools", "destructiveTools")
+    @classmethod
+    def _check_tool_list(cls, v: list[str]) -> list[str]:
+        if not all(t.strip() for t in v):
+            raise ValueError("tools entries must not be empty")
+        if len(v) != len(set(v)):
+            raise ValueError("tools contains duplicates")
+        return v
+
+    @model_validator(mode="after")
+    def _check_remote_node(self) -> RemoteNodeConfig:
+        if self.resolveIp.strip():
+            try:
+                ipaddress.ip_address(self.resolveIp.strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"remoteNode resolveIp must be a valid IP address, got {self.resolveIp!r}"
+                ) from exc
+        if overlap := sorted(set(self.readOnlyTools) & set(self.destructiveTools)):
+            raise ValueError(f"readOnlyTools and destructiveTools overlap: {overlap}")
+        return self
+
+
 class PolicyConfig(BaseModel):
     model_config = _CFG
     deny: list[str] = Field(default_factory=list)
@@ -387,6 +436,7 @@ class Config(BaseModel):
     skillsDirs: list[str] = Field(default_factory=list)
     rulesFiles: list[str] = Field(default_factory=list)
     mounts: dict[str, MountConfig] = Field(default_factory=dict)
+    remoteNodes: dict[str, RemoteNodeConfig] = Field(default_factory=dict)
     jobs: JobsConfig = Field(default_factory=JobsConfig)
     policy: PolicyConfig = Field(default_factory=PolicyConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
@@ -421,6 +471,18 @@ class Config(BaseModel):
             if not _MOUNT_PREFIX_RE.match(prefix):
                 raise ValueError(
                     f"mount prefix {prefix!r} must match [A-Za-z0-9_-]{{1,32}} (used in tool names)"
+                )
+        return v
+
+    @field_validator("remoteNodes")
+    @classmethod
+    def _check_remote_node_names(
+        cls, v: dict[str, RemoteNodeConfig]
+    ) -> dict[str, RemoteNodeConfig]:
+        for name in v:
+            if not _NODE_NAME_RE.match(name):
+                raise ValueError(
+                    f"remoteNode name {name!r} must match [A-Za-z0-9][A-Za-z0-9_-]{{0,63}}"
                 )
         return v
 

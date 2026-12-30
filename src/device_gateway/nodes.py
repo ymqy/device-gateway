@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import logging
 import secrets
 import shutil
 import time
@@ -19,19 +20,31 @@ import anyio
 import mcp.types as types
 import websockets
 import websockets.asyncio.client
+from mcp import ClientSession
+from mcp.shared.exceptions import MCPError
+from mcp.types import ToolAnnotations
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from . import __version__
 from .auth import RateLimiter, client_key
-from .core import config as paths
-from .core import json_tool_result
-from .core.config import Config, HubLinkConfig
+from .core import (
+    config as paths,
+)
+from .core import (
+    json_tool_result,
+    normalize_tool_annotations,
+    sanitize_tool_parameters,
+)
+from .core.config import Config, HubLinkConfig, RemoteNodeConfig
 from .core.db import GatewayDB
 from .guard import paths as fs_guard
 from .guard.shell import redact_command_secrets, scrub_egress_text
+from .mounts import open_remote_mcp_streams
 from .orchestration import adapters as orch_adapters
+
+log = logging.getLogger(__name__)
 
 _SHOT_MEDIA = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
 _MAX_SHOT_BYTES = 15 * 1024 * 1024
@@ -66,7 +79,10 @@ def strictest_mode(*modes: str) -> str:
 @dataclass
 class LiveNodeSession:
     name: str
-    ws: WebSocket
+    ws: WebSocket | None = None
+    call_handler: Callable[[str, dict[str, Any], str], Awaitable[types.CallToolResult]] | None = (
+        None
+    )
     connected_at: float = field(default_factory=time.time)
     last_seen_at: float = field(default_factory=time.time)
     version: str = ""
@@ -126,6 +142,8 @@ class NodeRegistry:
         sess = self._live.get(node_name)
         if sess is None:
             return False
+        if sess.call_handler is not None and tool_name in ("device.info", "mount.tools"):
+            return True
         if tool_name == "mount.call":
             inner = str(args.get("tool") or "")
             return bool(inner and inner in sess.read_only_tools)
@@ -151,6 +169,16 @@ class NodeRegistry:
             item["tool_count"] = len(live.tools) if live else int(meta.get("tool_count") or 0)
             item["os"] = (
                 (live.device_info.get("os") if live else None) or meta.get("os") or {}
+            )
+            item["device_model"] = str(
+                (live.device_info.get("device_model") if live else None)
+                or meta.get("device_model")
+                or ""
+            )
+            item["software"] = str(
+                (live.device_info.get("software") if live else None)
+                or meta.get("software")
+                or ""
             )
             live_uptime = (
                 live.device_info.get("uptimeSeconds")
@@ -302,8 +330,9 @@ class NodeRegistry:
             self._live[node_name] = sess
         if replaced is not None:
             self._fail_pending(replaced, "node session superseded by reconnect")
-            with contextlib.suppress(Exception):
-                await replaced.ws.close(code=1012)
+            if replaced.ws is not None:
+                with contextlib.suppress(Exception):
+                    await replaced.ws.close(code=1012)
 
         await anyio.to_thread.run_sync(self._db.touch_hub_node, node_name)
         try:
@@ -447,7 +476,7 @@ class NodeRegistry:
         pushed = 0
         for name in targets:
             sess = self._live.get(name)
-            if sess is None:
+            if sess is None or sess.ws is None:
                 continue
             rules = await anyio.to_thread.run_sync(
                 self._db.effective_fleet_rules_for_node, name
@@ -465,7 +494,7 @@ class NodeRegistry:
         self, node_name: str, payload: dict[str, Any], *, timeout: float = 15.0
     ) -> dict[str, Any] | None:
         sess = self._live.get(node_name)
-        if sess is None:
+        if sess is None or sess.ws is None:
             return None
         req_id = secrets.token_hex(8)
         loop = asyncio.get_running_loop()
@@ -550,13 +579,88 @@ class NodeRegistry:
             return res
         return {"ok": False, "error": f"node {node_name!r} is offline or did not respond"}
 
+    async def register_virtual_node(
+        self,
+        name: str,
+        *,
+        version: str,
+        tools: list[types.Tool],
+        read_only_tools: set[str],
+        device_info: dict[str, Any],
+        call_handler: Callable[[str, dict[str, Any], str], Awaitable[types.CallToolResult]],
+    ) -> None:
+        meta = {
+            "version": version,
+            "max_mode": "normal",
+            "safety_mode": "normal",
+            "tool_count": len(tools),
+            "os": device_info.get("os") if isinstance(device_info.get("os"), dict) else {},
+            "device_model": str(device_info.get("device_model") or ""),
+            "software": str(device_info.get("software") or ""),
+            "uptime_seconds": None,
+            "disk": {},
+            "skills": [],
+            "roots": [],
+            "mount_details": [],
+            "installed_adapters": [],
+            "profiles_count": 0,
+            "jobs_max": 1,
+            "tools_summary": [
+                {
+                    "name": t.name,
+                    "title": t.title or t.name,
+                    "read_only": t.name in read_only_tools,
+                }
+                for t in tools
+            ],
+        }
+        existing = await anyio.to_thread.run_sync(self._db.get_hub_node, name)
+        if existing is None:
+            await anyio.to_thread.run_sync(
+                lambda: self._db.upsert_hub_node(
+                    name,
+                    token_sha256="virtual:" + secrets.token_hex(16),
+                    hub_mode="normal",
+                    meta=meta,
+                )
+            )
+        else:
+            await anyio.to_thread.run_sync(lambda: self._db.touch_hub_node(name, meta=meta))
+        sess = LiveNodeSession(
+            name=name,
+            ws=None,
+            call_handler=call_handler,
+            version=version,
+            max_mode="normal",
+            safety_mode="normal",
+            device_info=device_info,
+            tools=list(tools),
+            read_only_tools=set(read_only_tools),
+            jobs_max=1,
+        )
+        async with self._lock:
+            self._live[name] = sess
+        await self._notify_changed()
+
+    async def unregister_virtual_node(self, name: str) -> None:
+        removed = False
+        async with self._lock:
+            sess = self._live.get(name)
+            if sess is not None and sess.ws is None:
+                del self._live[name]
+                removed = True
+        if removed:
+            await anyio.to_thread.run_sync(self._db.touch_hub_node, name)
+            await self._notify_changed()
+
     async def disconnect_node(self, name: str) -> None:
         async with self._lock:
             sess = self._live.pop(name, None)
         if sess is not None:
             self._fail_pending(sess, f"node {name!r} removed by owner")
-            with contextlib.suppress(Exception):
-                await sess.ws.close(code=1008)
+            if sess.ws is not None:
+                with contextlib.suppress(Exception):
+                    await sess.ws.close(code=1008)
             await self._notify_changed()
 
     async def call_tool(
@@ -586,6 +690,115 @@ class NodeRegistry:
                     "rule": "hub_node:offline",
                     "hint": f"Ensure `dg up` is running on {node_name!r}.",
                 }
+            )
+
+        if sess.call_handler is not None:
+            advertised_names = {t.name for t in sess.tools}
+            if tool_name == "device.info" and "device.info" not in advertised_names:
+                return json_tool_result(
+                    {
+                        "ok": True,
+                        "deviceName": node_name,
+                        "virtualNode": True,
+                        "online": True,
+                        "software": str(sess.device_info.get("software") or ""),
+                        "deviceModel": str(sess.device_info.get("device_model") or ""),
+                        "os": dict(sess.device_info.get("os") or {}),
+                        "tools": [t.name for t in sess.tools],
+                        "hint": (
+                            "Call `mount.tools(node=...)` + "
+                            "`mount.call(node=..., tool=..., arguments=...)`, "
+                            "or invoke these tools directly after refreshing your MCP tool list."
+                        ),
+                    }
+                )
+            if tool_name == "mount.tools" and "mount.tools" not in advertised_names:
+                req_tool = str(arguments.get("tool") or "").strip()
+                if req_tool:
+                    matched = next((t for t in sess.tools if t.name == req_tool), None)
+                    if matched is None:
+                        return json_tool_result(
+                            {
+                                "ok": False,
+                                "error": f"unknown tool {req_tool!r} on node {node_name!r}",
+                                "available": [t.name for t in sess.tools],
+                            }
+                        )
+                    return json_tool_result(
+                        {
+                            "ok": True,
+                            "node": node_name,
+                            "tool": {
+                                "name": matched.name,
+                                "title": matched.title or matched.name,
+                                "description": matched.description or "",
+                                "inputSchema": matched.input_schema,
+                                "readOnly": matched.name in sess.read_only_tools,
+                            },
+                        }
+                    )
+                return json_tool_result(
+                    {
+                        "ok": True,
+                        "node": node_name,
+                        "tools": [
+                            {
+                                "name": t.name,
+                                "title": t.title or t.name,
+                                "description": (t.description or "")[:240],
+                                "readOnly": t.name in sess.read_only_tools,
+                            }
+                            for t in sess.tools
+                        ],
+                        "hint": (
+                            "Call `mount.tools(node=..., tool='<name>')` for full schema, "
+                            "then invoke via `mount.call(node=..., tool='<name>', arguments={...})`"
+                        ),
+                    }
+                )
+            if tool_name == "mount.call" and "mount.call" not in advertised_names:
+                inner_tool = str(arguments.get("tool") or "").strip()
+                inner_args = arguments.get("arguments")
+                if not inner_tool:
+                    return json_tool_result(
+                        {"ok": False, "error": "missing required parameter `tool`"}
+                    )
+                if inner_args is None:
+                    inner_args = {}
+                if not isinstance(inner_args, dict):
+                    return json_tool_result(
+                        {"ok": False, "error": "`arguments` must be a JSON object"}
+                    )
+                tool_name = inner_tool
+                arguments = inner_args
+            try:
+                return await asyncio.wait_for(
+                    sess.call_handler(tool_name, arguments, hub_effective_mode),
+                    timeout=timeout,
+                )
+            except TimeoutError:
+                return json_tool_result(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"remote call to {node_name!r}:{tool_name} "
+                            f"timed out after {timeout:g}s"
+                        ),
+                        "rule": "hub_node:timeout",
+                    }
+                )
+            except Exception as exc:
+                return json_tool_result(
+                    {
+                        "ok": False,
+                        "error": f"failed to reach node {node_name!r}: {type(exc).__name__}",
+                        "rule": "hub_node:transport_error",
+                    }
+                )
+
+        if sess.ws is None:
+            return json_tool_result(
+                {"ok": False, "error": f"node {node_name!r} has no active transport"}
             )
 
         req_id = secrets.token_hex(8)
@@ -652,7 +865,7 @@ class NodeRegistry:
         ):
             return Response("invalid shot name", status_code=400)
         sess = self._live.get(node_name)
-        if sess is None:
+        if sess is None or sess.ws is None:
             return Response("node offline", status_code=503)
         req_id = secrets.token_hex(8)
         loop = asyncio.get_running_loop()
@@ -1213,3 +1426,280 @@ class NodeWorker:
                 )
 
         return await self._call_tool_fn(tool, args)
+
+
+_REMOTE_BACKOFF_START = 1.0
+_REMOTE_BACKOFF_MAX = 30.0
+_REMOTE_STARTUP_WARMUP = 5.0
+_REMOTE_WATCH_INTERVAL = 30.0
+_REMOTE_PING_TIMEOUT = 10.0
+_ERR_METHOD_NOT_FOUND = -32601
+
+
+@dataclass
+class _RemoteNodeState:
+    name: str
+    cfg: RemoteNodeConfig
+    session: ClientSession | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    dead: asyncio.Event = field(default_factory=asyncio.Event)
+    initial_done: asyncio.Event = field(default_factory=asyncio.Event)
+    read_only_tools: set[str] = field(default_factory=set)
+    last_error: str = ""
+
+
+class RemoteNodeManager:
+    """Supervises remote MCP servers configured in `remoteNodes` as first-class Fleet nodes."""
+
+    def __init__(self, cfg: Config, registry: NodeRegistry):
+        self._nodes = {
+            name: _RemoteNodeState(name=name, cfg=rcfg)
+            for name, rcfg in cfg.remoteNodes.items()
+        }
+        self._registry = registry
+        self._tasks: list[asyncio.Task[Any]] = []
+        self._stopping = False
+
+    async def start(self) -> None:
+        enabled = [st for st in self._nodes.values() if st.cfg.enabled]
+        for st in enabled:
+            self._tasks.append(
+                asyncio.create_task(self._supervise(st), name=f"dg-remote-node-{st.name}")
+            )
+        if enabled:
+            waiters = [asyncio.create_task(st.initial_done.wait()) for st in enabled]
+            _, pending = await asyncio.wait(waiters, timeout=_REMOTE_STARTUP_WARMUP)
+            for t in pending:
+                t.cancel()
+
+    async def stop(self) -> None:
+        self._stopping = True
+        for st in self._nodes.values():
+            st.dead.set()
+            st.initial_done.set()
+        for t in self._tasks:
+            t.cancel()
+        for t in self._tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
+        self._tasks.clear()
+        for st in self._nodes.values():
+            with contextlib.suppress(Exception):
+                await self._registry.unregister_virtual_node(st.name)
+
+    @staticmethod
+    def _effective_annotations(
+        rcfg: RemoteNodeConfig, tool_name: str, source: ToolAnnotations | None
+    ) -> ToolAnnotations | None:
+        if tool_name in rcfg.readOnlyTools:
+            return ToolAnnotations(
+                read_only_hint=True,
+                destructive_hint=False,
+                idempotent_hint=True,
+                open_world_hint=False,
+            )
+        if tool_name in rcfg.destructiveTools:
+            return ToolAnnotations(
+                read_only_hint=False,
+                destructive_hint=True,
+                open_world_hint=False,
+            )
+        return normalize_tool_annotations(source) if source is not None else None
+
+    def _make_call_handler(
+        self, st: _RemoteNodeState
+    ) -> Callable[[str, dict[str, Any], str], Awaitable[types.CallToolResult]]:
+        async def _call(
+            tool_name: str, arguments: dict[str, Any], hub_effective_mode: str
+        ) -> types.CallToolResult:
+            if hub_effective_mode in ("paused", "locked"):
+                return json_tool_result(
+                    {
+                        "ok": False,
+                        "error": f"node {st.name!r} is {hub_effective_mode} on Hub",
+                        "rule": f"hub_node:{hub_effective_mode}",
+                    }
+                )
+            if hub_effective_mode == "read_only" and tool_name not in st.read_only_tools:
+                return json_tool_result(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"tool {tool_name!r} blocked: {st.name!r} is in read_only mode on Hub"
+                        ),
+                        "rule": "hub_node:read_only",
+                    }
+                )
+            async with st.lock:
+                session = st.session
+                if session is None or st.dead.is_set():
+                    return json_tool_result(
+                        {
+                            "ok": False,
+                            "error": f"remote node {st.name!r} is currently offline",
+                            "rule": "hub_node:offline",
+                        },
+                        is_error=True,
+                    )
+                try:
+                    return await session.call_tool(tool_name, arguments)
+                except MCPError as exc:
+                    return json_tool_result(
+                        {"ok": False, "error": scrub_egress_text(str(exc))},
+                        is_error=True,
+                    )
+                except Exception as exc:
+                    st.dead.set()
+                    return json_tool_result(
+                        {
+                            "ok": False,
+                            "error": (
+                                f"remote node {st.name!r} transport error: {type(exc).__name__}"
+                            ),
+                            "rule": "hub_node:transport_error",
+                        },
+                        is_error=True,
+                    )
+
+        return _call
+
+    async def _watch(self, st: _RemoteNodeState, session: ClientSession) -> None:
+        ping_supported = True
+        while not self._stopping and not st.dead.is_set():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(st.dead.wait(), timeout=_REMOTE_WATCH_INTERVAL)
+            if self._stopping or st.dead.is_set() or st.lock.locked():
+                continue
+            if not ping_supported:
+                continue
+            try:
+                async with st.lock:
+                    try:
+                        await asyncio.wait_for(session.send_ping(), timeout=_REMOTE_PING_TIMEOUT)
+                    except MCPError as exc:
+                        if exc.error.code != _ERR_METHOD_NOT_FOUND:
+                            raise
+                        ping_supported = False
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+
+    async def _supervise(self, st: _RemoteNodeState) -> None:
+        backoff = _REMOTE_BACKOFF_START
+        while not self._stopping:
+            try:
+                async with (
+                    open_remote_mcp_streams(
+                        st.cfg.url,
+                        headers=dict(st.cfg.headers) or None,
+                        resolve_ip=st.cfg.resolveIp.strip(),
+                        oauth=st.cfg.oauth,
+                    ) as (r, w),
+                    ClientSession(r, w) as session,
+                ):
+                    init_res = await session.initialize()
+                    si = getattr(init_res, "server_info", None) or getattr(
+                        init_res, "serverInfo", None
+                    )
+                    si_name = getattr(si, "name", "") if si is not None else ""
+                    si_ver = getattr(si, "version", "") if si is not None else ""
+                    version = f"{si_name} {si_ver}".strip() or "remote-mcp"
+
+                    list_res = await session.list_tools()
+                    allowed = set(st.cfg.tools) or None
+                    note = st.cfg.descriptionNote.strip()
+                    parsed_tools: list[types.Tool] = []
+                    ro_set: set[str] = set()
+                    for t in list_res.tools:
+                        if allowed is not None and t.name not in allowed:
+                            continue
+                        base_desc = (t.description or "").strip()
+                        desc = f"{base_desc}\n\n[gateway note] {note}" if note else base_desc
+                        schema = sanitize_tool_parameters(
+                            dict(t.input_schema or {"type": "object"})
+                        )
+                        ann = self._effective_annotations(st.cfg, t.name, t.annotations)
+                        wrapped = types.Tool(
+                            name=t.name,
+                            title=t.title,
+                            description=desc,
+                            input_schema=schema,
+                            output_schema=(
+                                dict(t.output_schema) if t.output_schema is not None else None
+                            ),
+                            annotations=ann,
+                            icons=getattr(t, "icons", None),
+                        )
+                        parsed_tools.append(wrapped)
+                        if ann is not None and ann.read_only_hint is True:
+                            ro_set.add(t.name)
+
+                    device_model = st.cfg.deviceModel.strip()
+                    os_ver = st.cfg.osVersion.strip()
+                    arch = st.cfg.arch.strip()
+                    if (
+                        si_name.lower() == "droidbridge"
+                        and any(t.name == "context" for t in parsed_tools)
+                        and (not device_model or not os_ver or not arch)
+                    ):
+                        with contextlib.suppress(Exception):
+                            probe = await asyncio.wait_for(
+                                session.call_tool(
+                                    "context", {"action": "status", "input": {}}
+                                ),
+                                timeout=5.0,
+                            )
+                            for blk in probe.content or ():
+                                txt = getattr(blk, "text", "")
+                                if isinstance(txt, str) and txt.lstrip().startswith("{"):
+                                    pdata = json.loads(txt)
+                                    dev = pdata.get("device") if isinstance(pdata, dict) else None
+                                    if isinstance(dev, dict):
+                                        if not device_model and isinstance(dev.get("name"), str):
+                                            device_model = dev["name"].strip()
+                                        if not arch and isinstance(dev.get("abi"), str):
+                                            arch = dev["abi"].strip()
+                                        if not os_ver and isinstance(dev.get("sdk_int"), int):
+                                            os_ver = f"API {dev['sdk_int']}"
+                                    break
+
+                    st.session = session
+                    st.read_only_tools = ro_set
+                    st.dead.clear()
+                    st.last_error = ""
+                    backoff = _REMOTE_BACKOFF_START
+                    await self._registry.register_virtual_node(
+                        st.name,
+                        version=version,
+                        tools=parsed_tools,
+                        read_only_tools=ro_set,
+                        device_info={
+                            "os": {
+                                "platform": st.cfg.osName,
+                                "productVersion": os_ver,
+                                "arch": arch,
+                            },
+                            "device_model": device_model,
+                            "software": version,
+                            "hostname": st.name,
+                            "mounts": [],
+                        },
+                        call_handler=self._make_call_handler(st),
+                    )
+                    st.initial_done.set()
+                    await self._watch(st, session)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                st.last_error = f"{type(exc).__name__}: {exc}"
+                log.warning("remoteNode %s failed: %s", st.name, st.last_error)
+            finally:
+                st.session = None
+                with contextlib.suppress(Exception):
+                    await self._registry.unregister_virtual_node(st.name)
+            if self._stopping:
+                break
+            st.initial_done.set()
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, _REMOTE_BACKOFF_MAX)
