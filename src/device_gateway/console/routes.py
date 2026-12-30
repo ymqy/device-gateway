@@ -515,6 +515,7 @@ async def handle_console_action(
     hub_self_name: str = "",
     lang: str = "zh",
     mounts: MountManager | None = None,
+    notify_tools_changed: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[str, str]:
     zh = lang != "en"
     get_f = form.get
@@ -980,6 +981,73 @@ async def handle_console_action(
         )
         return msg, ""
 
+    if action == "update_oauth_client_grants":
+        cid = str(get_f("client_id") or "").strip()
+        cname = str(get_f("client_name") or cid[:12]).strip()
+        if not cid:
+            return "", "缺少客户端 ID。" if zh else "Missing client_id."
+        known_nodes: set[str] = set()
+        if hub_self_name:
+            known_nodes.add(hub_self_name)
+        if node_registry is not None:
+            for fn in node_registry.fleet_snapshot():
+                if fn_name := str(fn.get("name") or "").strip():
+                    known_nodes.add(fn_name)
+        new_grants: dict[str, str] = {}
+        prefix = "grant_node_"
+        raw_items = form.multi_items() if hasattr(form, "multi_items") else form.items()
+        for k, v in raw_items:
+            key_str = str(k)
+            if not key_str.startswith(prefix):
+                continue
+            node_name = key_str[len(prefix) :].strip()
+            mode = str(v or "").strip().lower()
+            if not node_name or (known_nodes and node_name not in known_nodes):
+                continue
+            if mode in ("normal", "read_only"):
+                new_grants[node_name] = mode
+        updated = await anyio.to_thread.run_sync(
+            db.update_oauth_client_node_grants, cid, new_grants
+        )
+        if updated <= 0:
+            return "", (
+                "未找到该客户端的活跃令牌。" if zh else "No active tokens found for this client."
+            )
+        if notify_tools_changed is not None:
+            with contextlib.suppress(Exception):
+                await notify_tools_changed()
+        if record_audit_fn is not None:
+            await anyio.to_thread.run_sync(
+                record_audit_fn,
+                {
+                    "ts": now_iso(),
+                    "actor": "console",
+                    "client": "控制台",
+                    "tool": "console.oauth_client_grants_update",
+                    "args": {
+                        "client_id": cid[:16],
+                        "client_name": cname,
+                        "grants": new_grants,
+                        "updated_tokens": updated,
+                    },
+                    "ok": True,
+                    "duration_ms": 0.0,
+                },
+            )
+        if new_grants:
+            summary = ", ".join(
+                f"{n}({'只读' if m == 'read_only' else '读写'})" if zh else f"{n}:{m}"
+                for n, m in sorted(new_grants.items())
+            )
+        else:
+            summary = "无授权设备" if zh else "none"
+        msg = (
+            f"已更新客户端 {cname} 的设备权限：{summary}（{updated} 条令牌生效）"
+            if zh
+            else f"Updated device grants for {cname}: {summary} ({updated} token(s))"
+        )
+        return msg, ""
+
     if action == "revoke_oauth_client":
         cid = str(get_f("client_id") or "").strip()
         cname = str(get_f("client_name") or cid[:12]).strip()
@@ -1221,6 +1289,7 @@ def register_console_routes(
                 hub_self_name=cfg.resolved_node_name(),
                 lang=lang,
                 mounts=mounts,
+                notify_tools_changed=getattr(server, "notify_tools_changed", None),
             )
             view = str(form.get("view") or "").strip()
             if view:

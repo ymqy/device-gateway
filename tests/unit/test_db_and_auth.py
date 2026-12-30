@@ -217,3 +217,114 @@ def test_migrates_legacy_jobs_schema_preserving_oauth(tmp_path):
         assert db.get_workflow_step("wf1", "0:agent")["status"] == "completed"
     finally:
         db.close()
+
+
+async def test_update_oauth_client_node_grants_and_console_action(provider, db):
+    from types import SimpleNamespace
+
+    from device_gateway.auth import parse_token_node_grants
+    from device_gateway.console.renderer import _render_security_section
+    from device_gateway.console.routes import handle_console_action
+
+    await provider.register_client(_client("cid-edit"))
+    url = await provider.authorize(_client("cid-edit"), _params())
+    redirect = await provider.approve(url.split("ticket=")[1])
+    code = redirect.split("code=")[1].split("&")[0]
+    tok = await provider.exchange_authorization_code(
+        _client("cid-edit"), await provider.load_authorization_code(_client("cid-edit"), code)
+    )
+
+    # Seed non-node scope + initial node grants
+    for kind, key in (("access", tok.access_token), ("refresh", tok.refresh_token)):
+        rec = db.get_oauth(kind, key)
+        assert rec is not None
+        rec["scopes"] = ["mcp:tools", "dg_node:macmini:normal", "dg_node:macbook:normal"]
+        db.put_oauth(kind, key, "cid-edit", rec, expires_at=time.time() + 3600)
+
+    # Add oneplus-16 and downgrade macbook to read_only
+    updated = db.update_oauth_client_node_grants(
+        "cid-edit",
+        {"macmini": "normal", "macbook": "read_only", "oneplus-16": "normal"},
+    )
+    assert updated == 2
+
+    at = await provider.load_access_token(tok.access_token)
+    assert at is not None
+    assert "mcp:tools" in at.scopes
+    assert parse_token_node_grants(at.scopes) == {
+        "macmini": "normal",
+        "macbook": "read_only",
+        "oneplus-16": "normal",
+    }
+
+    # Refresh token carries updated grants to new access token
+    rt = await provider.load_refresh_token(_client("cid-edit"), tok.refresh_token)
+    assert rt is not None
+    tok2 = await provider.exchange_refresh_token(_client("cid-edit"), rt, [])
+    at2 = await provider.load_access_token(tok2.access_token)
+    assert at2 is not None
+    assert parse_token_node_grants(at2.scopes) == {
+        "macmini": "normal",
+        "macbook": "read_only",
+        "oneplus-16": "normal",
+    }
+
+    # Clearing all grants uses __none__ sentinel (never reverts to unscoped)
+    assert db.update_oauth_client_node_grants("cid-edit", {}) == 3
+    grants_list = db.list_oauth_grants()
+    entry = next(g for g in grants_list if g["client_id"] == "cid-edit")
+    assert entry["scoped_to_nodes"] is True
+    assert entry["node_grants"] == []
+    at2_cleared = await provider.load_access_token(tok2.access_token)
+    assert at2_cleared is not None
+    parsed_cleared = parse_token_node_grants(at2_cleared.scopes)
+    assert parsed_cleared is not None and "macmini" not in parsed_cleared
+
+    # Console POST action updates grants, notifies tools changed, and records audit
+    notified = []
+    audited = []
+
+    async def _notify():
+        notified.append(True)
+
+    fake_registry = SimpleNamespace(
+        fleet_snapshot=lambda: [{"name": "macbook"}, {"name": "oneplus-16"}]
+    )
+    ok_msg, err_msg = await handle_console_action(
+        action="update_oauth_client_grants",
+        form={
+            "client_id": "cid-edit",
+            "client_name": "ChatGPT",
+            "grant_node_macmini": "normal",
+            "grant_node_macbook": "none",
+            "grant_node_oneplus-16": "read_only",
+            "grant_node_unknown": "normal",
+        },
+        db=db,
+        job_manager=SimpleNamespace(),  # type: ignore[arg-type]
+        workflow_manager=SimpleNamespace(),  # type: ignore[arg-type]
+        record_audit_fn=audited.append,
+        node_registry=fake_registry,  # type: ignore[arg-type]
+        hub_self_name="macmini",
+        lang="zh",
+        notify_tools_changed=_notify,
+    )
+    assert not err_msg and "oneplus-16(只读)" in ok_msg
+    assert notified == [True]
+    assert audited and audited[0]["tool"] == "console.oauth_client_grants_update"
+    assert audited[0]["args"]["grants"] == {"macmini": "normal", "oneplus-16": "read_only"}
+
+    # Security view renders the inline grants editor with all fleet devices
+    html = _render_security_section(
+        {
+            "oauth_grants": db.list_oauth_grants(),
+            "fleet_nodes": [{"name": "macbook"}, {"name": "oneplus-16"}],
+            "hub_self_name": "macmini",
+            "path_rules": [],
+        },
+        day="2026-12-29",
+        lang="zh",
+    )
+    assert "update_oauth_client_grants" in html
+    assert "grant_node_oneplus-16" in html
+    assert "编辑权限" in html

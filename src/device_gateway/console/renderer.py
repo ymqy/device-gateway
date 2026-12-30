@@ -2404,8 +2404,14 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
 def _render_security_section(snapshot: dict[str, Any], day: str, lang: str) -> str:
     zh = lang != "en"
     grants = snapshot.get("oauth_grants") or []
-    has_fleet = bool(snapshot.get("fleet_nodes"))
+    fleet_nodes_list = snapshot.get("fleet_nodes") or []
+    has_fleet = bool(fleet_nodes_list)
     hub_self = str(snapshot.get("hub_self_name") or "hub")
+    fleet_devices: list[str] = [hub_self] if hub_self else []
+    for fn in fleet_nodes_list:
+        fn_name = str(fn.get("name") or "").strip()
+        if fn_name and fn_name not in fleet_devices:
+            fleet_devices.append(fn_name)
     revoke_all_btn = ""
     if grants:
         conf_all = (
@@ -2478,11 +2484,48 @@ def _render_security_section(snapshot: dict[str, Any], day: str, lang: str) -> s
             f"<button type='submit' class='btn btn-sm btn-primary'>"
             f"{'保存' if zh else 'Save'}</button></form></details>"
         )
+        current_grants: dict[str, str] = (
+            {str(ng["node"]): str(ng["mode"]) for ng in ng_list}
+            if g.get("scoped_to_nodes")
+            else ({hub_self: "normal"} if hub_self else {})
+        )
+        row_devices = list(dict.fromkeys([*fleet_devices, *current_grants.keys()]))
+        dev_selects: list[str] = []
+        for dev in row_devices:
+            cur_m = current_grants.get(dev, "none")
+            sel_none = " selected" if cur_m not in ("normal", "read_only") else ""
+            sel_ro = " selected" if cur_m == "read_only" else ""
+            sel_rw = " selected" if cur_m == "normal" else ""
+            dev_selects.append(
+                "<label class='grants-row'>"
+                f"<span class='grants-dev'>{_esc(dev)}</span>"
+                f"<select class='input-sm' name='grant_node_{_esc(dev)}'>"
+                f"<option value='none'{sel_none}>{'不授权' if zh else 'No access'}</option>"
+                f"<option value='read_only'{sel_ro}>{'只读' if zh else 'Read-only'}</option>"
+                f"<option value='normal'{sel_rw}>{'读写' if zh else 'Read & Write'}</option>"
+                "</select></label>"
+            )
+        grants_editor = (
+            "<details class='grants-editor'>"
+            f"<summary class='btn btn-sm btn-ghost'>{'编辑权限' if zh else 'Edit Scopes'}</summary>"
+            "<form method='post' action='' class='grants-form'>"
+            "<input type='hidden' name='action' value='update_oauth_client_grants'>"
+            "<input type='hidden' name='view' value='security'>"
+            f"<input type='hidden' name='client_id' value='{_esc(cid)}'>"
+            f"<input type='hidden' name='client_name' value='{_esc(disp_name)}'>"
+            + "".join(dev_selects)
+            + "<div class='grants-foot'>"
+            f"<button type='submit' class='btn btn-sm btn-primary'>"
+            f"{'保存权限' if zh else 'Save Scopes'}</button>"
+            f"<span class='muted xs'>"
+            f"{'保存后热生效' if zh else 'Takes effect immediately'}</span></div>"
+            "</form></details>"
+        )
         grant_rows.append(
             "<tr>"
             f"<td><div class='actions' style='gap:6px'><strong>{_esc(disp_name)}</strong>"
             f"{raw_hint}<code class='muted xs'>{_esc(cid[:12])}</code>{rename_form}</div></td>"
-            f"<td><div class='actions'>{scope_pills}</div></td>"
+            f"<td><div class='actions'>{scope_pills}</div>{grants_editor}</td>"
             f"<td class='muted xs' style='white-space:nowrap'>"
             f"{_esc(tok_meta)} · {_esc(issued_str)}</td>"
             "<td class='col-right'>"
@@ -2526,9 +2569,12 @@ def _render_security_section(snapshot: dict[str, Any], day: str, lang: str) -> s
     pw_new_ph = "新 Owner 密码（至少 10 位）" if zh else "New password (>=10 chars)"
     sec_h2 = "已授权 AI 客户端" if zh else "Authorized MCP Clients"
     sec_sub = (
-        "通过 OAuth 2.1 PKCE 接入网关的 AI 客户端令牌，可重命名或随时吊销。"
+        "通过 OAuth 2.1 PKCE 接入网关的 AI 客户端令牌，可重命名、编辑设备权限或随时吊销。"
         if zh
-        else "AI clients authorized via OAuth 2.1 PKCE. Rename or revoke access anytime."
+        else (
+            "AI clients authorized via OAuth 2.1 PKCE. "
+            "Rename, edit device scopes, or revoke access anytime."
+        )
     )
 
     return (

@@ -806,6 +806,61 @@ class GatewayDB:
         out.sort(key=lambda item: float(item["latest_issued_at"]), reverse=True)
         return out
 
+    def update_oauth_client_node_grants(
+        self,
+        client_id: str,
+        node_grants: Mapping[str, str],
+        now: float | None = None,
+    ) -> int:
+        """Replace `dg_node:` scopes on all active access & refresh tokens for `client_id`."""
+        clean = client_id.strip()
+        if not clean:
+            return 0
+        valid: dict[str, str] = {}
+        for raw_node, raw_mode in node_grants.items():
+            node = str(raw_node).strip()
+            mode = str(raw_mode).strip().lower()
+            if node and mode in HUB_LEASE_MODES:
+                valid[node] = mode
+        node_scopes = (
+            [f"dg_node:{n}:{m}" for n, m in sorted(valid.items())]
+            if valid
+            else ["dg_node:__none__:read_only"]
+        )
+        ts = time.time() if now is None else now
+        updated = 0
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT kind, key, payload FROM oauth_records"
+                " WHERE client_id = ? AND kind IN ('access', 'refresh')"
+                " AND (expires_at IS NULL OR expires_at >= ?)",
+                (clean, ts),
+            ).fetchall()
+            for row in rows:
+                try:
+                    parsed = json.loads(row["payload"])
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(parsed, dict):
+                    continue
+                raw_scopes = parsed.get("scopes")
+                base_scopes = [
+                    s
+                    for s in (raw_scopes if isinstance(raw_scopes, list) else [])
+                    if isinstance(s, str) and s and not s.startswith("dg_node:")
+                ]
+                parsed["scopes"] = [*base_scopes, *node_scopes]
+                conn.execute(
+                    "UPDATE oauth_records SET payload = ? WHERE kind = ? AND key = ?",
+                    (
+                        json.dumps(parsed, ensure_ascii=False),
+                        row["kind"],
+                        row["key"],
+                    ),
+                )
+                updated += 1
+        return updated
+
     def revoke_oauth_client(self, client_id: str) -> int:
         """Revoke all active codes, tickets, access tokens, and refresh tokens for `client_id`."""
         clean = client_id.strip()
