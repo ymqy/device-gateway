@@ -67,6 +67,7 @@ from .orchestration import adapters, jobs, rules, workflows
 from .tls import auto_renew_loop
 from .tools import fs as fs_tools
 from .tools import system as sys_tools
+from .tunnel_health import TunnelHealthMonitor, disabled_snapshot, should_monitor_tunnel
 
 _PINNED_NODE_CTX: ContextVar[str | None] = ContextVar("dg_pinned_node", default=None)
 _TARGET_NODE_CTX: ContextVar[str | None] = ContextVar("dg_target_node", default=None)
@@ -1137,6 +1138,11 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
     node_registry = NodeRegistry(db)
     remote_nodes = RemoteNodeManager(cfg, node_registry)
     audit_writer = AuditWriter(paths.audit_dir())
+    tunnel_monitor = (
+        TunnelHealthMonitor(cfg, on_event=audit_writer.record)
+        if should_monitor_tunnel(cfg)
+        else None
+    )
     node_worker: NodeWorker | None = None
     tls_stop = asyncio.Event()
     tls_task: asyncio.Task[None] | None = None
@@ -1149,6 +1155,8 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
         await remote_nodes.start()
         if node_worker is not None:
             node_worker.start()
+        if tunnel_monitor is not None:
+            tunnel_monitor.start()
         if cfg.console.tlsPort > 0 and cfg.console.cloudflareTokenFile and cfg.console.url:
             tls_host = (urlparse(cfg.console.url).hostname or "").strip()
             if tls_host:
@@ -1173,6 +1181,8 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
                 with contextlib.suppress(asyncio.CancelledError):
                     await tls_task
                 tls_task = None
+            if tunnel_monitor is not None:
+                await tunnel_monitor.stop()
             if node_worker is not None:
                 await node_worker.stop()
             await workflow_manager.close()
@@ -1255,6 +1265,9 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
         payload["gatewayUptimeSeconds"] = max(0, int(time.monotonic() - started_at))
         payload["jobs"] = await anyio.to_thread.run_sync(job_manager.summary_counts)
         payload["workflows"] = await anyio.to_thread.run_sync(workflow_manager.summary_counts)
+        payload["tunnelHealth"] = (
+            tunnel_monitor.snapshot() if tunnel_monitor is not None else disabled_snapshot()
+        )
         if node_worker is not None:
             payload["hubLink"] = node_worker.status_dict()
         if await anyio.to_thread.run_sync(db.has_hub_nodes):
@@ -1338,6 +1351,7 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
         list_tools_fn=server.local_list_tools,
         node_registry=node_registry,
         node_worker=node_worker,
+        tunnel_monitor=tunnel_monitor,
     )
 
     if provider is not None:

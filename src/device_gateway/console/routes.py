@@ -91,6 +91,7 @@ def build_console_snapshot(
     audit_limit: int = 500,
     node_registry: NodeRegistry | None = None,
     node_worker: NodeWorker | None = None,
+    tunnel_health: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     _ = (job_manager, workflow_manager, snapshots)
     dev = sys_tools.collect_device_info(cfg, mounts, db)
@@ -416,6 +417,7 @@ def build_console_snapshot(
         "viewer_local": is_local,
         "available_days": avail_days,
         "hub_self_name": hub_self_name,
+        "tunnel_health": tunnel_health,
         "fleet_nodes": [
             {
                 **n,
@@ -450,6 +452,7 @@ def _compute_state_sig(
     latest_ts: str,
     node_registry: NodeRegistry | None = None,
     node_worker: NodeWorker | None = None,
+    tunnel_health: dict[str, Any] | None = None,
 ) -> str:
     j_top = db.recent_jobs(3)
     w_top = db.recent_workflow_runs(3)
@@ -480,6 +483,17 @@ def _compute_state_sig(
         len(db.list_path_rules()),
     )
     link_connected = bool(node_worker.connected) if node_worker is not None else None
+    tunnel_sig = (
+        {
+            "state": tunnel_health.get("state"),
+            "ok": tunnel_health.get("ok"),
+            "restarts": tunnel_health.get("restarts"),
+            "lastRestartAt": tunnel_health.get("lastRestartAt"),
+            "lastError": tunnel_health.get("lastError"),
+        }
+        if isinstance(tunnel_health, dict)
+        else None
+    )
     blob = json.dumps(
         {
             "mode": db.get_safety_mode(),
@@ -496,6 +510,7 @@ def _compute_state_sig(
             "oa": db.oauth_summary(),
             "fleet": fleet,
             "link": link_connected,
+            "tunnel": tunnel_sig,
         },
         sort_keys=True,
     )
@@ -1115,8 +1130,12 @@ def register_console_routes(
     list_tools_fn: Callable[[], Awaitable[list[Any]]],
     node_registry: NodeRegistry | None = None,
     node_worker: NodeWorker | None = None,
+    tunnel_monitor: Any | None = None,
 ) -> Callable[[Request], bool]:
     """Register `/` (Tailnet/local root Console) and `/<pathSecret>/audit` routes."""
+
+    def _tunnel_health() -> dict[str, Any] | None:
+        return tunnel_monitor.snapshot() if tunnel_monitor is not None else None
     fallback_key = secrets.token_bytes(32)
     path_secret = cfg.pathSecret
     audit_path = f"/{path_secret}/audit"
@@ -1321,6 +1340,7 @@ def register_console_routes(
         is_local = auth.is_local_request(request) or (
             cfg.console.tailnetOnly and _plane_allowed(request)
         )
+        tunnel_health = _tunnel_health()
         snapshot = await anyio.to_thread.run_sync(
             lambda: build_console_snapshot(
                 cfg=cfg,
@@ -1337,6 +1357,7 @@ def register_console_routes(
                 audit_limit=audit_limit,
                 node_registry=node_registry,
                 node_worker=node_worker,
+                tunnel_health=tunnel_health,
             )
         )
         registered = await list_tools_fn()
@@ -1462,6 +1483,7 @@ def register_console_routes(
                 latest_ts=latest_ts,
                 node_registry=node_registry,
                 node_worker=node_worker,
+                tunnel_health=tunnel_health,
             )
         )
         html = render_audit_dashboard(
@@ -1487,6 +1509,7 @@ def register_console_routes(
         def _collect() -> dict[str, Any]:
             recent, total = read_audit_fn(paths.audit_dir(), day, 1)
             latest_ts = str(recent[0].get("ts") or "") if recent else ""
+            tunnel_health = _tunnel_health()
             sig = _compute_state_sig(
                 db=db,
                 mounts=mounts,
@@ -1494,6 +1517,7 @@ def register_console_routes(
                 latest_ts=latest_ts,
                 node_registry=node_registry,
                 node_worker=node_worker,
+                tunnel_health=tunnel_health,
             )
             online_nodes = node_registry.live_names() if node_registry is not None else []
             return {
@@ -1504,6 +1528,7 @@ def register_console_routes(
                 "jobs": job_manager.summary_counts(),
                 "workflows": workflow_manager.summary_counts(),
                 "onlineNodes": online_nodes,
+                "tunnelHealth": tunnel_health,
             }
 
         data = await anyio.to_thread.run_sync(_collect)

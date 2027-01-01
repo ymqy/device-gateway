@@ -2813,6 +2813,43 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
             f"{'目录读写规则 →' if zh else 'Directory Rules →'}</button></span>"
         )
     )
+    tunnel_metric = ""
+    th = snapshot.get("tunnel_health")
+    if isinstance(th, dict) and th.get("enabled"):
+        t_state = str(th.get("state") or "unknown")
+        t_err = str(th.get("lastError") or "")
+        t_checked = str(th.get("checkedAt") or "")
+        t_restarts = int(th.get("restarts") or 0)
+        if t_state == "healthy":
+            t_tone, t_label = "ok", ("公网隧道正常" if zh else "Public tunnel OK")
+        elif t_state == "recovering":
+            t_tone, t_label = "warn", ("公网隧道自愈中" if zh else "Tunnel recovering")
+        elif t_state == "starting":
+            t_tone, t_label = "info", ("公网隧道探测中" if zh else "Tunnel probing")
+        elif t_state == "failed":
+            t_tone, t_label = "bad", ("公网隧道自愈失败" if zh else "Tunnel auto-heal failed")
+        else:
+            t_tone, t_label = "bad", ("公网隧道不可达" if zh else "Tunnel unreachable")
+        t_title_parts = [f"{t_label} ({t_state})"]
+        if t_err:
+            t_title_parts.append(t_err)
+        if t_checked:
+            t_title_parts.append(("检查于 " if zh else "checked ") + t_checked)
+        if t_restarts:
+            t_title_parts.append(
+                f"自动重启 {t_restarts} 次" if zh else f"auto-restarts {t_restarts}"
+            )
+        t_suffix = (
+            f" <span class='muted xs'>{_esc(t_state)}</span>"
+            if t_state != "healthy"
+            else ""
+        )
+        tunnel_metric = (
+            f"<span class='status-dot {t_tone}' data-tunnel-state='{_esc(t_state)}' "
+            f"title='{_esc(' · '.join(t_title_parts))}'>"
+            f"<span class='dot {t_tone} pulse'></span>{_esc(t_label)}{t_suffix}</span>"
+            "<span class='sep'>·</span>"
+        )
     status_strip = (
         "<section class='status-strip' aria-label='Global Gateway Status'>"
         "<div class='strip-metrics'>"
@@ -2821,6 +2858,7 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         f"<strong>{online_total} / {device_total}</strong> "
         f"{'节点在线' if zh else 'online'}</span>"
         "<span class='sep'>·</span>"
+        f"{tunnel_metric}"
         f"{client_metric}"
         "<span class='sep'>·</span>"
         f"<span>{'已暴露' if zh else 'Tools'} <strong>{len(tools)}</strong> "
@@ -3448,6 +3486,29 @@ def render_audit_dashboard(
             f"<div class='flash flash-bad'><span>{_esc(flash_err)}</span>"
             "<button type='button' class='flash-close' aria-label='Close'>&times;</button></div>"
         )
+
+    tunnel_health = snapshot.get("tunnel_health")
+    if isinstance(tunnel_health, dict) and tunnel_health.get("enabled"):
+        t_state = str(tunnel_health.get("state") or "unknown")
+        if t_state in ("unhealthy", "recovering", "failed"):
+            t_err = str(tunnel_health.get("lastError") or t_state)
+            t_restarts = int(tunnel_health.get("restarts") or 0)
+            t_last = str(tunnel_health.get("lastRestartAt") or "-")
+            if zh:
+                t_msg = (
+                    f"公网隧道异常：{t_state}（{t_err}）· 自动重启 {t_restarts} 次 · "
+                    f"最近重启 {t_last}"
+                )
+            else:
+                t_msg = (
+                    f"Public tunnel unhealthy: {t_state} ({t_err}) · auto-restarts "
+                    f"{t_restarts} · last restart {t_last}"
+                )
+            t_tone = "flash-bad" if t_state in ("unhealthy", "failed") else "flash-warn"
+            flash_html += (
+                f"<div id='tunnel-health-banner' class='flash {t_tone} flash-tunnel'>"
+                f"<strong>{_esc(t_msg)}</strong></div>"
+            )
 
     logout_btn = (
         "<form method='post' action='' class='inline-form'>"

@@ -571,6 +571,39 @@ def test_render_audit_dashboard_three_layers_sessions_and_xss():
     )
 
 
+def test_render_audit_dashboard_shows_tunnel_health_banner():
+    snap = _sample_snapshot([], audit_total=0)
+    snap["tunnel_health"] = {
+        "enabled": True,
+        "state": "unhealthy",
+        "ok": False,
+        "lastError": "http_530 <unsafe>",
+        "restarts": 2,
+        "lastRestartAt": "2026-12-31T03:44:33+08:00",
+    }
+    html = render_audit_dashboard(snap, day="2026-12-31", show_logout=False, lang="zh")
+    assert "id='tunnel-health-banner'" in html
+    assert "公网隧道异常" in html and "http_530" in html and "自动重启 2 次" in html
+    assert "<unsafe>" not in html and "&lt;unsafe&gt;" in html
+    assert "data-tunnel-state='unhealthy'" in html and "公网隧道不可达" in html
+
+    snap["tunnel_health"] = {
+        "enabled": True,
+        "state": "healthy",
+        "ok": True,
+        "checkedAt": "2026-12-31T16:00:00+08:00",
+        "lastError": None,
+        "cfRay": "abc-LHR",
+        "restarts": 0,
+    }
+    healthy_html = render_audit_dashboard(
+        snap, day="2026-12-31", show_logout=False, lang="zh"
+    )
+    assert "tunnel-health-banner" not in healthy_html
+    assert "data-tunnel-state='healthy'" in healthy_html
+    assert "公网隧道正常" in healthy_html
+
+
 def test_render_audit_dashboard_ux_enhancements():
     entries = [
         {
