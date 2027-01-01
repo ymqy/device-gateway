@@ -226,6 +226,14 @@ class NodeRegistry:
             item["skills"] = list(
                 live_skills if isinstance(live_skills, list) else (meta.get("skills") or [])
             )
+            live_rules = (
+                live.device_info.get("rules")
+                if (live is not None and isinstance(live.device_info, dict))
+                else None
+            )
+            item["rules"] = list(
+                live_rules if isinstance(live_rules, list) else (meta.get("rules") or [])
+            )
             live_roots = (
                 live.device_info.get("roots")
                 if (live is not None and isinstance(live.device_info, dict))
@@ -459,6 +467,7 @@ class NodeRegistry:
             "uptime_seconds": dev_info.get("uptimeSeconds"),
             "disk": dev_info.get("disk") if isinstance(dev_info.get("disk"), dict) else {},
             "skills": list(dev_info.get("skills") or []),
+            "rules": list(dev_info.get("rules") or []),
             "roots": list(dev_info.get("roots") or []),
             "mount_details": sess.mount_details,
             "installed_adapters": sess.installed_adapters,

@@ -215,6 +215,7 @@
     workflows: 'activity',
     security: 'access',
     permissions: 'access',
+    rules: 'access',
   };
   const pageDefaultView = () => ({
     fleet: null,

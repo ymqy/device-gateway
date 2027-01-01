@@ -2854,3 +2854,117 @@ select {
 .jump-highlight {
   animation: jumpHl 1.6s ease;
 }
+
+/* Node-scoped host rules editor */
+.host-rules-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.host-rules-hint {
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--lead-sm);
+}
+
+.host-rules-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.host-rules-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+  padding: 12px 14px;
+}
+
+.host-rules-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.host-rules-title strong {
+  font-size: var(--text-md);
+}
+
+.host-rules-badges {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.host-rule-source {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.host-rule-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.host-rule-path {
+  font-size: var(--text-xs);
+  word-break: break-all;
+}
+
+.host-rule-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.host-rule-textarea {
+  width: 100%;
+  min-height: 260px;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  white-space: pre;
+  tab-size: 2;
+}
+
+.host-rule-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.host-rule-pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 360px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-md);
+  background: var(--bg-topbar);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.host-rule-readonly-note,
+.host-rule-empty {
+  padding: 8px 10px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: var(--r-md);
+  font-size: var(--text-xs);
+  line-height: var(--lead-sm);
+}

@@ -233,3 +233,203 @@ def test_device_info_reports_rules_metadata_without_content(tmp_path: Path):
     assert info["rules"][0]["sha256"] == hashlib.sha256(b"SECRET-RULE-BODY\n").hexdigest()
     assert "SECRET-RULE-BODY" not in json.dumps(info)
     assert rule_files_metadata(cfg) == info["rules"]
+
+
+@pytest.mark.asyncio
+async def test_console_save_host_rule_action_edits_only_configured_files(
+    dg_home: Path, tmp_path: Path
+):
+    from types import SimpleNamespace
+
+    from device_gateway.console.routes import handle_console_action
+    from device_gateway.core import config as paths
+    from device_gateway.core.db import GatewayDB
+
+    paths.ensure_dirs()
+    missing = tmp_path / "nested" / "AGENTS.md"
+    remote_file = tmp_path / "oneplus-16.md"
+    remote_file.write_text("OLD-REMOTE\n", encoding="utf-8")
+    cfg = Config(
+        deviceName="hub-mini",
+        rulesFiles=[str(missing)],
+        remoteNodes={
+            "oneplus-16": RemoteNodeConfig(
+                url="https://example.com/mcp",
+                rulesFiles=[str(remote_file)],
+            )
+        },
+    )
+    db = GatewayDB(paths.gateway_db())
+    audited: list[dict] = []
+
+    async def save(**form: str) -> tuple[str, str]:
+        return await handle_console_action(
+            action="save_host_rule",
+            form=form,
+            db=db,
+            job_manager=SimpleNamespace(),  # type: ignore[arg-type]
+            workflow_manager=SimpleNamespace(),  # type: ignore[arg-type]
+            record_audit_fn=audited.append,
+            hub_self_name="hub-mini",
+            lang="zh",
+            cfg=cfg,
+        )
+
+    try:
+        ok, err = await save(
+            rule_node="hub-mini",
+            rule_file=str(missing),
+            content="NEW-SELF-RULE\n",
+        )
+        assert ok and not err
+        assert missing.read_text(encoding="utf-8") == "NEW-SELF-RULE\n"
+        assert audited[-1]["tool"] == "console.host_rule_save"
+        assert audited[-1]["ok"] is True
+        assert audited[-1]["args"]["node"] == "hub-mini"
+        assert "NEW-SELF-RULE" not in json.dumps(audited[-1])
+
+        ok, err = await save(
+            rule_node="oneplus-16",
+            rule_file=str(remote_file),
+            content="REMOTE-NEW\n",
+        )
+        assert ok and not err
+        assert remote_file.read_text(encoding="utf-8") == "REMOTE-NEW\n"
+        assert (
+            read_rules_for([str(remote_file)], device="oneplus-16")["rules"][0]["text"]
+            == "REMOTE-NEW\n"
+        )
+
+        # Worker nodes' rules are managed on the worker, never written by the Hub console.
+        ok, err = await save(
+            rule_node="macbook",
+            rule_file=str(remote_file),
+            content="SHOULD-NOT-WRITE\n",
+        )
+        assert not ok and "本机维护" in err
+        assert remote_file.read_text(encoding="utf-8") == "REMOTE-NEW\n"
+
+        # Paths outside configured rulesFiles are rejected.
+        secret = tmp_path / "secret.md"
+        ok, err = await save(
+            rule_node="oneplus-16",
+            rule_file=str(secret),
+            content="TOP-SECRET\n",
+        )
+        assert not ok and "rulesFiles" in err
+        assert not secret.exists()
+        assert not any("TOP-SECRET" in json.dumps(e) for e in audited)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_console_save_host_rule_follows_symlink_without_replacing_it(
+    dg_home: Path, tmp_path: Path
+):
+    from types import SimpleNamespace
+
+    from device_gateway.console.routes import handle_console_action
+    from device_gateway.core import config as paths
+    from device_gateway.core.db import GatewayDB
+
+    paths.ensure_dirs()
+    target = tmp_path / "real-rules.md"
+    target.write_text("T1\n", encoding="utf-8")
+    link = tmp_path / "AGENTS.md"
+    link.symlink_to(target)
+    cfg = Config(deviceName="hub-mini", rulesFiles=[str(link)])
+    db = GatewayDB(paths.gateway_db())
+    try:
+        ok, err = await handle_console_action(
+            action="save_host_rule",
+            form={
+                "rule_node": "hub-mini",
+                "rule_file": str(link),
+                "content": "T2\n",
+            },
+            db=db,
+            job_manager=SimpleNamespace(),  # type: ignore[arg-type]
+            workflow_manager=SimpleNamespace(),  # type: ignore[arg-type]
+            hub_self_name="hub-mini",
+            lang="zh",
+            cfg=cfg,
+        )
+        assert ok and not err
+        assert link.is_symlink()
+        assert target.read_text(encoding="utf-8") == "T2\n"
+    finally:
+        db.close()
+
+
+def test_render_host_rules_section_escapes_content_and_marks_readonly_sources():
+    from device_gateway.console.renderer import _render_host_rules_section
+
+    snapshot = {
+        "host_rules": [
+            {
+                "node": "hub-mini",
+                "role": "hub",
+                "editable": True,
+                "enabled": True,
+                "online": True,
+                "sources": [
+                    {
+                        "source": "file",
+                        "configured": "~/.agents/AGENTS.md",
+                        "path": "/tmp/AGENTS.md",
+                        "exists": True,
+                        "bytes": 20,
+                        "mtime": "2027-01-01T00:00:00Z",
+                        "sha256": "abcdef1234567890",
+                        "text": "</textarea><script>alert(1)</script>\n",
+                    }
+                ],
+            },
+            {
+                "node": "oneplus-16",
+                "role": "remote",
+                "editable": True,
+                "enabled": True,
+                "online": True,
+                "sources": [
+                    {
+                        "source": "mcp-instructions",
+                        "configured": "mcp:instructions",
+                        "path": "mcp://instructions",
+                        "exists": True,
+                        "bytes": 18,
+                        "sha256": "1234567890abcdef",
+                        "text": "MCP <b>INSTRUCTIONS</b>",
+                    }
+                ],
+            },
+            {
+                "node": "macbook",
+                "role": "worker",
+                "editable": False,
+                "enabled": True,
+                "online": True,
+                "sources": [
+                    {
+                        "source": "file",
+                        "configured": "~/.agents/AGENTS.md",
+                        "path": "/Users/anon/.agents/AGENTS.md",
+                        "exists": True,
+                        "bytes": 8459,
+                        "mtime": "2027-01-01T00:00:00Z",
+                        "sha256": "fedcba0987654321",
+                    }
+                ],
+            },
+        ]
+    }
+    html = _render_host_rules_section(snapshot, "2027-01-01", "zh")
+    assert "节点规则" in html or "Hub 本机" in html
+    assert "save_host_rule" in html
+    assert "&lt;/textarea&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in html
+    assert "</textarea><script>" not in html
+    assert "MCP &lt;b&gt;INSTRUCTIONS&lt;/b&gt;" in html
+    assert "只读展示元数据" in html
+    # Only the editable file source renders a save form.
+    assert html.count("name='action' value='save_host_rule'") == 1

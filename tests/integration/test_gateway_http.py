@@ -98,18 +98,17 @@ def test_approve_security_guards_and_audit_web_ui(dg_home):
         assert c.post(f"/{SECRET}/audit", data={"password": PASSWORD}).status_code == 429
 
     # Fresh gateway with separate rate-limit window: verify Owner login + audit rendering
-    with running_gateway(dg_home / "gw2", env_extra={"DG_AUTH": "on"}) as gw2, httpx.Client(
-        base_url=gw2.base
-    ) as c2:
+    with (
+        running_gateway(dg_home / "gw2", env_extra={"DG_AUTH": "on"}) as gw2,
+        httpx.Client(base_url=gw2.base) as c2,
+    ):
         tok, _ = full_oauth_flow(c2)
         c2.post(
             f"/{SECRET}/mcp",
             headers={"Authorization": f"Bearer {tok['access_token']}"},
         )
         assert c2.post(f"/{SECRET}/audit", data={"password": "bad"}).status_code == 401
-        login = c2.post(
-            f"/{SECRET}/audit", data={"password": PASSWORD}, follow_redirects=False
-        )
+        login = c2.post(f"/{SECRET}/audit", data={"password": PASSWORD}, follow_redirects=False)
         assert login.status_code == 303
         assert "day=" not in (login.headers.get("location") or "")
 
@@ -200,9 +199,7 @@ def test_approve_security_guards_and_audit_web_ui(dg_home):
             == 403
         )
 
-        logout = c2.post(
-            f"/{SECRET}/audit", data={"action": "logout"}, follow_redirects=False
-        )
+        logout = c2.post(f"/{SECRET}/audit", data={"action": "logout"}, follow_redirects=False)
         assert logout.status_code == 303
         assert "请输入 Owner 密码" in c2.get(f"/{SECRET}/audit").text
         assert (
@@ -359,6 +356,93 @@ async def test_node_scoped_rules_read_fresh_over_mcp(dg_home, tmp_path: Path):
         assert "HOST-RULE-TAIL" not in json.dumps(audits)
 
 
+def test_console_host_rules_editor_saves_fresh_rules(dg_home, tmp_path: Path):
+    rules_file = tmp_path / "AGENTS.md"
+    rules_file.write_text("SELF-RULES-V1\n", encoding="utf-8")
+    remote_file = tmp_path / "oneplus-16.md"
+    remote_file.write_text("PHONE-RULES-V1\n", encoding="utf-8")
+
+    with (
+        running_gateway(
+            dg_home,
+            env_extra={"DG_AUTH": "on"},
+            config_extra={
+                "rulesFiles": [str(rules_file)],
+                "remoteNodes": {
+                    "oneplus-16": {
+                        "url": "http://127.0.0.1:1/mcp",
+                        "enabled": False,
+                        "readOnlyTools": [],
+                        "rulesFiles": [str(remote_file)],
+                    }
+                },
+            },
+        ) as gw,
+        httpx.Client(base_url=gw.base) as c,
+    ):
+        login = c.post(f"/{SECRET}/audit", data={"password": PASSWORD}, follow_redirects=False)
+        assert login.status_code == 303
+
+        page = c.get(f"/{SECRET}/audit?view=rules").text
+        assert "data-view='rules'" in page and "data-view-panel='rules'" in page
+        assert "SELF-RULES-V1" in page and "PHONE-RULES-V1" in page
+        assert "save_host_rule" in page
+
+        r = c.post(
+            f"/{SECRET}/audit",
+            data={
+                "action": "save_host_rule",
+                "view": "rules",
+                "rule_node": DEVICE,
+                "rule_file": str(rules_file),
+                "content": "SELF-RULES-V2-<unsafe>\n",
+            },
+            follow_redirects=False,
+        )
+        assert r.status_code == 303 and "view=rules" in (r.headers.get("location") or "")
+        assert rules_file.read_text(encoding="utf-8") == "SELF-RULES-V2-<unsafe>\n"
+
+        r2 = c.post(
+            f"/{SECRET}/audit",
+            data={
+                "action": "save_host_rule",
+                "view": "rules",
+                "rule_node": "oneplus-16",
+                "rule_file": str(remote_file),
+                "content": "PHONE-RULES-V2\n",
+            },
+            follow_redirects=False,
+        )
+        assert r2.status_code == 303
+        assert remote_file.read_text(encoding="utf-8") == "PHONE-RULES-V2\n"
+
+        page2 = c.get(f"/{SECRET}/audit?view=rules").text
+        assert "SELF-RULES-V2-&lt;unsafe&gt;" in page2
+        assert "PHONE-RULES-V2" in page2
+
+        bad = c.post(
+            f"/{SECRET}/audit",
+            data={
+                "action": "save_host_rule",
+                "view": "rules",
+                "rule_node": "oneplus-16",
+                "rule_file": str(tmp_path / "not-configured.md"),
+                "content": "SHOULD-NOT-EXIST\n",
+            },
+            follow_redirects=False,
+        )
+        assert bad.status_code == 303 and "err=" in (bad.headers.get("location") or "")
+        assert not (tmp_path / "not-configured.md").exists()
+
+        audits = read_audit_lines(gw.home)
+        save_entries = [e for e in audits if e.get("tool") == "console.host_rule_save"]
+        assert len(save_entries) == 2
+        assert all(e["ok"] is True for e in save_entries)
+        assert any(e["args"]["node"] == "oneplus-16" for e in save_entries)
+        dumped = json.dumps(save_entries)
+        assert "SELF-RULES-V2" not in dumped and "PHONE-RULES-V2" not in dumped
+
+
 def test_shots_route_serves_and_sweeps(dg_home):
     with running_gateway(dg_home) as gw, httpx.Client(base_url=gw.base, timeout=5) as c:
         shots = dg_home / "shots"
@@ -438,18 +522,14 @@ async def test_audit_local_vs_remote_shell_visibility(dg_home):
         assert "topsecret999" not in local_html
 
         # Proxied request (Cloudflare Tunnel header) hides shell commands completely
-        remote_cf = c.get(
-            f"/{SECRET}/audit", headers={"CF-Connecting-IP": "203.0.113.5"}
-        ).text
+        remote_cf = c.get(f"/{SECRET}/audit", headers={"CF-Connecting-IP": "203.0.113.5"}).text
         assert "远端视图 · Shell 命令已隐藏" in remote_cf
         assert "local-vis-marker" not in remote_cf
         assert "topsecret999" not in remote_cf
         assert "5 words" in remote_cf
 
         # Non-loopback Host header also forces remote privacy posture
-        remote_host = c.get(
-            f"/{SECRET}/audit", headers={"Host": "device.example.com"}
-        ).text
+        remote_host = c.get(f"/{SECRET}/audit", headers={"Host": "device.example.com"}).text
         assert "远端视图 · Shell 命令已隐藏" in remote_host
         assert "local-vis-marker" not in remote_host
         assert "topsecret999" not in remote_host

@@ -93,7 +93,7 @@ dg up
 | 能力域 | 代表工具 | 核心特性 |
 | :--- | :--- | :--- |
 | 设备与终端 | `device.info`、`shell.exec` | 汇报设备工况、锁屏状态、隧道状态、安全档位与已授权节点拓扑；命令经四区策略引擎、敏感路径守卫与 `rm` 废纸篓垫片保护，超长输出自动落盘保存完整副本 |
-| 节点规则与技能 | `rules.list`、`rules.read`、`skill.list` | 规则与技能归属被控节点：`rules.read` 由目标节点每次实时读取本机 `rulesFiles`（如 `AGENTS.md`，不截断、不缓存启动快照），`device.info` 汇报规则文件 hash；虚拟 `remoteNodes` 同样支持——在 Hub 配置 `remoteNodes.<name>.rulesFiles` 并由 Hub 实时读取，同时自动纳入远端 MCP `initialize` 返回的 `instructions`（`mcp:instructions` 源）；Hub 客户端控制哪台机器就读取哪台的规则，各节点互不串用 |
+| 节点规则与技能 | `rules.list`、`rules.read`、`skill.list` | 规则与技能归属被控节点：`rules.read` 由目标节点每次实时读取本机 `rulesFiles`（如 `AGENTS.md`，不截断、不缓存启动快照），`device.info` 汇报规则文件 hash；虚拟 `remoteNodes` 同样支持——在 Hub 配置 `remoteNodes.<name>.rulesFiles` 并由 Hub 实时读取，同时自动纳入远端 MCP `initialize` 返回的 `instructions`（`mcp:instructions` 源）；Web 控制台「授权与安全 → 节点规则」可直接编辑保存 Hub 本机与虚拟 remoteNode 的 Hub 侧规则文件，保存后下次 `rules.read` 立即生效；Hub 客户端控制哪台机器就读取哪台的规则，各节点互不串用 |
 | 文件与视觉 OCR | `fs.read`、`fs.write`、`fs.edit`、`fs.undo`、`fs.list`、`fs.search` | 支持尾部偏移、行区间切片、批量读取与 `ocr=True` 原生 Apple Vision 图片识字；写入与编辑自动留存 SHA-256 快照并支持缩进自适应匹配与回滚 |
 | 下游 MCP 挂载 | `mount.tools`、`mount.call`、`gui.*` | 声明式挂载任意 stdio MCP（macOS 默认集成 `lcu mcp` 并在空闲后自动重置 REPL，远端工作节点的挂载工具亦可经 Hub 透明路由调用） |
 | 异步作业与技能 | `job.start`、`job.wait`、`job.status`、`job.output`、`job.cancel`、`job.list`、`skill.list`、`skill.run` | 编排 `codex`、`opencode`、`claude` 及内置 `shell`，支持 Git Worktree 隔离、会话续接、隐式 Git 快照引用与运行期自动 `caffeinate` 防休眠 |

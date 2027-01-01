@@ -362,8 +362,7 @@ def _render_safety_segmented(safety_mode: str, day: str, lang: str) -> str:
     for mode_val, label, tone_cls in items:
         if mode_val == safety_mode:
             segs.append(
-                f"<span class='seg-btn active {tone_cls}' aria-pressed='true'>"
-                f"{_esc(label)}</span>"
+                f"<span class='seg-btn active {tone_cls}' aria-pressed='true'>{_esc(label)}</span>"
             )
         else:
             segs.append(
@@ -393,9 +392,7 @@ def _render_snapshot_actions(
         out.append(_pill("已还原" if zh else "Restored", "ok"))
     else:
         view_input = (
-            f"<input type='hidden' name='view' value='{_esc(return_view)}'>"
-            if return_view
-            else ""
+            f"<input type='hidden' name='view' value='{_esc(return_view)}'>" if return_view else ""
         )
         out.append(
             f"<form method='post' action='?day={_esc(day)}' class='inline-form' "
@@ -514,9 +511,7 @@ def _render_workflows_section(workflows: list[dict[str, Any]], day: str, lang: s
         )
         out_txt = w.get("error") or w.get("result_json") or ""
         progress_bar = (
-            f"<div class='meter'><span style='width:{pct}%'></span></div>"
-            if total_steps
-            else ""
+            f"<div class='meter'><span style='width:{pct}%'></span></div>" if total_steps else ""
         )
         wf_dur = _fmt_elapsed(w.get("created_at"), w.get("finished_at"), st_str, lang)
         wf_title = str(w.get("name") or f"workflow · {done_steps}/{total_steps}")
@@ -610,9 +605,7 @@ def _render_jobs_section(
             lineage.append(f"<span class='mono-tag'>{_esc(j['model'])}</span>")
 
         j_node = str(j.get("node") or "").strip()
-        j_node_input = (
-            f"<input type='hidden' name='node' value='{_esc(j_node)}'>" if j_node else ""
-        )
+        j_node_input = f"<input type='hidden' name='node' value='{_esc(j_node)}'>" if j_node else ""
         cancel_btn = ""
         if st_str in ("running", "queued"):
             cancel_btn = (
@@ -678,10 +671,7 @@ def _render_jobs_section(
             f"{_esc(t(lang, 'no_jobs'))}</div>"
         )
     )
-    return (
-        "<div class='hide' data-sec='jobs' data-view-panel='jobs'>"
-        f"{body}</div>"
-    )
+    return f"<div class='hide' data-sec='jobs' data-view-panel='jobs'>{body}</div>"
 
 
 def _render_telemetry_strip(summary: dict[str, Any], lang: str) -> str:
@@ -702,13 +692,11 @@ def _render_telemetry_strip(summary: dict[str, Any], lang: str) -> str:
         tot_h = max(12, round(tot / max_h * 48))
         fail_h = round(fail_n / tot * tot_h) if fail_n else 0
         ok_h = max(0, tot_h - fail_h)
-        title = (
-            f"{hr:02d}:00–{hr:02d}:59 · {tot} {'次调用' if zh else 'calls'}"
-            + (f" ({fail_n} {'异常' if zh else 'failed'})" if fail_n else "")
+        title = f"{hr:02d}:00–{hr:02d}:59 · {tot} {'次调用' if zh else 'calls'}" + (
+            f" ({fail_n} {'异常' if zh else 'failed'})" if fail_n else ""
         )
-        segs = (
-            (f"<span class='hbar-fail' style='height:{fail_h}px'></span>" if fail_h else "")
-            + (f"<span class='hbar-ok' style='height:{ok_h}px'></span>" if ok_h else "")
+        segs = (f"<span class='hbar-fail' style='height:{fail_h}px'></span>" if fail_h else "") + (
+            f"<span class='hbar-ok' style='height:{ok_h}px'></span>" if ok_h else ""
         )
         bars.append(
             f"<button type='button' class='hbar' data-ahour='{hr}' title='{_esc(title)}'>"
@@ -790,8 +778,7 @@ def _render_date_nav(day: str, available_days: list[str], lang: str) -> str:
     prev_href = "?view=sessions" if prev_day == today else f"?day={_esc(prev_day)}&view=sessions"
     next_href = "?view=sessions" if next_day == today else f"?day={_esc(next_day)}&view=sessions"
     today_btn = (
-        f"<a class='btn btn-sm btn-primary' href='?view=sessions'>"
-        f"{_esc(t(lang, 'today'))}</a>"
+        f"<a class='btn btn-sm btn-primary' href='?view=sessions'>{_esc(t(lang, 'today'))}</a>"
         if day != today
         else ""
     )
@@ -813,9 +800,7 @@ def _render_date_nav(day: str, available_days: list[str], lang: str) -> str:
             f"{''.join(opts)}</select>"
         )
     day_short = day[5:] if len(day) == 10 else day
-    day_disp = (
-        f"{'今天' if zh else 'Today'} · {day_short}" if day == today else day
-    )
+    day_disp = f"{'今天' if zh else 'Today'} · {day_short}" if day == today else day
     return (
         "<div class='actions' style='gap:6px'>"
         f"{jump_html}"
@@ -873,9 +858,7 @@ def _render_audit_section(
     if shell_commands_logged:
         redact_pill = _pill("Shell 命令明文" if zh else "Shell cmds logged", "warn")
     elif viewer_local:
-        redact_pill = _pill(
-            "本地审查 · 密钥脱敏" if zh else "Local view · secrets masked", "ok"
-        )
+        redact_pill = _pill("本地审查 · 密钥脱敏" if zh else "Local view · secrets masked", "ok")
     else:
         redact_pill = _pill(
             "远端视图 · Shell 命令已隐藏" if zh else "Remote view · shell hidden", "warn"
@@ -911,15 +894,9 @@ def _render_audit_section(
     sid_map = job_sid_map or {}
     for item in formatted:
         cur_epoch = item["ts_epoch"]
-        if (
-            prev_epoch is not None
-            and cur_epoch is not None
-            and abs(prev_epoch - cur_epoch) >= 300
-        ):
+        if prev_epoch is not None and cur_epoch is not None and abs(prev_epoch - cur_epoch) >= 300:
             gap_txt = _gap_label(abs(prev_epoch - cur_epoch), lang)
-            rows.append(
-                f"<tr class='gap-row'><td colspan='3'>── {_esc(gap_txt)} ──</td></tr>"
-            )
+            rows.append(f"<tr class='gap-row'><td colspan='3'>── {_esc(gap_txt)} ──</td></tr>")
         prev_epoch = cur_epoch
 
         ok_flag = item["ok"]
@@ -978,18 +955,13 @@ def _render_audit_section(
         err_box = ""
         if not ok_flag and (item["error_headline"] or rule_html):
             box_cls = "hint-inline" if is_hint else "err-inline"
-            err_box = (
-                f"<div class='{box_cls}'>"
-                f"{rule_html} {_esc(item['error_headline'])}</div>"
-            )
+            err_box = f"<div class='{box_cls}'>{rule_html} {_esc(item['error_headline'])}</div>"
 
         drawer_parts: list[str] = []
         if item["raw_args_json"]:
             drawer_parts.append(f"<pre class='term'>{_esc(item['raw_args_json'])}</pre>")
         if item["error_full"] and item["error_full"] != item["error_headline"]:
-            drawer_parts.append(
-                f"<pre class='term'># Error\n{_esc(item['error_full'])}</pre>"
-            )
+            drawer_parts.append(f"<pre class='term'># Error\n{_esc(item['error_full'])}</pre>")
         raw_drawer = (
             f"<details class='raw-drawer'><summary>{_esc(t(lang, 'raw_payload'))}</summary>"
             f"{''.join(drawer_parts)}</details>"
@@ -1021,9 +993,7 @@ def _render_audit_section(
         row_cls = " hint" if is_hint else (" fail" if is_hard_fail else "")
         sum_txt = str(item.get("summary") or "").strip()
         sum_html = (
-            f"<div class='act-sum'>{_esc(sum_txt)}</div>"
-            if (sum_txt and sum_txt != "-")
-            else ""
+            f"<div class='act-sum'>{_esc(sum_txt)}</div>" if (sum_txt and sum_txt != "-") else ""
         )
         rows.append(
             f"<tr class='audit-row{row_cls}' "
@@ -1172,9 +1142,7 @@ def _render_protocol_layer(snapshot: dict[str, Any], lang: str) -> str:
     if shell_logged:
         shell_pill = _pill("Shell 命令明文" if zh else "Cmds logged", "warn")
     elif viewer_local:
-        shell_pill = _pill(
-            "本地审查 · 密钥脱敏" if zh else "Local view · secrets masked", "ok"
-        )
+        shell_pill = _pill("本地审查 · 密钥脱敏" if zh else "Local view · secrets masked", "ok")
     else:
         shell_pill = _pill(
             "远端视图 · Shell 命令已隐藏" if zh else "Remote view · shell hidden", "warn"
@@ -1200,9 +1168,7 @@ def _render_protocol_layer(snapshot: dict[str, Any], lang: str) -> str:
     if has_fleet:
         device_total = 1 + len(fleet_nodes)
         online_total = 1 + sum(1 for n in fleet_nodes if n.get("online"))
-        head_meta = (
-            f"{online_total}/{device_total} {'台设备在线' if zh else 'devices online'}"
-        )
+        head_meta = f"{online_total}/{device_total} {'台设备在线' if zh else 'devices online'}"
         card1_label = "统一入口与多机网格" if zh else "Unified Ingress & Fleet Mesh"
         card1_val = f"{_pill(transport, 'info')}{_pill('Reverse WS Mesh', 'acc')}"
         node_ep = (
@@ -1227,9 +1193,7 @@ def _render_protocol_layer(snapshot: dict[str, Any], lang: str) -> str:
                 "warn",
             )
         else:
-            roots_title = (
-                "全舰队默认四区安全基线" if zh else "Fleet Default 4-Zone Baseline"
-            )
+            roots_title = "全舰队默认四区安全基线" if zh else "Fleet Default 4-Zone Baseline"
             roots_pill = _pill(
                 "全舰队四区安全基线" if zh else "Fleet 4-Zone Baseline",
                 "ok",
@@ -1302,9 +1266,7 @@ def _render_protocol_layer(snapshot: dict[str, Any], lang: str) -> str:
 
 def _render_capabilities_layer(snapshot: dict[str, Any], lang: str) -> str:
     zh = lang != "en"
-    cap_profiles = [
-        p for p in (snapshot.get("capability_profiles") or []) if isinstance(p, dict)
-    ]
+    cap_profiles = [p for p in (snapshot.get("capability_profiles") or []) if isinstance(p, dict)]
     all_node_names = [str(p["name"]) for p in cap_profiles]
 
     def _render_pane_parts(
@@ -1322,8 +1284,10 @@ def _render_capabilities_layer(snapshot: dict[str, Any], lang: str) -> str:
             st = str(dom["status"])
             if st in ("ready", "connected"):
                 st_tone = "ok"
-                st_lbl = _STATE_ZH.get("READY" if st == "ready" else "connected", st) if zh else (
-                    "Ready" if st == "ready" else "Connected"
+                st_lbl = (
+                    _STATE_ZH.get("READY" if st == "ready" else "connected", st)
+                    if zh
+                    else ("Ready" if st == "ready" else "Connected")
                 )
             elif st in ("limited", "restarting"):
                 st_tone = "warn"
@@ -1388,9 +1352,7 @@ def _render_capabilities_layer(snapshot: dict[str, Any], lang: str) -> str:
         )
         ready_n = sum(1 for d in pane_domains if str(d["status"]) in ("ready", "connected"))
         dom_sum = (
-            f" · {ready_n}/{len(pane_domains)} {'就绪' if zh else 'ready'}"
-            if pane_domains
-            else ""
+            f" · {ready_n}/{len(pane_domains)} {'就绪' if zh else 'ready'}" if pane_domains else ""
         )
         full_sum = f"{prefix_lbl}{cap_sum}{dom_sum}"
         return "".join(groups), full_sum
@@ -1407,9 +1369,7 @@ def _render_capabilities_layer(snapshot: dict[str, Any], lang: str) -> str:
             f"{'全部设备汇总' if zh else 'All Devices'} "
             f"<span class='nav-count'>{len(all_tools)}</span></button>"
         ]
-        panes = [
-            f"<div data-cap-pane='all' data-cap-sum='{_esc(all_sum)}'>{all_body}</div>"
-        ]
+        panes = [f"<div data-cap-pane='all' data-cap-sum='{_esc(all_sum)}'>{all_body}</div>"]
         for prof in cap_profiles:
             pname = str(prof["name"])
             p_online = bool(prof.get("online"))
@@ -1466,9 +1426,7 @@ def _render_timeline_item(
     cat = item["category"]
     tool = item["tool"]
     sid_map = job_sid_map or {}
-    rule_html = (
-        _pill(f"rule: {item['rule']}", "warn" if is_hint else "bad") if item["rule"] else ""
-    )
+    rule_html = _pill(f"rule: {item['rule']}", "warn" if is_hint else "bad") if item["rule"] else ""
     chip_parts: list[str] = []
     for kind, lbl, fval in item["chips"]:
         if kind in ("session", "win", "pid"):
@@ -1574,17 +1532,13 @@ def _render_session_detail(
     status_tone = "ok" if st == "active" else ("bad" if st == "error" else "info")
     dur_lbl, _, _ = format_duration_ms(s["total_duration_ms"])
     shown_nodes = set(s.get("nodes") or [])
-    ctx_pills = "".join(
-        _pill(c, "pill-muted") for c in s["context_chips"] if c not in shown_nodes
-    )
+    ctx_pills = "".join(_pill(c, "pill-muted") for c in s["context_chips"] if c not in shown_nodes)
 
     ctrl_btns: list[str] = []
     if s["kind"] == "job":
         latest_j = s["job_turns"][-1]
         lj_node = str(latest_j.get("node") or "").strip()
-        lj_node_in = (
-            f"<input type='hidden' name='node' value='{_esc(lj_node)}'>" if lj_node else ""
-        )
+        lj_node_in = f"<input type='hidden' name='node' value='{_esc(lj_node)}'>" if lj_node else ""
         if latest_j["state"] in ("running", "queued"):
             ctrl_btns.append(
                 "<form method='post' action='' class='inline-form' "
@@ -1600,9 +1554,7 @@ def _render_session_detail(
     elif s["kind"] == "workflow" and s.get("workflow_data"):
         wf = s["workflow_data"]
         wf_node = str(wf.get("node") or "").strip()
-        wf_node_in = (
-            f"<input type='hidden' name='node' value='{_esc(wf_node)}'>" if wf_node else ""
-        )
+        wf_node_in = f"<input type='hidden' name='node' value='{_esc(wf_node)}'>" if wf_node else ""
         if wf["state"] == "running":
             ctrl_btns.append(
                 "<form method='post' action='' class='inline-form' "
@@ -1629,11 +1581,7 @@ def _render_session_detail(
 
     spot = s["latest_step"]
     spot_is_hint = bool(spot.get("is_hint"))
-    spot_cls = (
-        " live"
-        if s["is_live"]
-        else ("" if (spot["ok"] or spot_is_hint) else " err")
-    )
+    spot_cls = " live" if s["is_live"] else ("" if (spot["ok"] or spot_is_hint) else " err")
     spot_lbl = t(lang, "spot_live") if s["is_live"] else t(lang, "spot_latest")
     spot_extra = ""
     if spot.get("error_headline"):
@@ -1644,15 +1592,11 @@ def _render_session_detail(
             f"<div class='muted sm' style='margin-top:4px'>{_esc(spot['result_snippet'])}</div>"
         )
     spot_tone = (
-        "ok"
-        if s["is_live"]
-        else ("warn" if spot_is_hint else ("bad" if not spot["ok"] else "acc"))
+        "ok" if s["is_live"] else ("warn" if spot_is_hint else ("bad" if not spot["ok"] else "acc"))
     )
     spot_sum = str(spot.get("summary") or "").strip()
     spot_sum_html = (
-        f"<div class='act-sum'>{_esc(spot_sum)}</div>"
-        if (spot_sum and spot_sum != "-")
-        else ""
+        f"<div class='act-sum'>{_esc(spot_sum)}</div>" if (spot_sum and spot_sum != "-") else ""
     )
     spotlight = (
         f"<div class='spotlight-box{spot_cls}'>"
@@ -1743,11 +1687,7 @@ def _render_session_detail(
                 + f"<details class='raw-drawer'><summary>{_esc(t(lang, 'prompt_out'))}"
                 "</summary>"
                 f"<pre class='term'># Prompt\n{_esc(j.get('prompt', ''))}</pre>"
-                + (
-                    f"<pre class='term'># Output / Log\n{_esc(out_txt)}</pre>"
-                    if out_txt
-                    else ""
-                )
+                + (f"<pre class='term'># Output / Log\n{_esc(out_txt)}</pre>" if out_txt else "")
                 + "</details></div>"
             )
         audit_trace = ""
@@ -1855,14 +1795,10 @@ def _render_session_detail(
     if s_clients := (s.get("clients") or []):
         c_sep = "、" if zh else ", "
         c_tone = "pill-muted" if s["kind"] == "console_admin" else "info"
-        prov_pills.append(
-            _pill(f"{'调用方' if zh else 'Caller'}: {c_sep.join(s_clients)}", c_tone)
-        )
+        prov_pills.append(_pill(f"{'调用方' if zh else 'Caller'}: {c_sep.join(s_clients)}", c_tone))
     if s_nodes := (s.get("nodes") or []):
         n_sep = "、" if zh else ", "
-        prov_pills.append(
-            _pill(f"{'目标设备' if zh else 'Devices'}: {n_sep.join(s_nodes)}", "acc")
-        )
+        prov_pills.append(_pill(f"{'目标设备' if zh else 'Devices'}: {n_sep.join(s_nodes)}", "acc"))
     if hint_n := int(s.get("hint_count") or 0):
         prov_pills.append(_pill(f"{hint_n} {'参数提示' if zh else 'param hints'}", "warn"))
     return (
@@ -2090,7 +2026,7 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
         roots_banner = (
             "<div class='flash flash-warn'><div>"
             f"<strong>{'本地 roots 白名单限制生效中' if zh else 'Local roots restriction active'}"
-            f"</strong>：{ _esc(items_txt)}。"
+            f"</strong>：{_esc(items_txt)}。"
             + (
                 "超出该机器本地 roots 的目录在未添加自定义覆盖规则前不可访问"
                 "（如需统一走下方四区基线，可将该机器 config.jsonc 中 roots 设为空 []）。"
@@ -2179,8 +2115,10 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
             if not has_fleet:
                 return f"<span class='mono-tag'>{_esc(lbl)}</span>"
             dot_c = "ok" if node_online else "warn"
-            tip = ("已同步" if node_online else "离线待同步") if zh else (
-                "Synced" if node_online else "Pending offline"
+            tip = (
+                ("已同步" if node_online else "离线待同步")
+                if zh
+                else ("Synced" if node_online else "Pending offline")
             )
             return (
                 f"<span class='status-dot {dot_c}' title='{_esc(tip)}'>"
@@ -2245,8 +2183,7 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
                 ]
             )
             actions_td = (
-                "<td class='col-right'>"
-                f"<div class='actions' style='gap:4px'>{actions}</div></td>"
+                f"<td class='col-right'><div class='actions' style='gap:4px'>{actions}</div></td>"
             )
         rows_html.append(
             "<tr>"
@@ -2326,9 +2263,7 @@ def _render_permissions_section(snapshot: dict[str, Any], day: str, lang: str) -
                 else ("离线 · 静态估算" if zh else "Offline · Static")
             )
             sim_opts.append(f"<option value='{_esc(nm)}'>{_esc(nm)}（{st}）</option>")
-        sim_node_select = (
-            f"<select id='perm-check-node'>{''.join(sim_opts)}</select>"
-        )
+        sim_node_select = f"<select id='perm-check-node'>{''.join(sim_opts)}</select>"
 
     sim_html = (
         "<section class='path-tester' aria-label='Path Access Simulator'>"
@@ -2726,15 +2661,9 @@ def _render_self_service_modals(snapshot: dict[str, Any], lang: str) -> str:
         else "Isolated Per-Device URLs (Recommended)"
     )
     sec2_title = (
-        "多机统一总入口（授权时按需勾选多台设备）"
-        if zh
-        else "Unified Multi-Device Root URL"
+        "多机统一总入口（授权时按需勾选多台设备）" if zh else "Unified Multi-Device Root URL"
     )
-    pair_prompt = (
-        "在手机或其他未登录浏览器上批准授权？"
-        if zh
-        else "Approving on another device?"
-    )
+    pair_prompt = "在手机或其他未登录浏览器上批准授权？" if zh else "Approving on another device?"
     connect_modal = (
         "<div id='connect-ai-modal' class='modal-backdrop hide' role='dialog' aria-modal='true'>"
         "<div class='modal-card'>"
@@ -2839,11 +2768,7 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
             t_title_parts.append(
                 f"自动重启 {t_restarts} 次" if zh else f"auto-restarts {t_restarts}"
             )
-        t_suffix = (
-            f" <span class='muted xs'>{_esc(t_state)}</span>"
-            if t_state != "healthy"
-            else ""
-        )
+        t_suffix = f" <span class='muted xs'>{_esc(t_state)}</span>" if t_state != "healthy" else ""
         tunnel_metric = (
             f"<span class='status-dot {t_tone}' data-tunnel-state='{_esc(t_state)}' "
             f"title='{_esc(' · '.join(t_title_parts))}'>"
@@ -2901,9 +2826,7 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
             + "</div>"
         )
 
-    def _node_valve_html(
-        target_name: str, base_m: str, eff_m: str, lease_active: bool
-    ) -> str:
+    def _node_valve_html(target_name: str, base_m: str, eff_m: str, lease_active: bool) -> str:
         track_tone = (
             "tone-ok"
             if eff_m == "normal"
@@ -2948,8 +2871,11 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         }
         label = labels.get(state, labels["unknown"])[0 if zh else 1]
         deadline = gui.get("releaseAt")
-        seconds = (max(0, int(deadline - time.time()))
-                   if isinstance(deadline, (int, float)) else gui.get("releaseInSeconds"))
+        seconds = (
+            max(0, int(deadline - time.time()))
+            if isinstance(deadline, (int, float))
+            else gui.get("releaseInSeconds")
+        )
         if state == "idle" and isinstance(seconds, (int, float)):
             label += f" · {max(0, int(seconds))}s"
         last = gui.get("lastActivityAt")
@@ -2995,9 +2921,7 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
     hub_mcp_url = str((ss or {}).get("hub_self_mcp_url") or "")
     hub_tool_cnt = int(snapshot.get("hub_tools_count") or len(tools))
     hub_policy = (
-        snapshot.get("hub_self_policy")
-        if isinstance(snapshot.get("hub_self_policy"), dict)
-        else {}
+        snapshot.get("hub_self_policy") if isinstance(snapshot.get("hub_self_policy"), dict) else {}
     )
     hub_base_m = str(hub_policy.get("hub_mode") or "normal")
     hub_eff_m = str(hub_policy.get("effective_mode") or hub_base_m)
@@ -3011,9 +2935,7 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
     if (fleet_nodes or has_ss) and hub_lease_active:
         rem_m = max(1, round(int(hub_policy.get("lease_remaining_seconds") or 0) / 60))
         lease_txt = (
-            f"临时读写解锁中 · 剩余 {rem_m} 分钟"
-            if zh
-            else f"Temporary unlock · {rem_m}m left"
+            f"临时读写解锁中 · 剩余 {rem_m} 分钟" if zh else f"Temporary unlock · {rem_m}m left"
         )
         hub_lease_banner = (
             "<div class='lease-banner' style='margin:10px 0 0'>"
@@ -3140,9 +3062,7 @@ def _render_fleet_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         if n.get("lease_active"):
             rem_m = max(1, round(int(n.get("lease_remaining_seconds") or 0) / 60))
             lease_txt = (
-                f"临时读写解锁中 · 剩余 {rem_m} 分钟"
-                if zh
-                else f"Temporary unlock · {rem_m}m left"
+                f"临时读写解锁中 · 剩余 {rem_m} 分钟" if zh else f"Temporary unlock · {rem_m}m left"
             )
             lease_banner = (
                 "<div class='lease-banner' style='margin:10px 0 0'>"
@@ -3266,13 +3186,216 @@ def _render_tools_page(snapshot: dict[str, Any], lang: str) -> str:
     )
 
 
+def _render_host_rules_section(snapshot: dict[str, Any], day: str, lang: str) -> str:
+    zh = lang != "en"
+    groups = list(snapshot.get("host_rules") or [])
+    role_labels = {
+        "hub": ("Hub 本机", "Hub host"),
+        "local": ("本机", "This machine"),
+        "worker": ("本机节点", "This worker"),
+        "remote": ("虚拟远程节点", "Virtual remoteNode"),
+    }
+    cards: list[str] = []
+    for grp in groups:
+        node = str(grp.get("node") or "")
+        role = str(grp.get("role") or "")
+        editable = bool(grp.get("editable"))
+        enabled = bool(grp.get("enabled", True))
+        online = bool(grp.get("online"))
+        sources = [s for s in (grp.get("sources") or []) if isinstance(s, dict)]
+        lbl_zh, lbl_en = role_labels.get(role, (role, role))
+        role_lbl = lbl_zh if zh else lbl_en
+
+        badges = [f"<span class='mono-tag'>{_esc(role_lbl)}</span>"]
+        online_tone = "ok" if online else "warn"
+        online_lbl = ("在线" if online else "离线") if zh else ("online" if online else "offline")
+        online_badge = (
+            f"<span class='status-dot {online_tone}'>"
+            f"<span class='dot {online_tone}'></span>{online_lbl}</span>"
+        )
+        if role == "remote":
+            if not enabled:
+                badges.append(f"<span class='mono-tag'>{'已禁用' if zh else 'disabled'}</span>")
+            else:
+                badges.append(online_badge)
+            dev_model = str(grp.get("deviceModel") or "").strip()
+            if dev_model:
+                badges.append(f"<span class='muted xs'>{_esc(dev_model)}</span>")
+        elif role == "worker":
+            badges.append(online_badge)
+
+        source_blocks: list[str] = []
+        for src in sources:
+            kind = str(src.get("source") or "file")
+            if kind == "mcp-instructions":
+                text = str(src.get("text") or "")
+                sha_short = str(src.get("sha256") or "")[:12]
+                meta_bits = [
+                    f"{int(src.get('bytes') or 0)} {'字节' if zh else 'bytes'}",
+                    f"sha256 {sha_short}…" if sha_short else "",
+                ]
+                meta_txt = " · ".join(b for b in meta_bits if b)
+                inst_empty = (
+                    "上游未返回 instructions 正文。"
+                    if zh
+                    else "Upstream returned no instruction text."
+                )
+                inst_tag = (
+                    "上游 MCP instructions · 只读"
+                    if zh
+                    else "Upstream MCP instructions · read-only"
+                )
+                body_html = (
+                    f"<pre class='host-rule-pre'>{_esc(text)}</pre>"
+                    if text
+                    else f"<div class='muted xs'>{_esc(inst_empty)}</div>"
+                )
+                source_blocks.append(
+                    "<div class='host-rule-source' data-rule-source='mcp-instructions'>"
+                    "<div class='host-rule-meta'>"
+                    "<span class='mono host-rule-path'>mcp:instructions</span>"
+                    f"<span class='mono-tag'>{_esc(inst_tag)}</span>"
+                    f"<span class='muted xs'>{_esc(meta_txt)}</span>"
+                    "</div>"
+                    f"{body_html}"
+                    "</div>"
+                )
+                continue
+
+            configured = str(src.get("configured") or src.get("path") or "")
+            raw_path = str(src.get("path") or configured)
+            exists = bool(src.get("exists"))
+            error = str(src.get("error") or "")
+            sha_short = str(src.get("sha256") or "")[:12]
+            if error:
+                state_pill = (
+                    f"<span class='status-dot bad'><span class='dot bad'></span>"
+                    f"{_esc(error)}</span>"
+                )
+            elif exists:
+                meta_bits = [
+                    f"{int(src.get('bytes') or 0)} {'字节' if zh else 'bytes'}",
+                    str(src.get("mtime") or ""),
+                    f"sha256 {sha_short}…" if sha_short else "",
+                ]
+                state_pill = (
+                    f"<span class='status-dot ok'><span class='dot ok'></span>"
+                    f"{'已存在' if zh else 'exists'}</span>"
+                    f"<span class='muted xs'>{_esc(' · '.join(b for b in meta_bits if b))}</span>"
+                )
+            else:
+                state_pill = (
+                    f"<span class='status-dot warn'><span class='dot warn'></span>"
+                    f"{'文件不存在（保存时创建）' if zh else 'missing (created on save)'}</span>"
+                )
+
+            path_span = (
+                f"<span class='mono host-rule-path' title='{_esc(raw_path)}'>"
+                f"{_esc(configured)}</span>"
+            )
+            meta_row = f"<div class='host-rule-meta'>{path_span}{state_pill}</div>"
+            if editable:
+                text = str(src.get("text") or "")
+                placeholder = (
+                    "该规则文件尚不存在，输入内容并保存后将创建。"
+                    if zh
+                    else "Rule file does not exist yet; enter content and save to create it."
+                )
+                save_hint = (
+                    "保存后 rules.read 立即生效，无需重启网关"
+                    if zh
+                    else "Saved rules take effect on the next rules.read, no restart needed"
+                )
+                editor = (
+                    "<form method='post' action='' class='host-rule-form'>"
+                    "<input type='hidden' name='action' value='save_host_rule'>"
+                    "<input type='hidden' name='view' value='rules'>"
+                    f"<input type='hidden' name='rule_node' value='{_esc(node)}'>"
+                    f"<input type='hidden' name='rule_file' value='{_esc(configured)}'>"
+                    f"<textarea class='host-rule-textarea' name='content' spellcheck='false' "
+                    f"rows='14' placeholder='{_esc(placeholder)}'>{_esc(text)}</textarea>"
+                    "<div class='host-rule-actions'>"
+                    "<button type='submit' class='btn btn-primary btn-sm'>"
+                    f"{'保存规则' if zh else 'Save rule'}</button>"
+                    f"<span class='muted xs'>{_esc(save_hint)}</span>"
+                    "</div></form>"
+                )
+            else:
+                if zh:
+                    readonly_note = (
+                        "该规则文件位于节点本机，由节点自己维护；这里只读展示元数据。"
+                        "请在该节点本机控制台或配置仓库中编辑。"
+                    )
+                else:
+                    readonly_note = (
+                        "This rule file lives on the worker machine and is shown read-only "
+                        "here; edit it in the local console of that node or in its config repo."
+                    )
+                editor = f"<div class='host-rule-readonly-note'>{_esc(readonly_note)}</div>"
+            source_blocks.append(
+                f"<div class='host-rule-source' data-rule-source='file'>{meta_row}{editor}</div>"
+            )
+
+        if not sources:
+            if zh:
+                empty_msg = (
+                    "尚未配置规则来源。可在 config.jsonc 为该节点配置 rulesFiles"
+                    "（Hub 本机可读路径）；虚拟 remoteNode 也可由远端 MCP 的 "
+                    "initialize instructions 自动提供。"
+                )
+            else:
+                empty_msg = (
+                    "No rule sources configured yet. Add rulesFiles for this node in "
+                    "config.jsonc (Hub-local readable paths); virtual remoteNodes can also "
+                    "receive rules from upstream MCP initialize instructions."
+                )
+            source_blocks.append(f"<div class='host-rule-empty muted'>{_esc(empty_msg)}</div>")
+
+        cards.append(
+            f"<div class='host-rules-card' data-rule-node='{_esc(node)}' "
+            f"data-rule-role='{_esc(role)}'>"
+            "<div class='host-rules-head'>"
+            f"<div class='host-rules-title'><strong>{_esc(node)}</strong></div>"
+            f"<div class='host-rules-badges'>{''.join(badges)}</div>"
+            "</div>"
+            f"{''.join(source_blocks)}"
+            "</div>"
+        )
+    if zh:
+        intro = (
+            "节点规则文档（如 AGENTS.md）按被控节点隔离读取。Hub 本机与虚拟 remoteNode 的 "
+            "Hub 侧规则文件可在这里直接编辑保存；Worker 节点的规则在各自机器上维护，"
+            "这里只读展示。"
+        )
+    else:
+        intro = (
+            "Host rules (e.g. AGENTS.md) are read per controlled node. Hub-local and "
+            "virtual remoteNode rule files can be edited here; worker-node rules are "
+            "managed on those machines and shown read-only."
+        )
+    return (
+        "<div class='host-rules-wrap'>"
+        f"<div class='host-rules-hint'>{_esc(intro)}</div>"
+        f"<div class='host-rules-stack'>{''.join(cards)}</div>"
+        "</div>"
+    )
+
+
 def _render_access_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
     zh = lang != "en"
     has_ss = isinstance(snapshot.get("self_service"), dict)
     grants = snapshot.get("oauth_grants") or []
     rules_n = len(snapshot.get("path_rules") or [])
+    host_rules_n = len(snapshot.get("host_rules") or [])
 
     perm_cnt = f" <span class='nav-count'>{rules_n}</span>" if rules_n > 0 else ""
+    host_rules_cnt = f" <span class='nav-count'>{host_rules_n}</span>" if host_rules_n > 0 else ""
+    host_rules_label = "节点规则" if zh else "Host Rules"
+    host_rules_tab = (
+        "<button type='button' role='tab' aria-selected='false' class='tab' "
+        "data-view='rules'>"
+        f"{_esc(host_rules_label)}{host_rules_cnt}</button>"
+    )
     if has_ss:
         tabs_html = (
             "<div class='view-tabs' role='tablist'>"
@@ -3280,6 +3403,7 @@ def _render_access_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
             "data-view='security'>"
             f"{_esc(t(lang, 'view_security'))} "
             f"<span class='nav-count'>{len(grants)}</span></button>"
+            f"{host_rules_tab}"
             "<button type='button' role='tab' aria-selected='false' class='tab' "
             "data-view='permissions'>"
             f"{_esc(t(lang, 'view_permissions'))}{perm_cnt}</button>"
@@ -3288,6 +3412,8 @@ def _render_access_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         panels_html = (
             "<div data-view-panel='security'>"
             f"{_render_security_section(snapshot, day, lang)}</div>"
+            "<div class='hide' data-view-panel='rules'>"
+            f"{_render_host_rules_section(snapshot, day, lang)}</div>"
             "<div class='hide' data-view-panel='permissions'>"
             f"{_render_permissions_section(snapshot, day, lang)}</div>"
         )
@@ -3301,19 +3427,25 @@ def _render_access_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
             "<button type='button' role='tab' aria-selected='true' class='tab active' "
             "data-view='permissions'>"
             f"{_esc(t(lang, 'view_permissions'))}{perm_cnt}</button>"
+            f"{host_rules_tab}"
             "</div>"
         )
         panels_html = (
             "<div data-view-panel='permissions'>"
             f"{_render_permissions_section(snapshot, day, lang)}</div>"
+            "<div class='hide' data-view-panel='rules'>"
+            f"{_render_host_rules_section(snapshot, day, lang)}</div>"
         )
         head_btn = ""
 
     title = "授权与安全" if zh else "Access & Security"
     sub = (
-        "管理已授权的 AI 客户端令牌、Owner 登录密码与全舰队目录读写规则"
+        "管理已授权的 AI 客户端令牌、Owner 登录密码、节点规则与全舰队目录读写规则"
         if zh
-        else "Manage authorized OAuth client tokens, Owner password, and fleet directory rules"
+        else (
+            "Manage authorized OAuth client tokens, Owner password, host rules, "
+            "and fleet directory rules"
+        )
     )
     return (
         "<section class='page-panel hide' data-page-panel='access'>"
@@ -3331,9 +3463,7 @@ def _render_activity_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
     zh = lang != "en"
     entries = snapshot["audit_entries"]
     jobs = snapshot["day_jobs"] if "day_jobs" in snapshot else snapshot["jobs"]
-    workflows = (
-        snapshot["day_workflows"] if "day_workflows" in snapshot else snapshot["workflows"]
-    )
+    workflows = snapshot["day_workflows"] if "day_workflows" in snapshot else snapshot["workflows"]
     all_jobs = snapshot["jobs"]
     all_workflows = snapshot["workflows"]
     bg_total = len(all_jobs) + len(all_workflows)
@@ -3345,9 +3475,7 @@ def _render_activity_page(snapshot: dict[str, Any], day: str, lang: str) -> str:
         )
     )
     viewer_local = bool(
-        (snapshot.get("protocol") or {}).get(
-            "viewer_local", snapshot.get("viewer_local", True)
-        )
+        (snapshot.get("protocol") or {}).get("viewer_local", snapshot.get("viewer_local", True))
     )
     tz_lbl = _local_tz_label()
 
@@ -3462,8 +3590,7 @@ def render_audit_dashboard(
             else "Gateway is PAUSED: all incoming MCP tool calls are blocked."
         )
         flash_html += (
-            "<div class='flash flash-bad flash-safety'>"
-            f"<strong>{_esc(msg)}</strong></div>"
+            f"<div class='flash flash-bad flash-safety'><strong>{_esc(msg)}</strong></div>"
         )
     elif safety_mode == "read_only":
         msg = (
@@ -3472,8 +3599,7 @@ def render_audit_dashboard(
             else "Gateway is in Global Read-Only mode: all mutating tool calls are blocked."
         )
         flash_html += (
-            "<div class='flash flash-warn flash-safety'>"
-            f"<strong>{_esc(msg)}</strong></div>"
+            f"<div class='flash flash-warn flash-safety'><strong>{_esc(msg)}</strong></div>"
         )
 
     if flash_ok:

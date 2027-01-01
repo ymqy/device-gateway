@@ -25,11 +25,13 @@ from .. import __version__, auth
 from ..core import config as paths
 from ..core.config import Config
 from ..core.db import HUB_LEASE_MODES, HUB_NODE_MODES, SAFETY_MODES, GatewayDB
+from ..core.utils import atomic_write
 from ..guard import paths as fs_guard
 from ..guard.snapshots import SnapshotStore
 from ..mounts import MountManager
 from ..nodes import NodeRegistry, NodeWorker
 from ..orchestration import adapters, jobs, workflows
+from ..orchestration import rules as host_rules
 from ..tools import system as sys_tools
 from .renderer import get_static_asset, render_audit_dashboard
 
@@ -73,6 +75,81 @@ def _suggested_paths() -> list[str]:
         "~/.agents",
         "/tmp",
     ]
+
+
+def _build_host_rules_snapshot(
+    cfg: Config,
+    *,
+    hub_self_name: str,
+    fleet_snap: list[dict[str, Any]],
+    node_registry: NodeRegistry | None,
+    node_worker: NodeWorker | None,
+) -> list[dict[str, Any]]:
+    """Collect node-scoped host rules for the console rules editor.
+
+    Hub-local rule files (this Gateway's own `rulesFiles` and virtual remoteNodes'
+    `rulesFiles`) are editable here. Worker nodes' rules live on their own machines and
+    are shown read-only from their reported metadata.
+    """
+    groups: list[dict[str, Any]] = []
+    if node_worker is not None:
+        self_role = "worker"
+    elif fleet_snap:
+        self_role = "hub"
+    else:
+        self_role = "local"
+    self_read = host_rules.read_rules_for(
+        cfg.resolved_rules_files(),
+        device=hub_self_name,
+    )
+    groups.append(
+        {
+            "node": hub_self_name,
+            "role": self_role,
+            "editable": True,
+            "enabled": True,
+            "online": True,
+            "sources": list(self_read.get("rules") or []),
+        }
+    )
+    for name, rcfg in cfg.remoteNodes.items():
+        instructions = ""
+        if node_registry is not None:
+            sources = node_registry.get_virtual_rule_sources(name)
+            if sources is not None:
+                instructions = sources[1]
+        read = host_rules.read_rules_for(
+            list(rcfg.rulesFiles),
+            device=name,
+            instructions=instructions,
+        )
+        groups.append(
+            {
+                "node": name,
+                "role": "remote",
+                "editable": True,
+                "enabled": bool(rcfg.enabled),
+                "online": bool(node_registry is not None and node_registry.is_online(name)),
+                "deviceModel": rcfg.deviceModel,
+                "osName": rcfg.osName,
+                "sources": list(read.get("rules") or []),
+            }
+        )
+    for fn in fleet_snap:
+        name = str(fn.get("name") or "")
+        if not name or name in cfg.remoteNodes:
+            continue
+        groups.append(
+            {
+                "node": name,
+                "role": "worker",
+                "editable": False,
+                "enabled": True,
+                "online": bool(fn.get("online")),
+                "sources": list(fn.get("rules") or []),
+            }
+        )
+    return groups
 
 
 def build_console_snapshot(
@@ -324,9 +401,7 @@ def build_console_snapshot(
     else:
         raw_fleet_rules = db.list_fleet_path_rules()
         if not raw_fleet_rules:
-            raw_fleet_rules = [
-                {"scope": hub_self_name, **r} for r in db.list_path_rules()
-            ]
+            raw_fleet_rules = [{"scope": hub_self_name, **r} for r in db.list_path_rules()]
         for r in raw_fleet_rules:
             scope_val = str(r.get("scope") or "*")
             raw_p = str(r["path"])
@@ -384,6 +459,13 @@ def build_console_snapshot(
         n_roots = [str(r) for r in (n.get("roots") or []) if str(r).strip()]
         if n_roots:
             scoped_roots_by_node[str(n["name"])] = n_roots
+    host_rules_groups = _build_host_rules_snapshot(
+        cfg,
+        hub_self_name=hub_self_name,
+        fleet_snap=fleet_snap,
+        node_registry=node_registry,
+        node_worker=node_worker,
+    )
     return {
         "version": __version__,
         "safety_mode": db.get_safety_mode(),
@@ -418,12 +500,12 @@ def build_console_snapshot(
         "available_days": avail_days,
         "hub_self_name": hub_self_name,
         "tunnel_health": tunnel_health,
+        "host_rules": host_rules_groups,
         "fleet_nodes": [
             {
                 **n,
                 "mcp_url": (
-                    f"{cfg.resolved_public_base_url()}/{cfg.pathSecret}"
-                    f"/nodes/{n['name']}/mcp"
+                    f"{cfg.resolved_public_base_url()}/{cfg.pathSecret}/nodes/{n['name']}/mcp"
                 ),
             }
             for n in fleet_snap
@@ -465,9 +547,16 @@ def _compute_state_sig(
                 n["max_mode"],
                 n["node_safety_mode"],
                 n["tool_count"],
-                [(m.get("name"), m.get("status"), m.get("sessionState"),
-                  m.get("sessionRevision"), m.get("lastActivityAt"))
-                 for m in (n.get("mount_details") or [])],
+                [
+                    (
+                        m.get("name"),
+                        m.get("status"),
+                        m.get("sessionState"),
+                        m.get("sessionRevision"),
+                        m.get("lastActivityAt"),
+                    )
+                    for m in (n.get("mount_details") or [])
+                ],
                 [(j["id"], j.get("state")) for j in (n.get("recent_jobs") or [])[:3]],
                 [(w["id"], w.get("state")) for w in (n.get("recent_workflows") or [])[:2]],
             )
@@ -498,8 +587,9 @@ def _compute_state_sig(
         {
             "mode": db.get_safety_mode(),
             "hub_self": db.get_hub_self_policy()["effective_mode"],
-            "mounts": [{k: v for k, v in m.items() if k != "releaseInSeconds"}
-                       for m in mounts.statuses()],
+            "mounts": [
+                {k: v for k, v in m.items() if k != "releaseInSeconds"} for m in mounts.statuses()
+            ],
             "jc": db.count_jobs_by_state(),
             "wc": db.count_workflows_by_state(),
             "jt": [(r["id"], r["state"], r.get("finished_at")) for r in j_top],
@@ -531,9 +621,11 @@ async def handle_console_action(
     lang: str = "zh",
     mounts: MountManager | None = None,
     notify_tools_changed: Callable[[], Awaitable[None]] | None = None,
+    cfg: Config | None = None,
 ) -> tuple[str, str]:
     zh = lang != "en"
     get_f = form.get
+
     def now_iso() -> str:
         return datetime.now().astimezone().isoformat(timespec="milliseconds")
 
@@ -555,9 +647,15 @@ async def handle_console_action(
         if record_audit_fn is not None:
             await anyio.to_thread.run_sync(
                 record_audit_fn,
-                {"ts": now_iso(), "actor": "console", "client": "控制台",
-                 "tool": "gui.js_reset", "args": {"node": target},
-                 "ok": bool(res.get("ok")), "duration_ms": 0.0},
+                {
+                    "ts": now_iso(),
+                    "actor": "console",
+                    "client": "控制台",
+                    "tool": "gui.js_reset",
+                    "args": {"node": target},
+                    "ok": bool(res.get("ok")),
+                    "duration_ms": 0.0,
+                },
             )
         if res.get("ok"):
             return ("已释放 GUI 会话" if zh else "GUI session released"), ""
@@ -615,11 +713,7 @@ async def handle_console_action(
     if action == "resume_workflow":
         wf_id = str(get_f("workflow_id") or "")
         target_node = str(get_f("node") or "").strip()
-        if (
-            target_node
-            and target_node != hub_self_name
-            and node_registry is not None
-        ):
+        if target_node and target_node != hub_self_name and node_registry is not None:
             res = await node_registry.control_remote_task(target_node, "resume_workflow", wf_id)
         else:
             res = await workflow_manager.run(resume_id=wf_id, wait_seconds=3.0)
@@ -637,11 +731,7 @@ async def handle_console_action(
     if action == "cancel_workflow":
         wf_id = str(get_f("workflow_id") or "")
         target_node = str(get_f("node") or "").strip()
-        if (
-            target_node
-            and target_node != hub_self_name
-            and node_registry is not None
-        ):
+        if target_node and target_node != hub_self_name and node_registry is not None:
             res = await node_registry.control_remote_task(target_node, "cancel_workflow", wf_id)
         else:
             res = await workflow_manager.cancel(wf_id)
@@ -686,20 +776,14 @@ async def handle_console_action(
     if action == "cancel_job":
         job_id = str(get_f("job_id") or "")
         target_node = str(get_f("node") or "").strip()
-        if (
-            target_node
-            and target_node != hub_self_name
-            and node_registry is not None
-        ):
+        if target_node and target_node != hub_self_name and node_registry is not None:
             res = await node_registry.control_remote_task(target_node, "cancel_job", job_id)
         else:
             res = await anyio.to_thread.run_sync(job_manager.cancel, job_id)
             if not res.get("ok") and node_registry is not None:
                 remote_node = _find_remote_task_node("job", job_id)
                 if remote_node:
-                    res = await node_registry.control_remote_task(
-                        remote_node, "cancel_job", job_id
-                    )
+                    res = await node_registry.control_remote_task(remote_node, "cancel_job", job_id)
         if res.get("ok"):
             lbl = "已取消作业" if zh else "Cancelled job"
             return f"{lbl} {job_id} ({res.get('state', 'cancelled')})", ""
@@ -757,9 +841,7 @@ async def handle_console_action(
             return "", err or ("目录规则无效。" if zh else "Invalid path rule.")
 
         def _save_and_compile() -> None:
-            db.upsert_fleet_path_rule(
-                spec["scope"], spec["path"], spec["access"], spec["note"]
-            )
+            db.upsert_fleet_path_rule(spec["scope"], spec["path"], spec["access"], spec["note"])
             if hub_self_name:
                 fs_guard.sync_hub_local_path_rules(db, hub_self_name)
             else:
@@ -991,9 +1073,7 @@ async def handle_console_action(
                     "duration_ms": 0.0,
                 },
             )
-        msg = (
-            f"已更新客户端名称为 {resolved}" if zh else f"Updated client alias to {resolved}"
-        )
+        msg = f"已更新客户端名称为 {resolved}" if zh else f"Updated client alias to {resolved}"
         return msg, ""
 
     if action == "update_oauth_client_grants":
@@ -1111,6 +1191,83 @@ async def handle_console_action(
         )
         return msg, ""
 
+    if action == "save_host_rule":
+        target_node = str(get_f("rule_node") or "").strip()
+        selector = str(get_f("rule_file") or "").strip()
+        content = str(get_f("content") or "")
+        if cfg is None:
+            return "", ("节点规则编辑不可用。" if zh else "Host rule editing is unavailable.")
+
+        allowed_raw: list[str] = []
+        if target_node == hub_self_name:
+            allowed_raw = list(cfg.resolved_rules_files())
+        elif (node_cfg := cfg.remoteNodes.get(target_node)) is not None:
+            allowed_raw = [os.path.expanduser(p) for p in node_cfg.rulesFiles if str(p).strip()]
+        else:
+            return "", (
+                "该节点的规则由节点本机维护，请在对应机器的本机控制台或仓库中编辑。"
+                if zh
+                else "Rules for this worker node are managed on that machine itself."
+            )
+        matched: Path | None = None
+        for raw in allowed_raw:
+            expanded = os.path.expanduser(raw)
+            if selector in (raw, expanded, Path(expanded).name):
+                matched = Path(expanded)
+                break
+        if matched is None:
+            return "", (
+                "规则文件不在该节点的 rulesFiles 配置中，已拒绝写入。"
+                if zh
+                else "Rule file is not configured in rulesFiles for this node; refusing to write."
+            )
+
+        def _write_rule() -> tuple[bool, str, int, str]:
+            try:
+                path = matched
+                if path.is_symlink():
+                    path = path.resolve()
+                raw_bytes = content.encode("utf-8")
+                digest = hashlib.sha256(raw_bytes).hexdigest()
+                mode: int | None = None
+                with contextlib.suppress(OSError):
+                    mode = path.stat().st_mode & 0o777
+                atomic_write(path, content, mode=mode)
+                return True, "", len(raw_bytes), digest
+            except OSError as exc:
+                return False, f"{type(exc).__name__}: {exc}", 0, ""
+
+        saved, save_err, saved_bytes, saved_sha = await anyio.to_thread.run_sync(_write_rule)
+        if record_audit_fn is not None:
+            await anyio.to_thread.run_sync(
+                record_audit_fn,
+                {
+                    "ts": now_iso(),
+                    "actor": "console",
+                    "client": "控制台",
+                    "tool": "console.host_rule_save",
+                    "args": {
+                        "node": target_node,
+                        "file": selector,
+                        "bytes": saved_bytes,
+                        "sha256": saved_sha,
+                    },
+                    "ok": saved,
+                    **({"error": save_err} if save_err else {}),
+                    "duration_ms": 0.0,
+                },
+            )
+        if saved:
+            msg = (
+                f"已保存节点规则：{target_node} · {Path(selector).name}（{saved_bytes} 字节）"
+                if zh
+                else f"Saved host rule: {target_node} · {Path(selector).name} ({saved_bytes} bytes)"
+            )
+            return msg, ""
+        return "", (
+            f"保存节点规则失败：{save_err}" if zh else f"Failed to save host rule: {save_err}"
+        )
+
     return "", f"{'未知操作' if zh else 'Unknown console action'}: {action}"
 
 
@@ -1136,6 +1293,7 @@ def register_console_routes(
 
     def _tunnel_health() -> dict[str, Any] | None:
         return tunnel_monitor.snapshot() if tunnel_monitor is not None else None
+
     fallback_key = secrets.token_bytes(32)
     path_secret = cfg.pathSecret
     audit_path = f"/{path_secret}/audit"
@@ -1309,6 +1467,7 @@ def register_console_routes(
                 lang=lang,
                 mounts=mounts,
                 notify_tools_changed=getattr(server, "notify_tools_changed", None),
+                cfg=cfg,
             )
             view = str(form.get("view") or "").strip()
             if view:
@@ -1580,9 +1739,7 @@ def register_console_routes(
             exists = await anyio.to_thread.run_sync(db.get_hub_node, node_name)
             if exists is None:
                 return {"ok": False, "error": f"unknown node: {node_name}"}, 404
-            specs = await anyio.to_thread.run_sync(
-                db.effective_fleet_rules_for_node, node_name
-            )
+            specs = await anyio.to_thread.run_sync(db.effective_fleet_rules_for_node, node_name)
             est = fs_guard.evaluate_offline_node_path(raw, specs, node_name=node_name)
             return est, 200
 
@@ -1663,8 +1820,7 @@ def register_console_routes(
             nname = str(issued["node_name"])
             hub_target = f"{base_url}/{path_secret}"
             join_cmd = (
-                f"dg join {hub_target} --name {nname} --token {code} "
-                f"--max-mode {max_mode} && dg up"
+                f"dg join {hub_target} --name {nname} --token {code} --max-mode {max_mode} && dg up"
             )
             mise_cmd = f'mise use -g "pipx:ymqy/device-gateway@latest" && {join_cmd}'
             uv_cmd = (
