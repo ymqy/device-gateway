@@ -59,13 +59,17 @@ dg up
 | `dg open [--home] [--copy-url]` | 本机签发单次短时解锁票据并直接打开 Web 控制台（或打开 `DG_HOME`、复制 MCP 地址） |
 | `dg pair [--ttl 90] [--copy]` | 签发一次性短时配对码，供跨设备在审批页与控制台免输长密码登录 |
 | `dg mode [normal\|read_only\|paused]` | 查询或即时切换本机全局安全档位（正常模式、全局只读、紧急暂停） |
-| `dg status [--public] [--json]` | 查看网关运行态、安全档位、Hub 连接态或在线节点列表、挂载状态与后台作业 |
+| `dg status [--public] [--json]` | 查看网关运行态、安全档位、公网隧道真实健康态（内建边缘探测与自愈计数）、Hub 连接态或在线节点列表、挂载状态与后台作业 |
 | `dg doctor [--grant] [--open PANE]` | 自检运行环境；macOS 下 `--grant` 触发 `DeviceGateway.app` TCC 授权弹窗，`--open` 打开隐私设置面板 |
 | `dg logs [-f] [--tunnel] [--all] [-n N]` | 查看或实时追踪网关与隧道日志 |
 | `dg undo [SNAPSHOT_ID] [--path P] [--list] [--diff]` | 列出写前快照、预览行级 Unified Diff 或一键还原文件内容与误删项 |
 | `dg url [--console] [--copy]` | 输出（并可选复制到剪贴板）MCP 接入地址或 Web 控制台地址 |
 | `dg set-password [--generate] [--stdin] [--copy]` | 轮换 Owner 密码（`0600` 加盐 `scrypt`，即时生效并使旧会话失效） |
 | `dg serve [--host H] [--port N]` | 在前台直接运行 ASGI 网关进程 |
+
+## 公网隧道健康探测与自愈
+
+独立节点启用公网隧道时，网关内置后台探测器每 30 秒通过公共 DoH 解析公网 A 记录（绕过 Tailnet Split-DNS 与本机 fake-IP），锁定公网 IP 并带 SNI/Host 访问 `https://<publicBaseUrl>/healthz`，同时校验 HTTP 200、Cloudflare `cf-ray` 响应头与 `{"ok": true}` 响应体。连续 3 次失败自动通过 launchd/systemd 重启隧道守护（5 分钟冷却、最多连续自愈 3 次），状态实时写入 `/<pathSecret>/status` 的 `tunnelHealth`、`dg status`、`dg doctor` 与控制台顶部告警横幅；`check-infra-health.sh` 也会在隧道非健康时纳入邮件告警。
 
 ## HTTP 与 WebSocket 路由契约
 
@@ -80,7 +84,7 @@ dg up
 | `/approve` 与 `/<pathSecret>/approve` | Owner 登录态免密或密码配对码 | OAuth 浏览器授权审批页（开启双平面隔离时自动跳转至 Tailscale 内网总控台域名并复用登录态免密一键批准） |
 | `/<pathSecret>/audit` | Owner 密码或单次配对码 Cookie | 兼容控制台入口（提供添加机器一键命令向导、AI 连接器地址复制、已授权客户端一键吊销、在线改密与审计时间线） |
 | `/<pathSecret>/shots/<name>` | 能力 URL | 本机只读扁平截图分发路由 |
-| `/<pathSecret>/status` | 仅限本机回环 | 供 `dg status` 读取的本机实时状态快照（携带代理转发头一律拒绝） |
+| `/<pathSecret>/status` | 仅限本机回环 | 供 `dg status` 读取的本机实时状态快照（含 `tunnelHealth` 公网边缘探测与自愈状态；携带代理转发头一律拒绝） |
 | `/healthz` | 公开探活 | 返回 `{ok, deviceName, version}` |
 | `/register`、`/authorize`、`/token`、`/revoke`、`/.well-known/*` | OAuth 2.1 + RFC 9728 | 动态客户端注册（DCR）、PKCE、按节点资源元数据发现、Refresh 权限钳制与令牌吊销 |
 
