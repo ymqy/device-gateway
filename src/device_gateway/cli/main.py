@@ -35,6 +35,7 @@ from ..guard.snapshots import SnapshotStore
 from ..orchestration.adapters import scan_profiles, template_binary
 from ..server import auth_enabled, build_asgi_app
 from ..tls import HotReloadSSLManager, TlsError, cert_expiry_info, ensure_certificate
+from ..tunnel_health import PublicEdgeProber
 from . import service
 
 _TTL_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -565,15 +566,19 @@ def status(timeout: float, check_public: bool, as_json: bool) -> None:
     if check_public:
         pub = cfg.resolved_public_base_url()
         try:
-            pr = httpx.get(f"{pub}/healthz", timeout=timeout)
+            probe_res = PublicEdgeProber(pub, timeout=max(timeout, 8.0)).probe()
             public_probe = {
-                "url": f"{pub}/healthz",
-                "ok": pr.status_code == 200,
-                "code": pr.status_code,
+                "url": probe_res.get("url") or f"{pub}/healthz",
+                "ok": bool(probe_res.get("ok")),
+                "code": probe_res.get("httpStatus"),
+                "error": probe_res.get("error"),
+                "cfRay": probe_res.get("cfRay"),
+                "ip": probe_res.get("ip"),
             }
         except Exception as exc:
             public_probe = {"url": f"{pub}/healthz", "ok": False, "error": type(exc).__name__}
 
+    tunnel_health = info.get("tunnelHealth") if isinstance(info, dict) else None
     safety_mode = info.get("safetyMode")
     if not safety_mode and paths.gateway_db().is_file():
         db = GatewayDB(paths.gateway_db())
@@ -594,6 +599,7 @@ def status(timeout: float, check_public: bool, as_json: bool) -> None:
                     "health": health,
                     "status": info,
                     "tunnel": tn,
+                    "tunnelHealth": tunnel_health,
                     "publicProbe": public_probe,
                 },
                 indent=2,
@@ -613,6 +619,20 @@ def status(timeout: float, check_public: bool, as_json: bool) -> None:
             else ("installed (stopped)" if tn["installed"] else "not installed")
         )
     )
+    if isinstance(tunnel_health, dict) and tunnel_health.get("enabled"):
+        th_state = str(tunnel_health.get("state") or "unknown")
+        if th_state == "healthy":
+            th_detail = tunnel_health.get("cfRay") or tunnel_health.get("ip") or ""
+            tn_label = f"HEALTHY (public edge{', ' + th_detail if th_detail else ''})"
+        elif th_state == "starting":
+            tn_label = "starting (public probe pending)"
+        else:
+            th_err = tunnel_health.get("lastError") or th_state
+            th_http = tunnel_health.get("httpStatus")
+            code_suffix = f" HTTP {th_http}" if th_http and str(th_http) not in str(th_err) else ""
+            th_restarts = int(tunnel_health.get("restarts") or 0)
+            restart_suffix = f", auto-restarts={th_restarts}" if th_restarts else ""
+            tn_label = f"{th_state.upper()}{code_suffix} ({th_err}){restart_suffix}"
     click.echo(f"tunnel:  {tn_label}")
     if hub_link := info.get("hubLink"):
         l_state = "CONNECTED" if hub_link.get("connected") else "RECONNECTING"
@@ -814,8 +834,33 @@ def doctor(grant: bool, open_pane: str | None) -> None:
         if profs:
             report("OK", "profiles", ", ".join(profs))
 
+        th: dict[str, Any] | None = None
+        with contextlib.suppress(Exception):
+            base_local = f"http://{cfg.host}:{cfg.port}"
+            sr = httpx.get(f"{base_local}/{cfg.pathSecret}/status", timeout=2.0)
+            if sr.status_code == 200:
+                body = sr.json()
+                if isinstance(body, dict) and isinstance(body.get("tunnelHealth"), dict):
+                    th = body["tunnelHealth"]
         tn = service.tunnel_status()
-        if tn["running"]:
+        if isinstance(th, dict) and th.get("enabled"):
+            th_state = str(th.get("state") or "unknown")
+            if th_state == "healthy":
+                th_detail = th.get("cfRay") or th.get("ip") or ""
+                report(
+                    "OK",
+                    "tunnel",
+                    f"public edge healthy{(' (' + str(th_detail) + ')') if th_detail else ''}",
+                )
+            elif th_state == "starting":
+                report("WARN", "tunnel", "public edge probe pending")
+            else:
+                th_err = th.get("lastError") or th_state
+                th_restarts = int(th.get("restarts") or 0)
+                extra = f", auto-restarts={th_restarts}" if th_restarts else ""
+                lvl = "FAIL" if th_state in ("unhealthy", "failed") else "WARN"
+                report(lvl, "tunnel", f"PUBLIC UNREACHABLE [{th_state}] {th_err}{extra}")
+        elif tn["running"]:
             report("OK", "tunnel", f"running ({tn['binary'] or 'cloudflared'})")
         elif tn["installed"]:
             cfg_note = tn["config"] if tn["configExists"] else "no ~/.cloudflared/config.yml"
