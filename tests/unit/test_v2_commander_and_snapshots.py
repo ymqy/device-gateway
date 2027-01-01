@@ -222,8 +222,9 @@ def test_host_brain_instructions_skill_read_and_git_job_checkpoint(dg_home: Path
         agents={"echo": "echo {prompt}"},
     )
     inst = build_gateway_instructions(cfg, "BASE")
-    assert "Always prefer farscreen-space" in inst
-    assert "demo-skill" in inst and "Demo automation skill." in inst
+    assert "Always prefer farscreen-space" not in inst
+    assert "demo-skill" not in inst
+    assert "rules.read" in inst and "skill.list" in inst
 
     full = list_skills(cfg, name="demo-skill")
     assert full["ok"] and "FULL BODY GUIDE" in full["skill"]["content"]
@@ -366,7 +367,7 @@ async def test_native_read_only_tool_annotations_explicitly_non_destructive(dg_h
     from device_gateway import mounts as mounts_mod
     from device_gateway.guard.snapshots import SnapshotStore
     from device_gateway.mounts import MountManager
-    from device_gateway.orchestration import adapters, jobs, workflows
+    from device_gateway.orchestration import adapters, jobs, rules, workflows
     from device_gateway.server import GatewayMCPServer
     from device_gateway.tools import system as sys_tools
 
@@ -382,6 +383,7 @@ async def test_native_read_only_tool_annotations_explicitly_non_destructive(dg_h
         mounts_mod.register(server, mounts)
         jm = jobs.register(server, cfg, db=db)
         adapters.register_skills(server, cfg, jm)
+        rules.register_rules(server, cfg)
         wm = workflows.register(server, cfg, db, jm, mounts=mounts, snapshots=snapshots)
 
         try:
@@ -397,6 +399,8 @@ async def test_native_read_only_tool_annotations_explicitly_non_destructive(dg_h
                 "job.output",
                 "job.list",
                 "skill.list",
+                "rules.list",
+                "rules.read",
                 "workflow.status",
             }
             wire_ro: set[str] = set()

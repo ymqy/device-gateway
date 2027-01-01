@@ -26,6 +26,7 @@ from ..guard import paths as fs_guard
 from ..guard.shell import evaluate, scrub_egress_text, shell_env
 from ..mounts import MountManager
 from ..orchestration.adapters import scan_skills
+from ..orchestration.rules import rule_files_metadata
 
 MAX_OUTPUT_BYTES = 65536
 MAX_TIMEOUT = 600
@@ -129,6 +130,7 @@ def collect_device_info(
         },
         "mounts": mounts.statuses() if mounts is not None else [],
         "skills": [s["name"] for s in skills],
+        "rules": rule_files_metadata(cfg),
     }
     if (locked := _probe_screen_locked()) is not None:
         payload["screenLocked"] = locked
@@ -244,7 +246,9 @@ def register(
         error_hint="device.info needs sysctl and disk stats; check system permissions.",
         description=(
             "Get Mac status (deviceName, safetyMode, tunnelRunning, screenLocked?, os, "
-            "uptimeSeconds, disk, mounts: [{name, status, toolCount, totalToolCount}], skills)."
+            "uptimeSeconds, disk, mounts: [{name, status, toolCount, totalToolCount}], skills, "
+            "rules: [{configured, path, exists, bytes, mtime, sha256}]). Call `rules.read` to "
+            "load this node's host rule text."
         ),
     )
     server.register_tool(

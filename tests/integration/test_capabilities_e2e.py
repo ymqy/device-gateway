@@ -213,11 +213,19 @@ async def test_builtin_shell_job_and_tool_count_e2e(dg_home: Path, tmp_path: Pat
         async with mcp_session(gw) as session:
             tools = (await session.list_tools()).tools
             names = {t.name for t in tools}
-            # 21 native (+ 3 GUI tools = 24 when mounted)
+            # 23 native (+ 3 GUI tools = 26 when mounted)
             native = [t for t in tools if not t.name.startswith("gui.")]
-            assert len(native) == 21, len(native)
-            assert len(tools) in (21, 23, 24), len(tools)
-            assert {"shell.exec", "job.start", "fs.undo", "mount.tools", "mount.call"} <= names
+            assert len(native) == 23, len(native)
+            assert len(tools) in (23, 25, 26), len(tools)
+            assert {
+                "shell.exec",
+                "job.start",
+                "fs.undo",
+                "mount.tools",
+                "mount.call",
+                "rules.list",
+                "rules.read",
+            } <= names
             for t in native:
                 dumped = json.dumps(t.input_schema)
                 assert "anyOf" not in dumped and "additionalProperties" not in dumped, t.name
@@ -241,10 +249,10 @@ async def test_builtin_shell_job_and_tool_count_e2e(dg_home: Path, tmp_path: Pat
             )
             assert not denied["ok"] and denied["error_kind"] == "policy_denied"
 
-            # tool count unchanged after starting a builtin shell job; native stays == 21
+            # tool count unchanged after starting a builtin shell job; native stays == 23
             tools_after = (await session.list_tools()).tools
             native_after = [t for t in tools_after if not t.name.startswith("gui.")]
-            assert len(native_after) == 21
+            assert len(native_after) == 23
             assert len(tools_after) == len(tools)
 
 

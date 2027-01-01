@@ -63,7 +63,7 @@ from .guard.shell import (
 from .guard.snapshots import SnapshotStore
 from .mounts import MountManager
 from .nodes import NodeRegistry, NodeWorker, RemoteNodeManager, strictest_mode
-from .orchestration import adapters, jobs, workflows
+from .orchestration import adapters, jobs, rules, workflows
 from .tls import auto_renew_loop
 from .tools import fs as fs_tools
 from .tools import system as sys_tools
@@ -78,12 +78,15 @@ _SHOT_MEDIA = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
 SHOT_RETENTION_SECONDS = 7 * 24 * 3600
 
 _INSTRUCTIONS = (
-    "DeviceGateway exposes this Mac as your Commander endpoint. device.info reports status and "
-    "installed skills; shell.exec runs commands with reversible guardrails (rm -> ~/.Trash, Red "
+    "DeviceGateway exposes this Mac as your Commander endpoint. device.info reports status, "
+    "host rule files and installed skills; shell.exec runs commands with reversible guardrails "
+    "(rm -> ~/.Trash, Red "
     "Zone & batch-limit protections, irreversible hard-delete blocked); fs.read/list/search have "
     "full-disk read-only visibility (credentials/keychains always off-limits; fs.read supports "
     "ocr=true on images); fs.write/edit capture automatic SHA-256 pre-write snapshots reversible "
-    "via fs.undo. Call `skill.list(name=...)` BEFORE specialized tasks (browser, virtual screens, "
+    "via fs.undo. Call `rules.read(node=...)` BEFORE acting on a node to load that node's "
+    "current host rules (per-node, read fresh); call `skill.list(node=..., name=...)` BEFORE "
+    "specialized tasks (browser, virtual screens, "
     "iOS, Jev closed loops) to read the full SKILL.md read-only; use `job.start`/`job.wait`/"
     "`workflow.run` for async coding/agent work or Code Mode multi-file batch operations (`fs_*`/"
     "`mount_call` inside `workflow.run`). Tools named <prefix>.<tool> (e.g. gui.js, gui.js_reset) "
@@ -927,6 +930,18 @@ class GatewayMCPServer(MCPServer[None]):
                     "rule": "hub_node:unknown",
                 }
             )
+        if name.startswith("rules.") and self._nodes.is_virtual_node(target):
+            return json_tool_result(
+                {
+                    "ok": False,
+                    "error": f"node {target!r} does not provide host rules",
+                    "rule": "hub_node:rules_unavailable",
+                    "hint": (
+                        "Host rules are served only by Device Gateway nodes; virtual "
+                        "remoteNodes expose their own MCP tools only."
+                    ),
+                }
+            )
 
         hub_eff = str(hub_node["effective_mode"])
         if hub_eff == "locked":
@@ -1200,6 +1215,7 @@ def build_asgi_app(cfg: Config) -> ASGIApp:
     mounts_mod.register(server, mounts)
     job_manager = jobs.register(server, cfg, db=db)
     adapters.register_skills(server, cfg, job_manager)
+    rules.register_rules(server, cfg)
     workflow_manager = workflows.register(
         server, cfg, db, job_manager, mounts=mounts, snapshots=snapshots
     )

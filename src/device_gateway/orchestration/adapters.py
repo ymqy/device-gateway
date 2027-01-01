@@ -20,6 +20,7 @@ from ..core import config as paths
 from ..core.config import DEFAULT_AGENT_TEMPLATES, Config
 from ..core.utils import atomic_write, parse_frontmatter
 from ..guard import shell as shell_policy
+from .rules import HOST_RULES_PROTOCOL
 
 MAX_RESULT_CHARS = 16384
 _EFFORT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
@@ -809,28 +810,14 @@ def list_skills(cfg: Config, name: str = "") -> dict[str, Any]:
 
 
 def build_gateway_instructions(cfg: Config, base_instructions: str) -> str:
-    """Append Host Brain rules (`AGENTS.md`) and global skill catalog to MCP instructions."""
-    parts = [base_instructions.strip()]
-    for raw_rule in cfg.resolved_rules_files():
-        rp = Path(raw_rule)
-        if not rp.is_file():
-            continue
-        try:
-            text = rp.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            continue
-        if text:
-            if len(text) > 6000:
-                text = text[:6000] + "\n...(truncated)"
-            parts.append(f"## Host Rules ({rp.name})\n{text}")
-    skills, _ = scan_skills(cfg)
-    if skills:
-        lines = [f"- `{s['name']}`: {s['description'][:180]}" for s in skills]
-        parts.append(
-            "## Available Host Skills (call `skill.list(name=...)` to read full SKILL.md)\n"
-            + "\n".join(lines)
-        )
-    return "\n\n".join(parts)
+    """Compose MCP instructions with the node-scoped rules/skills read protocol.
+
+    Host rule text and skill catalogs are deliberately NOT embedded at startup: they are
+    read fresh from the controlled node via `rules.list` / `rules.read` / `skill.list`, so
+    Hub clients never see a stale snapshot or another node's rules.
+    """
+    _ = cfg
+    return f"{base_instructions.strip()}\n\n{HOST_RULES_PROTOCOL}"
 
 
 def run_skill(

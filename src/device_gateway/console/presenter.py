@@ -70,6 +70,8 @@ _ACTION_LABELS: dict[str, tuple[str, str]] = {
     "skill.list": ("技能列表", "List Skills"),
     "skills.list": ("技能列表", "List Skills"),
     "skill.run": ("运行技能", "Run Skill"),
+    "rules.list": ("规则文件列表", "List Host Rules"),
+    "rules.read": ("读取节点规则", "Read Host Rules"),
     "gui.js": ("GUI 脚本", "GUI Script"),
     "gui.js_reset": ("重置 GUI 会话", "Reset GUI"),
     "gui.launch_app": ("启动应用", "Launch App"),
@@ -112,7 +114,7 @@ def categorize_tool(tool: str) -> str:
         return "fs"
     if low.startswith("shell."):
         return "shell"
-    if low.startswith(("device.", "console.safety_mode")):
+    if low.startswith(("device.", "console.safety_mode", "rules.")):
         return "device"
     return "other"
 

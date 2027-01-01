@@ -129,6 +129,11 @@ class NodeRegistry:
     def is_online(self, name: str) -> bool:
         return name in self._live
 
+    def is_virtual_node(self, name: str) -> bool:
+        """True for externally mounted remoteNodes (no Device Gateway worker on that host)."""
+        sess = self._live.get(name)
+        return sess is not None and sess.call_handler is not None
+
     def live_names(self) -> list[str]:
         return sorted(self._live)
 

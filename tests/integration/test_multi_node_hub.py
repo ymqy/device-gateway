@@ -1229,3 +1229,109 @@ async def test_unified_fleet_console_parity_e2e(tmp_path: Path) -> None:
                             break
                         time.sleep(0.15)
                     assert final_st == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_node_scoped_rules_via_hub_e2e(tmp_path: Path) -> None:
+    hub_home = tmp_path / "hub_rules_home"
+    worker_home = tmp_path / "worker_rules_home"
+    hub_rules = tmp_path / "hub_AGENTS.md"
+    worker_rules = tmp_path / "worker_AGENTS.md"
+    hub_body = "HUB-ONLY-RULE\n"
+    worker_body = "WORKER-ONLY-RULE\n" + ("w" * 7000) + "\nWORKER-TAIL\n"
+    hub_rules.write_text(hub_body, encoding="utf-8")
+    worker_rules.write_text(worker_body, encoding="utf-8")
+
+    with running_gateway(
+        hub_home,
+        config_extra={"deviceName": "hub-mini", "rulesFiles": [str(hub_rules)]},
+    ) as hub:
+        tok_out = _invoke_with_home(
+            hub_home, ["node", "token", "--name", "worker-rules", "--mode", "normal"]
+        )
+        assert tok_out.exit_code == 0, tok_out.output
+        code = re.search(r"enrollment code:\s+([A-Z0-9-]+)", tok_out.output).group(1)
+        join = _invoke_with_home(
+            worker_home,
+            [
+                "join",
+                f"{hub.base}/{SECRET}",
+                "--name",
+                "worker-rules",
+                "--token",
+                code,
+                "--max-mode",
+                "normal",
+            ],
+        )
+        assert join.exit_code == 0, join.output
+        worker_cfg = json.loads((worker_home / "config.jsonc").read_text(encoding="utf-8"))
+        worker_extra = {
+            "deviceName": "worker-rules",
+            "hub": worker_cfg["hub"],
+            "rulesFiles": [str(worker_rules)],
+        }
+        with running_gateway(worker_home, config_extra=worker_extra):
+            _wait_nodes_online(hub, {"worker-rules"}, min_tools={"worker-rules": 23})
+            with httpx.Client(base_url=hub.base, timeout=15.0) as http:
+                root_url = f"{hub.base}/{SECRET}/mcp"
+                tok, _ = _issue_scoped_token(
+                    http,
+                    resource_url=root_url,
+                    grants={"hub-mini": "normal", "worker-rules": "normal"},
+                )
+                async with _mcp_at_url(root_url, tok["access_token"]) as sess:
+                    inst = sess._dg_init.instructions or ""
+                    assert "HUB-ONLY-RULE" not in inst
+                    assert "WORKER-ONLY-RULE" not in inst
+                    assert "rules.read" in inst and "skill.list" in inst
+
+                    hub_info = await call_tool_json(sess, "device.info", {"node": "hub-mini"})
+                    worker_info = await call_tool_json(
+                        sess, "device.info", {"node": "worker-rules"}
+                    )
+                    assert hub_info["rules"][0]["exists"] is True
+                    assert worker_info["rules"][0]["exists"] is True
+                    assert "HUB-ONLY-RULE" not in json.dumps(hub_info)
+                    assert "WORKER-ONLY-RULE" not in json.dumps(worker_info)
+
+                    hub_read = await call_tool_json(sess, "rules.read", {"node": "hub-mini"})
+                    assert hub_read["ok"] is True
+                    assert hub_read["rules"][0]["text"] == hub_body
+
+                    worker_read = await call_tool_json(
+                        sess, "rules.read", {"node": "worker-rules"}
+                    )
+                    assert worker_read["ok"] is True
+                    assert worker_read["rules"][0]["text"] == worker_body
+                    assert "WORKER-TAIL" in worker_read["rules"][0]["text"]
+                    assert worker_read["rules"][0]["truncated"] is False
+
+                    worker_list = await call_tool_json(
+                        sess, "rules.list", {"node": "worker-rules"}
+                    )
+                    assert (
+                        worker_list["rules"][0]["sha256"]
+                        == hashlib.sha256(worker_body.encode("utf-8")).hexdigest()
+                    )
+
+                    # Editing the worker's local file is visible immediately through the Hub,
+                    # while the Hub's own rules stay isolated.
+                    worker_rules.write_text("WORKER-RULES-V2\n", encoding="utf-8")
+                    worker_read2 = await call_tool_json(
+                        sess, "rules.read", {"node": "worker-rules"}
+                    )
+                    assert worker_read2["rules"][0]["text"] == "WORKER-RULES-V2\n"
+                    hub_read2 = await call_tool_json(sess, "rules.read", {"node": "hub-mini"})
+                    assert hub_read2["rules"][0]["text"] == hub_body
+
+                # Pinned per-node endpoint defaults to that node's own rules (no `node` arg).
+                pinned_url = f"{hub.base}/{SECRET}/nodes/worker-rules/mcp"
+                tok_pin, _ = _issue_scoped_token(
+                    http, resource_url=pinned_url, grants={"worker-rules": "normal"}
+                )
+                async with _mcp_at_url(pinned_url, tok_pin["access_token"]) as pinned_sess:
+                    assert "WORKER-RULES-V2" not in (pinned_sess._dg_init.instructions or "")
+                    pinned_read = await call_tool_json(pinned_sess, "rules.read", {})
+                    assert pinned_read["ok"] is True
+                    assert pinned_read["rules"][0]["text"] == "WORKER-RULES-V2\n"

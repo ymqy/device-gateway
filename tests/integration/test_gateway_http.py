@@ -6,6 +6,7 @@ import json
 import os
 import time
 from datetime import datetime
+from pathlib import Path
 
 import httpx2 as httpx
 import pytest
@@ -15,6 +16,7 @@ from helpers import (
     DEVICE,
     PASSWORD,
     SECRET,
+    call_tool_json,
     full_oauth_flow,
     mcp_session,
     oauth_approve,
@@ -308,6 +310,53 @@ async def test_oauth_flow_then_mcp_and_revoke(dg_home):
             },
         )
         assert denied.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_node_scoped_rules_read_fresh_over_mcp(dg_home, tmp_path: Path):
+    rules_file = tmp_path / "AGENTS.md"
+    body = "HOST-RULE-HEAD\n" + ("r" * 7000) + "\nHOST-RULE-TAIL\n"
+    rules_file.write_text(body, encoding="utf-8")
+
+    with (
+        running_gateway(dg_home, config_extra={"rulesFiles": [str(rules_file)]}) as gw,
+        httpx.Client(base_url=gw.base) as c,
+    ):
+        tok, _ = full_oauth_flow(c)
+        async with mcp_session(gw, tok["access_token"], init=False) as session:
+            init = await session.initialize()
+            inst = init.instructions or ""
+            assert "rules.read" in inst and "skill.list" in inst
+            assert "HOST-RULE-HEAD" not in inst
+
+            tools = {t.name for t in (await session.list_tools()).tools}
+            assert {"rules.list", "rules.read"} <= tools
+
+            listed = await call_tool_json(session, "rules.list", {})
+            assert listed["ok"] is True
+            assert listed["rules"][0]["exists"] is True
+            assert "text" not in listed["rules"][0]
+
+            read = await call_tool_json(session, "rules.read", {})
+            assert read["ok"] is True
+            assert read["rules"][0]["text"] == body
+            assert "HOST-RULE-TAIL" in read["rules"][0]["text"]
+            assert read["rules"][0]["truncated"] is False
+
+            info = await call_tool_json(session, "device.info", {})
+            assert info["rules"][0]["sha256"] == read["rules"][0]["sha256"]
+            assert "HOST-RULE-HEAD" not in json.dumps(info)
+
+            # Freshness: edit on disk is visible on the next call without restarting.
+            rules_file.write_text("UPDATED-HOST-RULE\n", encoding="utf-8")
+            read2 = await call_tool_json(session, "rules.read", {})
+            assert read2["ok"] is True
+            assert read2["rules"][0]["text"] == "UPDATED-HOST-RULE\n"
+            assert read2["rules"][0]["sha256"] != read["rules"][0]["sha256"]
+
+        audits = read_audit_lines(gw.home)
+        assert any(e.get("tool") == "rules.read" and e.get("ok") for e in audits)
+        assert "HOST-RULE-TAIL" not in json.dumps(audits)
 
 
 def test_shots_route_serves_and_sweeps(dg_home):
