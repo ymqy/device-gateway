@@ -433,3 +433,48 @@ def test_render_host_rules_section_escapes_content_and_marks_readonly_sources():
     assert "只读展示元数据" in html
     # Only the editable file source renders a save form.
     assert html.count("name='action' value='save_host_rule'") == 1
+
+
+@pytest.mark.asyncio
+async def test_console_save_host_rule_matches_tilde_configured_path(
+    dg_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+
+    from device_gateway.console.routes import handle_console_action
+    from device_gateway.core import config as paths
+    from device_gateway.core.db import GatewayDB
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    paths.ensure_dirs()
+    phone_file = tmp_path / "phone-rules.md"
+    phone_file.write_text("OLD-PHONE\n", encoding="utf-8")
+    cfg = Config(
+        deviceName="hub-mini",
+        remoteNodes={
+            "oneplus-16": RemoteNodeConfig(
+                url="https://example.com/mcp",
+                rulesFiles=["~/phone-rules.md"],
+            )
+        },
+    )
+    db = GatewayDB(paths.gateway_db())
+    try:
+        ok, err = await handle_console_action(
+            action="save_host_rule",
+            form={
+                "rule_node": "oneplus-16",
+                "rule_file": "~/phone-rules.md",
+                "content": "NEW-PHONE\n",
+            },
+            db=db,
+            job_manager=SimpleNamespace(),  # type: ignore[arg-type]
+            workflow_manager=SimpleNamespace(),  # type: ignore[arg-type]
+            hub_self_name="hub-mini",
+            lang="zh",
+            cfg=cfg,
+        )
+        assert ok and not err
+        assert phone_file.read_text(encoding="utf-8") == "NEW-PHONE\n"
+    finally:
+        db.close()

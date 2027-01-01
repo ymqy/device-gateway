@@ -1200,9 +1200,9 @@ async def handle_console_action(
 
         allowed_raw: list[str] = []
         if target_node == hub_self_name:
-            allowed_raw = list(cfg.resolved_rules_files())
+            allowed_raw = [*cfg.resolved_rules_files(), *(str(p) for p in cfg.rulesFiles)]
         elif (node_cfg := cfg.remoteNodes.get(target_node)) is not None:
-            allowed_raw = [os.path.expanduser(p) for p in node_cfg.rulesFiles if str(p).strip()]
+            allowed_raw = [str(p) for p in node_cfg.rulesFiles if str(p).strip()]
         else:
             return "", (
                 "该节点的规则由节点本机维护，请在对应机器的本机控制台或仓库中编辑。"
