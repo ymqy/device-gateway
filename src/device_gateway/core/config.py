@@ -322,6 +322,7 @@ class RemoteNodeConfig(BaseModel):
     tools: list[str] = Field(default_factory=list)
     readOnlyTools: list[str] = Field(default_factory=list)
     destructiveTools: list[str] = Field(default_factory=list)
+    rulesFiles: list[str] = Field(default_factory=list)
     deviceModel: str = ""
     osName: str = "Remote"
     osVersion: str = ""
@@ -359,6 +360,8 @@ class RemoteNodeConfig(BaseModel):
                 ) from exc
         if overlap := sorted(set(self.readOnlyTools) & set(self.destructiveTools)):
             raise ValueError(f"readOnlyTools and destructiveTools overlap: {overlap}")
+        if any(not str(p).strip() for p in self.rulesFiles):
+            raise ValueError("remoteNode rulesFiles entries must not be empty")
         return self
 
 

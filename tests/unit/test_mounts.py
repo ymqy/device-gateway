@@ -698,9 +698,16 @@ async def test_virtual_remote_node_registration_and_dispatch(tmp_path):
                 "hostname": "android",
             },
             call_handler=handler,
+            rule_files=["~/rules/android.md"],
+            instructions="REMOTE-MCP-RULES",
         )
 
         assert reg.is_online("android")
+        assert reg.is_virtual_node("android")
+        assert reg.get_virtual_rule_sources("android") == (
+            ["~/rules/android.md"],
+            "REMOTE-MCP-RULES",
+        )
         assert reg.is_remote_tool_read_only("android", "context", {})
         snap = {n["name"]: n for n in reg.fleet_snapshot()}
         assert snap["android"]["online"] is True

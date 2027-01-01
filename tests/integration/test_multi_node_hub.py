@@ -9,6 +9,8 @@ import json
 import os
 import re
 import secrets
+import subprocess
+import sys
 import time
 import urllib.parse
 from collections.abc import AsyncIterator
@@ -1335,3 +1337,115 @@ async def test_node_scoped_rules_via_hub_e2e(tmp_path: Path) -> None:
                     pinned_read = await call_tool_json(pinned_sess, "rules.read", {})
                     assert pinned_read["ok"] is True
                     assert pinned_read["rules"][0]["text"] == "WORKER-RULES-V2\n"
+
+
+@pytest.mark.asyncio
+async def test_virtual_remote_node_rules_e2e(tmp_path: Path) -> None:
+    hub_home = tmp_path / "hub_remote_rules"
+    hub_rules = tmp_path / "hub-rules.md"
+    hub_rules.write_text("HUB-RULE\n", encoding="utf-8")
+    remote_rules = tmp_path / "oneplus-rules.md"
+    remote_body = "ANDROID-OWNER-RULE\n" + ("a" * 6500) + "\nANDROID-TAIL\n"
+    remote_rules.write_text(remote_body, encoding="utf-8")
+    remote_instructions = "FAKE-REMOTE-MCP-INSTRUCTIONS\nConfirm before shell.\n"
+
+    rport = free_port()
+    fixture = Path(__file__).resolve().parent.parent / "fixtures" / "fake_remote_mcp.py"
+    env = os.environ.copy()
+    env["FAKE_REMOTE_INSTRUCTIONS"] = remote_instructions
+    proc = subprocess.Popen(  # noqa: S603
+        [sys.executable, str(fixture), str(rport)],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        with running_gateway(
+            hub_home,
+            config_extra={
+                "deviceName": "hub-mini",
+                "rulesFiles": [str(hub_rules)],
+                "remoteNodes": {
+                    "fake-remote": {
+                        "url": f"http://127.0.0.1:{rport}/mcp",
+                        "readOnlyTools": ["context"],
+                        "rulesFiles": [str(remote_rules)],
+                        "osName": "Android",
+                        "deviceModel": "Fake Phone",
+                    }
+                },
+            },
+        ) as hub:
+            _wait_nodes_online(hub, {"fake-remote"}, timeout=25.0)
+            with httpx.Client(base_url=hub.base, timeout=15.0) as http:
+                root_url = f"{hub.base}/{SECRET}/mcp"
+                tok, _ = _issue_scoped_token(
+                    http,
+                    resource_url=root_url,
+                    grants={"hub-mini": "normal", "fake-remote": "normal"},
+                )
+                async with _mcp_at_url(root_url, tok["access_token"]) as sess:
+                    inst = sess._dg_init.instructions or ""
+                    assert "rules.read" in inst and "skill.list" in inst
+                    assert "ANDROID-OWNER-RULE" not in inst
+                    assert "FAKE-REMOTE-MCP-INSTRUCTIONS" not in inst
+                    tools = {t.name for t in (await sess.list_tools()).tools}
+                    assert {"rules.list", "rules.read"} <= tools
+
+                    listed = await call_tool_json(sess, "rules.list", {"node": "fake-remote"})
+                    assert listed["ok"] is True
+                    assert [e["source"] for e in listed["rules"]] == [
+                        "file",
+                        "mcp-instructions",
+                    ]
+
+                    read = await call_tool_json(sess, "rules.read", {"node": "fake-remote"})
+                    assert read["ok"] is True
+                    entries = {e["source"]: e for e in read["rules"]}
+                    assert entries["file"]["text"] == remote_body
+                    assert entries["file"]["truncated"] is False
+                    assert "ANDROID-TAIL" in entries["file"]["text"]
+                    assert entries["mcp-instructions"]["text"] == remote_instructions.strip()
+
+                    info = await call_tool_json(sess, "device.info", {"node": "fake-remote"})
+                    assert info["virtualNode"] is True
+                    assert [e["source"] for e in info["rules"]] == ["file", "mcp-instructions"]
+                    assert info["rules"][0]["sha256"] == entries["file"]["sha256"]
+                    assert "ANDROID-OWNER-RULE" not in json.dumps(info)
+
+                    # Freshness: editing the Hub-local remote rule file takes effect immediately.
+                    remote_rules.write_text("ANDROID-OWNER-RULE-V2\n", encoding="utf-8")
+                    read2 = await call_tool_json(sess, "rules.read", {"node": "fake-remote"})
+                    entries2 = {e["source"]: e for e in read2["rules"]}
+                    assert entries2["file"]["text"] == "ANDROID-OWNER-RULE-V2\n"
+                    assert entries2["mcp-instructions"]["text"] == remote_instructions.strip()
+
+                    # Hub's own rules stay isolated from the remote node.
+                    hub_read = await call_tool_json(sess, "rules.read", {"node": "hub-mini"})
+                    assert hub_read["ok"] is True
+                    assert hub_read["rules"][0]["text"] == "HUB-RULE\n"
+
+                # Pinned per-node endpoint for the virtual remoteNode exposes Hub-served rules.
+                pinned_url = f"{hub.base}/{SECRET}/nodes/fake-remote/mcp"
+                tok_pin, _ = _issue_scoped_token(
+                    http, resource_url=pinned_url, grants={"fake-remote": "normal"}
+                )
+                async with _mcp_at_url(pinned_url, tok_pin["access_token"]) as pinned_sess:
+                    pinned_tools = {t.name for t in (await pinned_sess.list_tools()).tools}
+                    assert {"context", "rules.list", "rules.read"} <= pinned_tools
+                    assert "ANDROID-OWNER-RULE-V2" not in (
+                        pinned_sess._dg_init.instructions or ""
+                    )
+                    pinned_read = await call_tool_json(pinned_sess, "rules.read", {})
+                    assert pinned_read["ok"] is True
+                    pinned_texts = {e["source"]: e["text"] for e in pinned_read["rules"]}
+                    assert pinned_texts["file"] == "ANDROID-OWNER-RULE-V2\n"
+                    ctx = await call_tool_json(pinned_sess, "context", {"action": "status"})
+                    assert ctx["ok"] is True and ctx["device"]["name"] == "Fake Phone"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()

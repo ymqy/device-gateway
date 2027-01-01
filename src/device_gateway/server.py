@@ -510,6 +510,26 @@ def _inject_node_param(tool: types.Tool, permitted_nodes: list[str]) -> types.To
     return tool.model_copy(update={"input_schema": schema})
 
 
+def _attach_virtual_rules_info(
+    res: types.CallToolResult | types.InputRequiredResult,
+    *,
+    rules_meta: list[dict[str, Any]],
+) -> types.CallToolResult | types.InputRequiredResult:
+    """Attach Hub-served rule metadata to a virtual remoteNode `device.info` payload."""
+    if not isinstance(res, types.CallToolResult) or not res.content:
+        return res
+    first = res.content[0]
+    if not isinstance(first, types.TextContent) or not first.text.lstrip().startswith("{"):
+        return res
+    with contextlib.suppress(ValueError):
+        obj = json.loads(first.text)
+        if isinstance(obj, dict) and obj.get("ok") is True:
+            obj["rules"] = rules_meta
+            new_first = first.model_copy(update={"text": json.dumps(obj, ensure_ascii=False)})
+            return res.model_copy(update={"content": [new_first, *res.content[1:]]})
+    return res
+
+
 def _enrich_fleet_device_info(
     res: types.CallToolResult | types.InputRequiredResult,
     *,
@@ -713,6 +733,15 @@ class GatewayMCPServer(MCPServer[None]):
             if self._nodes is not None:
                 live = self._nodes.get_live_tools(pinned)
                 if live is not None:
+                    if self._nodes.is_virtual_node(pinned):
+                        # Virtual remoteNodes serve rules.* from the Hub itself.
+                        seen = {t.name for t in live}
+                        extra = [
+                            t_item
+                            for t_item in await super().list_tools()
+                            if t_item.name.startswith("rules.") and t_item.name not in seen
+                        ]
+                        return [*live, *extra]
                     return live
                 if self._db is not None and self._db.get_hub_node(pinned) is not None:
                     return list(await super().list_tools())
@@ -931,19 +960,6 @@ class GatewayMCPServer(MCPServer[None]):
                     "rule": "hub_node:unknown",
                 }
             )
-        if name.startswith("rules.") and self._nodes.is_virtual_node(target):
-            return json_tool_result(
-                {
-                    "ok": False,
-                    "error": f"node {target!r} does not provide host rules",
-                    "rule": "hub_node:rules_unavailable",
-                    "hint": (
-                        "Host rules are served only by Device Gateway nodes; virtual "
-                        "remoteNodes expose their own MCP tools only."
-                    ),
-                }
-            )
-
         hub_eff = str(hub_node["effective_mode"])
         if hub_eff == "locked":
             return json_tool_result(
@@ -956,6 +972,34 @@ class GatewayMCPServer(MCPServer[None]):
                         "or from the Web Console."
                     ),
                 }
+            )
+
+        if name in ("rules.list", "rules.read") and self._nodes.is_virtual_node(target):
+            sources = self._nodes.get_virtual_rule_sources(target) or ([], "")
+            raw_paths, upstream_instructions = sources
+            if name == "rules.list":
+                return json_tool_result(
+                    rules.list_rules_for(
+                        raw_paths,
+                        device=target,
+                        instructions=upstream_instructions,
+                    )
+                )
+            return json_tool_result(
+                rules.read_rules_for(
+                    raw_paths,
+                    device=target,
+                    instructions=upstream_instructions,
+                    file=str(args_clean.get("file") or ""),
+                    offset=args_clean.get("offset", 0),
+                    limit=args_clean.get("limit", 0),
+                    missing_hint=(
+                        f"Remote node {target!r} has no readable host rules. On the Hub, set "
+                        f"`remoteNodes.{target}.rulesFiles` to Hub-local readable rule files "
+                        "and restart, or have the remote MCP server send initialize "
+                        "instructions."
+                    ),
+                )
             )
 
         is_ro_remote = (
@@ -1006,6 +1050,12 @@ class GatewayMCPServer(MCPServer[None]):
                 target_node=target,
                 fleet_summary=self._permitted_fleet_summary(permitted, grants),
             )
+        if name == "device.info" and self._nodes.is_virtual_node(target):
+            sources = self._nodes.get_virtual_rule_sources(target) or ([], "")
+            meta = rules.list_rules_for(
+                sources[0], device=target, instructions=sources[1]
+            )["rules"]
+            res = _attach_virtual_rules_info(res, rules_meta=meta)
         return res
 
 

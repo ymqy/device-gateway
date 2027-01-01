@@ -6,11 +6,15 @@ import hashlib
 import json
 from pathlib import Path
 
-from device_gateway.core.config import Config
+import pytest
+
+from device_gateway.core.config import Config, RemoteNodeConfig
 from device_gateway.orchestration.adapters import build_gateway_instructions
 from device_gateway.orchestration.rules import (
     list_rules,
+    list_rules_for,
     read_rules,
+    read_rules_for,
     rule_files_metadata,
 )
 from device_gateway.tools import system as sys_tools
@@ -152,6 +156,70 @@ def test_instructions_carry_protocol_only_not_rule_or_skill_content(tmp_path: Pa
     assert "SECRET-RULE-BODY" not in inst
     assert "demo-skill" not in inst
     assert "Demo automation skill." not in inst
+
+
+def test_remote_node_rules_combine_hub_files_and_mcp_instructions(tmp_path: Path):
+    rules = tmp_path / "oneplus-16.md"
+    rules.write_text("ANDROID-RULE-V1\n", encoding="utf-8")
+    inst_raw = "DROIDBRIDGE-INSTRUCTIONS\nline2\n"
+    inst = inst_raw.strip()
+
+    listed = list_rules_for([str(rules)], device="oneplus-16", instructions=inst_raw)
+    assert listed["ok"] is True
+    assert [e["source"] for e in listed["rules"]] == ["file", "mcp-instructions"]
+    assert listed["rules"][0]["exists"] is True
+    assert listed["rules"][1]["sha256"] == hashlib.sha256(inst.encode("utf-8")).hexdigest()
+    assert "text" not in listed["rules"][0] and "text" not in listed["rules"][1]
+
+    full = read_rules_for([str(rules)], device="oneplus-16", instructions=inst_raw)
+    assert full["ok"] is True
+    texts = {e["source"]: e["text"] for e in full["rules"]}
+    assert texts == {"file": "ANDROID-RULE-V1\n", "mcp-instructions": inst}
+
+    by_inst = read_rules_for(
+        [str(rules)], device="oneplus-16", instructions=inst_raw, file="mcp:instructions"
+    )
+    assert len(by_inst["rules"]) == 1
+    assert by_inst["rules"][0]["source"] == "mcp-instructions"
+    assert by_inst["rules"][0]["text"] == inst
+
+    by_name = read_rules_for(
+        [str(rules)], device="oneplus-16", instructions=inst, file="oneplus-16.md"
+    )
+    assert len(by_name["rules"]) == 1
+    assert by_name["rules"][0]["source"] == "file"
+    assert by_name["rules"][0]["text"] == "ANDROID-RULE-V1\n"
+
+    only_inst = read_rules_for([], device="oneplus-16", instructions=inst)
+    assert only_inst["ok"] is True
+    assert only_inst["rules"][0]["source"] == "mcp-instructions"
+    assert only_inst["rules"][0]["text"] == inst
+
+    # Freshness: Hub-local remote rule file edits are visible on the next read.
+    rules.write_text("ANDROID-RULE-V2\n", encoding="utf-8")
+    again = read_rules_for([str(rules)], device="oneplus-16", instructions=inst)
+    file_entry = next(e for e in again["rules"] if e["source"] == "file")
+    assert file_entry["text"] == "ANDROID-RULE-V2\n"
+
+
+def test_remote_node_without_sources_returns_actionable_hint():
+    result = read_rules_for(
+        [],
+        device="phone",
+        instructions="",
+        missing_hint="set `remoteNodes.phone.rulesFiles` on the Hub",
+    )
+    assert result["ok"] is False
+    assert result["error"] == "no host rules file found on this node"
+    assert "remoteNodes.phone.rulesFiles" in result["hint"]
+    assert result["rules"] == []
+
+
+def test_remote_node_config_rules_files_validation():
+    node = RemoteNodeConfig(url="https://example.com/mcp", rulesFiles=["~/rules/phone.md"])
+    assert node.rulesFiles == ["~/rules/phone.md"]
+    with pytest.raises(ValueError):
+        RemoteNodeConfig(url="https://example.com/mcp", rulesFiles=["   "])
 
 
 def test_device_info_reports_rules_metadata_without_content(tmp_path: Path):

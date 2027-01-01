@@ -90,6 +90,8 @@ class LiveNodeSession:
     safety_mode: str = "normal"
     device_info: dict[str, Any] = field(default_factory=dict)
     tools: list[types.Tool] = field(default_factory=list)
+    rule_files: list[str] = field(default_factory=list)
+    instructions: str = ""
     read_only_tools: set[str] = field(default_factory=set)
     mount_details: list[dict[str, Any]] = field(default_factory=list)
     installed_adapters: list[str] = field(default_factory=list)
@@ -133,6 +135,13 @@ class NodeRegistry:
         """True for externally mounted remoteNodes (no Device Gateway worker on that host)."""
         sess = self._live.get(name)
         return sess is not None and sess.call_handler is not None
+
+    def get_virtual_rule_sources(self, name: str) -> tuple[list[str], str] | None:
+        """Return Hub-configured rule files and upstream MCP instructions for a remoteNode."""
+        sess = self._live.get(name)
+        if sess is None or sess.call_handler is None:
+            return None
+        return list(sess.rule_files), sess.instructions
 
     def live_names(self) -> list[str]:
         return sorted(self._live)
@@ -593,6 +602,8 @@ class NodeRegistry:
         read_only_tools: set[str],
         device_info: dict[str, Any],
         call_handler: Callable[[str, dict[str, Any], str], Awaitable[types.CallToolResult]],
+        rule_files: list[str] | None = None,
+        instructions: str = "",
     ) -> None:
         meta = {
             "version": version,
@@ -640,6 +651,8 @@ class NodeRegistry:
             safety_mode="normal",
             device_info=device_info,
             tools=list(tools),
+            rule_files=list(rule_files or []),
+            instructions=str(instructions or ""),
             read_only_tools=set(read_only_tools),
             jobs_max=1,
         )
@@ -1604,6 +1617,7 @@ class RemoteNodeManager:
                     ClientSession(r, w) as session,
                 ):
                     init_res = await session.initialize()
+                    remote_instructions = str(getattr(init_res, "instructions", None) or "").strip()
                     si = getattr(init_res, "server_info", None) or getattr(
                         init_res, "serverInfo", None
                     )
@@ -1691,6 +1705,8 @@ class RemoteNodeManager:
                             "mounts": [],
                         },
                         call_handler=self._make_call_handler(st),
+                        rule_files=list(st.cfg.rulesFiles),
+                        instructions=remote_instructions,
                     )
                     st.initial_done.set()
                     await self._watch(st, session)
